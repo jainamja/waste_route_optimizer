@@ -200,11 +200,18 @@ app.config.update(
 
 def get_csrf_token():
     from flask import session as _sess
-    if 'csrf_token' not in _sess:
+    if 'csrf_token' not in _sess or not _sess['csrf_token']:
         _sess['csrf_token'] = _secrets.token_hex(32)
     return _sess['csrf_token']
 
 app.jinja_env.globals['csrf_token'] = get_csrf_token
+
+@app.before_request
+def ensure_session_csrf_token():
+    from flask import session as _sess
+    if _sess.get('user_id'):
+        if 'csrf_token' not in _sess or not _sess['csrf_token']:
+            _sess['csrf_token'] = _secrets.token_hex(32)
 
 @app.before_request
 def csrf_protect_state_changing_requests():
@@ -245,7 +252,8 @@ def add_security_headers(response):
         response.headers['Pragma'] = 'no-cache'
         response.headers['Expires'] = '0'
     from flask import session as _sess
-    if 'csrf_token' in _sess:
+    if 'csrf_token' in _sess and _sess['csrf_token']:
+        response.headers['X-CSRF-Token'] = _sess['csrf_token']
         response.set_cookie(
             'XSRF-TOKEN',
             _sess['csrf_token'],
@@ -3976,6 +3984,14 @@ def app_user_info():
 # USER MANAGEMENT & GRANULAR PERMISSIONS API ENDPOINTS
 # -------------------------------------------------------------
 
+@app.route('/api/csrf_token', methods=['GET'])
+@login_required
+def api_csrf_token():
+    return jsonify({
+        'success': True,
+        'csrf_token': get_csrf_token()
+    })
+
 @app.route('/api/auth/me', methods=['GET'])
 @admin_required
 def api_auth_me():
@@ -3992,7 +4008,8 @@ def api_auth_me():
             'email': user.email or '',
             'is_superadmin': bool(getattr(user, 'is_superadmin', False)),
             'permissions': perms
-        }
+        },
+        'csrf_token': get_csrf_token()
     })
 
 @app.route('/api/admin/permissions_meta', methods=['GET'])

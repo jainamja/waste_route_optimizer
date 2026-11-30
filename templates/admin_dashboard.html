@@ -3,11 +3,13 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>Admin Dashboard - On Route</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <link rel="stylesheet" href="/static/theme.css">
     <script src="/static/theme.js"></script>
+    <script>window.CSRF_TOKEN = "{{ csrf_token() }}";</script>
     <style>
         :root {
             --shadow-soft: 0 4px 20px -2px rgba(15, 23, 42, 0.05), 0 2px 6px -1px rgba(15, 23, 42, 0.03);
@@ -457,24 +459,98 @@
             const v = document.cookie.match('(^|;) ?' + name + '=([^;]*)(;|$)');
             return v ? v[2] : null;
         }
+
+        function getCsrfToken() {
+            if (window.CSRF_TOKEN && typeof window.CSRF_TOKEN === 'string' && window.CSRF_TOKEN.trim().length > 10) {
+                return window.CSRF_TOKEN.trim();
+            }
+            const meta = document.querySelector('meta[name="csrf-token"]');
+            if (meta && meta.content && meta.content.trim().length > 10) {
+                window.CSRF_TOKEN = meta.content.trim();
+                return window.CSRF_TOKEN;
+            }
+            const cookie = getCookie('XSRF-TOKEN');
+            if (cookie && cookie.trim().length > 10) {
+                window.CSRF_TOKEN = cookie.trim();
+                return window.CSRF_TOKEN;
+            }
+            return '';
+        }
+
+        async function refreshCsrfToken() {
+            try {
+                const res = await origFetch('/api/csrf_token');
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data && data.csrf_token) {
+                        window.CSRF_TOKEN = data.csrf_token;
+                        return data.csrf_token;
+                    }
+                }
+            } catch(e) {}
+            return getCsrfToken();
+        }
+
+        window.getCsrfToken = getCsrfToken;
+        window.refreshCsrfToken = refreshCsrfToken;
         const origFetch = window.fetch;
-        window.fetch = function(url, opts) {
+        window.fetch = async function(url, opts) {
             opts = opts || {};
             const method = (opts.method || 'GET').toUpperCase();
             if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
                 opts.headers = opts.headers || {};
-                const xsrf = getCookie('XSRF-TOKEN');
-                if (xsrf) {
+                let token = getCsrfToken();
+                if (!token) {
+                    token = await refreshCsrfToken();
+                }
+                if (token) {
                     if (opts.headers instanceof Headers) {
-                        if (!opts.headers.has('X-CSRF-Token')) opts.headers.append('X-CSRF-Token', xsrf);
+                        if (!opts.headers.has('X-CSRF-Token')) opts.headers.append('X-CSRF-Token', token);
                     } else if (Array.isArray(opts.headers)) {
-                        opts.headers.push(['X-CSRF-Token', xsrf]);
+                        opts.headers.push(['X-CSRF-Token', token]);
                     } else {
-                        opts.headers['X-CSRF-Token'] = xsrf;
+                        opts.headers['X-CSRF-Token'] = token;
                     }
                 }
             }
-            return origFetch.call(this, url, opts);
+            let response = await origFetch.call(this, url, opts);
+
+            // Sync token if returned in header
+            const respToken = response.headers.get('X-CSRF-Token');
+            if (respToken) window.CSRF_TOKEN = respToken;
+
+            // Auto-recovery: If rejected with CSRF error, refresh token and retry once
+            if (response.status === 403 && ['POST', 'PUT', 'DELETE', 'PATCH'].includes(method) && !opts._retried) {
+                try {
+                    const clone = response.clone();
+                    const body = await clone.text();
+                    if (body && body.includes('CSRF validation failed')) {
+                        console.warn('CSRF validation failed. Refreshing CSRF token and retrying request once...');
+                        const freshToken = await refreshCsrfToken();
+                        if (freshToken) {
+                            opts._retried = true;
+                            if (opts.headers instanceof Headers) {
+                                opts.headers.set('X-CSRF-Token', freshToken);
+                            } else if (Array.isArray(opts.headers)) {
+                                opts.headers = opts.headers.filter(h => h[0] !== 'X-CSRF-Token');
+                                opts.headers.push(['X-CSRF-Token', freshToken]);
+                            } else {
+                                opts.headers['X-CSRF-Token'] = freshToken;
+                            }
+                            if (typeof opts.body === 'string' && opts.body.includes('"csrf_token"')) {
+                                try {
+                                    const parsed = JSON.parse(opts.body);
+                                    parsed.csrf_token = freshToken;
+                                    opts.body = JSON.stringify(parsed);
+                                } catch(e) {}
+                            }
+                            return origFetch.call(this, url, opts);
+                        }
+                    }
+                } catch(e) {}
+            }
+
+            return response;
         };
     } catch(e) {}
 })();
@@ -2472,6 +2548,7 @@ Do you want to proceed and apply these changes permanently?`;
                 const res = await fetch('/api/auth/me');
                 if (res.ok) {
                     const data = await res.json();
+                    if (data.csrf_token) window.CSRF_TOKEN = data.csrf_token;
                     currentUser = data.user;
                     window.CURRENT_USER = currentUser;
                     applyUIPermissions(currentUser);
@@ -3100,10 +3177,17 @@ Do you want to proceed and apply these changes permanently?`;
             btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin"></i> Saving...';
 
             try {
+                const csrfToken = getCsrfToken();
                 const res = await fetch(`/api/admin/users/${userId}/permissions`, {
                     method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ permissions })
+                    headers: { 
+                        'Content-Type': 'application/json',
+                        'X-CSRF-Token': csrfToken
+                    },
+                    body: JSON.stringify({ 
+                        permissions,
+                        csrf_token: csrfToken
+                    })
                 });
                 const data = await res.json();
                 if (res.ok && data.success) {
