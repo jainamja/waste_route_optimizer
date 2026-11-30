@@ -521,7 +521,7 @@
         <!-- Tab Pane 1: Overview -->
         <div id="pane-overview" class="admin-tab-pane active" role="tabpanel" aria-labelledby="tab-btn-overview">
             <!-- Quick Actions -->
-            <div>
+            <div id="quick-actions-section">
                 <div class="section-header"><h2>Quick Actions</h2></div>
                 <div class="quick-actions">
                     <a href="/generate" id="card-generate-routes" class="action-card">
@@ -580,7 +580,7 @@
             </div>
 
             <!-- Assigned Routes in Overview -->
-            <div>
+            <div id="assigned-routes-section">
                 <div class="section-header">
                     <div>
                         <h2>Assigned Routes</h2>
@@ -590,6 +590,17 @@
                 <div class="driver-list" id="assigned-routes-list">
                     <div style="padding: 24px; text-align: center; color: var(--text-muted);">Loading assignments...</div>
                 </div>
+            </div>
+
+            <!-- Access Restricted Banner (Shown only when user has no dashboard permissions) -->
+            <div id="no-permissions-banner" class="empty-state" style="display:none; text-align:center; padding:60px 20px;">
+                <div style="width:72px; height:72px; border-radius:50%; background:#fef2f2; color:#ef4444; display:flex; align-items:center; justify-content:center; margin:0 auto 20px auto; font-size:28px;">
+                    <i class="fa-solid fa-shield-halved"></i>
+                </div>
+                <h2 style="font-family:'Manrope', sans-serif; margin-bottom:8px; font-size:22px; color:var(--text-main);">Access Restricted</h2>
+                <p style="color:var(--text-muted); max-width:440px; margin:0 auto 20px auto; font-size:14px; line-height:1.6;">
+                    No administrative features have been granted to your account yet. Please contact your Super Administrator to request feature access.
+                </p>
             </div>
         </div>
 
@@ -669,7 +680,7 @@
                         <p style="margin:4px 0 0 0; color:var(--text-muted); font-size:13px;">Manage, deploy, and organize saved route templates. Each template retains its assigned stops and routes.</p>
                     </div>
                     <div class="section-header-actions">
-                        <a href="/generate" class="btn btn-primary" style="font-size:13px;"><i class="fa-solid fa-plus"></i> Generate New Template</a>
+                        <a href="/generate" id="btn-generate-template" class="btn btn-primary" style="font-size:13px;"><i class="fa-solid fa-plus"></i> Generate New Template</a>
                     </div>
                 </div>
                 <div class="driver-list" id="template-list">
@@ -1265,6 +1276,21 @@
             const validTabs = ['overview', 'customers', 'templates', 'drivers', 'users'];
             if (!validTabs.includes(tabName)) tabName = 'overview';
 
+            // Security: Enforce permissions on client-side tab switching
+            if (currentUser && !currentUser.is_superadmin) {
+                const perms = currentUser.permissions || [];
+                const tabPermMap = {
+                    'customers': 'customers.view',
+                    'templates': 'templates.view',
+                    'drivers': 'drivers.view',
+                    'users': 'users.view'
+                };
+                const reqPerm = tabPermMap[tabName];
+                if (reqPerm && !perms.includes(reqPerm)) {
+                    tabName = 'overview';
+                }
+            }
+
             currentActiveTab = tabName;
 
             validTabs.forEach(t => {
@@ -1292,18 +1318,22 @@
                 window.location.hash = tabName;
             }
 
-            if (tabName === 'customers') {
+            const isSuper = currentUser && currentUser.is_superadmin;
+            const perms = (currentUser && currentUser.permissions) || [];
+            const hasPerm = (p) => isSuper || perms.includes(p);
+
+            if (tabName === 'customers' && hasPerm('customers.view')) {
                 loadMasterCustomers();
+                if (hasPerm('templates.view')) loadTemplates();
+            } else if (tabName === 'templates' && hasPerm('templates.view')) {
                 loadTemplates();
-            } else if (tabName === 'templates') {
-                loadTemplates();
-            } else if (tabName === 'drivers') {
+            } else if (tabName === 'drivers' && hasPerm('drivers.view')) {
                 loadDrivers();
-            } else if (tabName === 'users') {
+            } else if (tabName === 'users' && (isSuper || hasPerm('users.view'))) {
                 loadAdminUsers();
             } else if (tabName === 'overview') {
-                loadAssignedRoutes();
-                loadTemplates();
+                if (hasPerm('routes.view') || hasPerm('routes.assign_driver')) loadAssignedRoutes();
+                if (hasPerm('templates.view')) loadTemplates();
             }
 
             window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1321,7 +1351,18 @@
                     if (!data.templates || data.templates.length === 0) {
                         html = '<div style="padding: 24px; text-align: center; color: var(--text-muted);">No saved templates yet. Go to Route Dashboard to save one.</div>';
                     } else {
+                        const isSuper = currentUser && currentUser.is_superadmin;
+                        const perms = (currentUser && currentUser.permissions) || [];
+                        const canDeploy = isSuper || perms.includes('templates.deploy');
+                        const canEdit = isSuper || perms.includes('templates.edit');
+                        const canDelete = isSuper || perms.includes('templates.delete');
+
                         data.templates.forEach(t => {
+                            let actionBtns = '';
+                            if (canDeploy) actionBtns += `<button onclick="deployTemplate(${t.id})" class="btn btn-primary" style="padding:8px 16px; font-size:14px;"><i class="fa-solid fa-paper-plane"></i> Deploy</button>`;
+                            if (canEdit) actionBtns += `<button onclick="editTemplate(${t.id})" class="btn btn-outline" style="padding:8px 16px; font-size:14px; background:white;"><i class="fa-solid fa-pen"></i> Edit</button>`;
+                            if (canDelete) actionBtns += `<button onclick="deleteTemplate(${t.id})" style="background:none; border:none; color:var(--red, #ef4444); cursor:pointer; font-size:16px; padding:4px;" title="Delete Template"><i class="fa-solid fa-trash-can"></i></button>`;
+
                             html += `
                                 <div class="driver-item">
                                     <div class="driver-info">
@@ -1332,9 +1373,7 @@
                                         </div>
                                     </div>
                                     <div style="display:flex; align-items:center; gap:12px;">
-                                        <button onclick="deployTemplate(${t.id})" class="btn btn-primary" style="padding:8px 16px; font-size:14px;"><i class="fa-solid fa-paper-plane"></i> Deploy</button>
-                                        <button onclick="editTemplate(${t.id})" class="btn btn-outline" style="padding:8px 16px; font-size:14px; background:white;"><i class="fa-solid fa-pen"></i> Edit</button>
-                                        <button onclick="deleteTemplate(${t.id})" style="background:none; border:none; color:var(--red, #ef4444); cursor:pointer; font-size:16px; padding:4px;" title="Delete Template"><i class="fa-solid fa-trash-can"></i></button>
+                                        ${actionBtns}
                                     </div>
                                 </div>
                             `;
@@ -1393,6 +1432,11 @@
         };
 
         function loadAssignedRoutes() {
+            const isSuper = currentUser && currentUser.is_superadmin;
+            const perms = (currentUser && currentUser.permissions) || [];
+            const canEditRoute = isSuper || perms.includes('routes.edit');
+            const canUnassign = isSuper || perms.includes('routes.delete') || perms.includes('routes.assign_driver');
+
             fetch('/api/assigned_routes')
                 .then(async res => { if (!res.ok) { let text = await res.text(); throw new Error(text); } return res.json(); })
                 .then(data => {
@@ -1401,6 +1445,13 @@
                         html = '<div style="padding: 24px; text-align: center; color: var(--text-muted);">No routes are currently assigned.</div>';
                     } else {
                         data.assigned_routes.forEach(r => {
+                            let actionBtns = '';
+                            if (canEditRoute) {
+                                actionBtns += `<button onclick="editAssignedRoute(${r.id}, '${r.truck_id}')" class="btn btn-outline" style="padding:8px 14px; font-size:13px; background:white;"><i class="fa-solid fa-pen"></i> Edit Route</button>`;
+                            }
+                            if (canUnassign) {
+                                actionBtns += `<button onclick="unassignRoute(${r.id}, '${r.truck_id}')" class="btn btn-outline" style="padding:8px 14px; font-size:13px; color:var(--red); border-color:#fca5a5; background:white;" title="Clear this assignment manually"><i class="fa-solid fa-xmark"></i> Unassign</button>`;
+                            }
                             html += `
                                 <div class="driver-item" style="border-left: 4px solid var(--primary);">
                                     <div class="driver-info">
@@ -1414,8 +1465,7 @@
                                         </div>
                                     </div>
                                     <div style="display:flex; align-items:center; gap:8px;">
-                                        <button onclick="editAssignedRoute(${r.id}, '${r.truck_id}')" class="btn btn-outline" style="padding:8px 14px; font-size:13px; background:white;"><i class="fa-solid fa-pen"></i> Edit Route</button>
-                                        <button onclick="unassignRoute(${r.id}, '${r.truck_id}')" class="btn btn-outline" style="padding:8px 14px; font-size:13px; color:var(--red); border-color:#fca5a5; background:white;" title="Clear this assignment manually"><i class="fa-solid fa-xmark"></i> Unassign</button>
+                                        ${actionBtns}
                                     </div>
                                 </div>
                             `;
@@ -1454,6 +1504,10 @@
         };
 
         function loadDrivers() {
+            const isSuper = currentUser && currentUser.is_superadmin;
+            const perms = (currentUser && currentUser.permissions) || [];
+            const canDeleteDriver = isSuper || perms.includes('drivers.delete');
+
             fetch('/api/drivers')
                 .then(async res => { if (!res.ok) { let text = await res.text(); throw new Error(text); } return res.json(); })
                 .then(data => {
@@ -1475,7 +1529,7 @@
                                     </div>
                                     <div style="display:flex; align-items:center; gap:12px;">
                                         <div class="driver-badge"><i class="fa-solid fa-truck" style="margin-right:4px;"></i> Truck ${d.truck_id || 1}</div>
-                                        <button onclick="deleteDriver(${d.id})" style="background:none; border:none; color:var(--red, #ef4444); cursor:pointer; font-size:16px; padding:4px;" title="Delete Driver"><i class="fa-solid fa-trash-can"></i></button>
+                                        ${canDeleteDriver ? `<button onclick="deleteDriver(${d.id})" style="background:none; border:none; color:var(--red, #ef4444); cursor:pointer; font-size:16px; padding:4px;" title="Delete Driver"><i class="fa-solid fa-trash-can"></i></button>` : ''}
                                     </div>
                                 </div>
                             `;
@@ -1626,13 +1680,20 @@ Do you want to proceed and apply these changes permanently?`;
             const btnNext = document.getElementById('btn-cust-next');
             if (!listEl) return;
 
+            const isSuper = currentUser && currentUser.is_superadmin;
+            const perms = (currentUser && currentUser.permissions) || [];
+            const canAddToTemplate = isSuper || perms.includes('templates.add_customer');
+            const canEditCust = isSuper || perms.includes('customers.edit');
+            const canArchiveCust = isSuper || perms.includes('customers.archive');
+            const canCreateCust = isSuper || perms.includes('customers.create');
+
             if (!masterCustomers || masterCustomers.length === 0) {
                 listEl.innerHTML = `
                     <div style="padding: 36px 20px; text-align: center; color: var(--text-muted);">
                         <div style="font-size: 32px; margin-bottom: 8px; color: #cbd5e1;"><i class="fa-solid fa-users"></i></div>
                         <div style="font-size: 15px; font-weight: 600; color: var(--text-main);">No registered customers found</div>
                         <p style="font-size: 13px; margin: 4px 0 16px 0;">Add your first customer to the permanent master database to get started.</p>
-                        <button onclick="openAddCustomerModal()" class="btn btn-primary" style="font-size: 13px; padding: 8px 16px;"><i class="fa-solid fa-plus"></i> Add First Customer</button>
+                        ${canCreateCust ? `<button onclick="openAddCustomerModal()" class="btn btn-primary" style="font-size: 13px; padding: 8px 16px;"><i class="fa-solid fa-plus"></i> Add First Customer</button>` : ''}
                     </div>
                 `;
                 if (pageInfo) pageInfo.innerText = 'Showing 0 customers';
@@ -1673,6 +1734,17 @@ Do you want to proceed and apply these changes permanently?`;
                     </div>`;
                 }
 
+                let actionBtns = '';
+                if (canAddToTemplate) {
+                    actionBtns += `<button onclick="openAddToTemplateModal(${c.id}, '${escapeJs(c.name)}', '${escapeJs(c.address)}')" class="btn btn-primary" style="padding:7px 12px; font-size:13px;" title="Add directly to a saved template"><i class="fa-solid fa-folder-plus"></i> Add to Template</button>`;
+                }
+                if (canEditCust) {
+                    actionBtns += `<button onclick="openEditCustomerModal(${c.id})" class="btn btn-outline" style="padding:7px 10px; font-size:13px; background:white;" title="Edit customer details"><i class="fa-solid fa-pen"></i> Edit</button>`;
+                }
+                if (canArchiveCust) {
+                    actionBtns += `<button onclick="archiveCustomer(${c.id}, '${escapeJs(c.name)}')" class="btn btn-outline" style="padding:7px 10px; font-size:13px; color:var(--red, #ef4444); border-color:#fca5a5; background:white;" title="Delete Customer"><i class="fa-solid fa-trash-can"></i> Delete</button>`;
+                }
+
                 html += `
                     <div class="driver-item cust-item">
                         <div style="display:flex; align-items:flex-start; gap:14px; flex:1; min-width:0;">
@@ -1694,15 +1766,7 @@ Do you want to proceed and apply these changes permanently?`;
                             </div>
                         </div>
                         <div class="cust-actions">
-                            <button onclick="openAddToTemplateModal(${c.id}, '${escapeJs(c.name)}', '${escapeJs(c.address)}')" class="btn btn-primary" style="padding:7px 12px; font-size:13px;" title="Add directly to a saved template">
-                                <i class="fa-solid fa-folder-plus"></i> Add to Template
-                            </button>
-                            <button onclick="openEditCustomerModal(${c.id})" class="btn btn-outline" style="padding:7px 10px; font-size:13px; background:white;" title="Edit customer details">
-                                <i class="fa-solid fa-pen"></i> Edit
-                            </button>
-                            <button onclick="archiveCustomer(${c.id}, '${escapeJs(c.name)}')" class="btn btn-outline" style="padding:7px 10px; font-size:13px; color:var(--red, #ef4444); border-color:#fca5a5; background:white;" title="Delete Customer">
-                                <i class="fa-solid fa-trash-can"></i> Delete
-                            </button>
+                            ${actionBtns}
                         </div>
                     </div>
                 `;
@@ -2451,6 +2515,26 @@ Do you want to proceed and apply these changes permanently?`;
             const cardUsers = document.getElementById('card-user-management');
             if (cardUsers && !hasPerm('users.view')) cardUsers.style.display = 'none';
 
+            // Quick actions container: hide if none of the cards are visible
+            const quickActionsSec = document.getElementById('quick-actions-section');
+            const hasAnyQuickAction = hasPerm('routes.generate_view') || hasPerm('routes.view') || hasPerm('tracking.view_map') || hasPerm('customers.view') || hasPerm('templates.view') || hasPerm('users.view');
+            if (quickActionsSec) {
+                quickActionsSec.style.display = hasAnyQuickAction ? 'block' : 'none';
+            }
+
+            // Assigned routes container: hide if user has no route permissions
+            const assignedSec = document.getElementById('assigned-routes-section');
+            if (assignedSec) {
+                const canViewAssigned = hasPerm('routes.view') || hasPerm('routes.assign_driver');
+                assignedSec.style.display = canViewAssigned ? 'block' : 'none';
+            }
+
+            // No permissions banner
+            const noPermBanner = document.getElementById('no-permissions-banner');
+            if (noPermBanner) {
+                noPermBanner.style.display = (!isSuper && perms.length === 0) ? 'block' : 'none';
+            }
+
             // Navigation tabs
             const tabCust = document.getElementById('tab-btn-customers');
             if (tabCust && !hasPerm('customers.view')) tabCust.style.display = 'none';
@@ -2471,6 +2555,22 @@ Do you want to proceed and apply these changes permanently?`;
             const btnImportCust = document.getElementById('btn-import-customers');
             if (btnImportCust && !(hasPerm('customers.import_excel') || hasPerm('customers.import_word') || hasPerm('customers.import_csv'))) {
                 btnImportCust.style.display = 'none';
+            }
+
+            const btnSyncTemplates = document.getElementById('btn-sync-template-customers');
+            if (btnSyncTemplates && !hasPerm('templates.edit')) {
+                btnSyncTemplates.style.display = 'none';
+            }
+
+            const templateDropdownWrapper = document.querySelector('.template-dropdown-wrapper');
+            if (templateDropdownWrapper && !hasPerm('customers.export') && !hasPerm('customers.view')) {
+                templateDropdownWrapper.style.display = 'none';
+            }
+
+            // Template management action buttons
+            const btnGenTemplate = document.getElementById('btn-generate-template');
+            if (btnGenTemplate && !hasPerm('routes.generate_view') && !hasPerm('templates.create')) {
+                btnGenTemplate.style.display = 'none';
             }
 
             // Driver management action button
@@ -3124,27 +3224,47 @@ Do you want to proceed and apply these changes permanently?`;
             }
         }
 
-        window.onload = function() {
-            initAuthAndPermissions();
-            loadDrivers();
-            loadTemplates();
-            loadAssignedRoutes();
-            loadMasterCustomers();
+        window.onload = async function() {
+            await initAuthAndPermissions();
+
+            const isSuper = currentUser && currentUser.is_superadmin;
+            const perms = (currentUser && currentUser.permissions) || [];
+            const hasPerm = (p) => isSuper || perms.includes(p);
+
+            if (hasPerm('drivers.view')) loadDrivers();
+            if (hasPerm('templates.view')) loadTemplates();
+            if (hasPerm('routes.view') || hasPerm('routes.assign_driver')) loadAssignedRoutes();
+            if (hasPerm('customers.view')) loadMasterCustomers();
+            if (hasPerm('users.view')) loadAdminUsers();
 
             // Determine active tab from URL query param, hash, or server initial tab
             const urlParams = new URLSearchParams(window.location.search);
             const queryTab = urlParams.get('tab');
             const hashTab = window.location.hash ? window.location.hash.replace('#', '') : null;
-            const startTab = queryTab || hashTab || (typeof SERVER_INITIAL_TAB !== 'undefined' ? SERVER_INITIAL_TAB : 'overview');
+            let startTab = queryTab || hashTab || (typeof SERVER_INITIAL_TAB !== 'undefined' ? SERVER_INITIAL_TAB : 'overview');
+
+            const tabPermMap = {
+                'customers': 'customers.view',
+                'templates': 'templates.view',
+                'drivers': 'drivers.view',
+                'users': 'users.view'
+            };
+            if (tabPermMap[startTab] && !hasPerm(tabPermMap[startTab])) {
+                startTab = 'overview';
+            }
             switchAdminTab(startTab);
 
             // Auto-refresh assigned routes & driver status every 10s so completed routes vanish live
             setInterval(() => {
                 if (currentActiveTab === 'overview') {
-                    loadAssignedRoutes();
-                    loadDrivers();
+                    if (hasPerm('routes.view') || hasPerm('routes.assign_driver')) loadAssignedRoutes();
+                    if (hasPerm('drivers.view')) loadDrivers();
                 } else if (currentActiveTab === 'drivers') {
-                    loadDrivers();
+                    if (hasPerm('drivers.view')) loadDrivers();
+                } else if (currentActiveTab === 'templates') {
+                    if (hasPerm('templates.view')) loadTemplates();
+                } else if (currentActiveTab === 'customers') {
+                    if (hasPerm('customers.view')) loadMasterCustomers();
                 }
             }, 10000);
         };

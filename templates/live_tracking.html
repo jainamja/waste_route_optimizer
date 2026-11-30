@@ -441,8 +441,8 @@
             <button type="button" class="theme-toggle-btn" onclick="window.toggleTheme()" aria-label="Toggle light/dark theme" title="Toggle theme">
                 <i class="fa-solid fa-moon"></i>
             </button>
-            <a href="/" class="btn btn-outline"><i class="fa-solid fa-house"></i> Control Panel</a>
-            <a href="/routes" class="btn btn-primary"><i class="fa-solid fa-route"></i> Route Dashboard</a>
+            <a href="/" id="btn-nav-control-panel" class="btn btn-outline"><i class="fa-solid fa-house"></i> Control Panel</a>
+            <a href="/routes" id="btn-nav-route-dashboard" class="btn btn-primary"><i class="fa-solid fa-route"></i> Route Dashboard</a>
         </div>
     </div>
     
@@ -509,6 +509,39 @@
         let activeRouteLayers = {}; // tId -> route layer state
         let activeTrailLayers = {}; // tId -> Leaflet layerGroup
         let routeRenderTokens = {};
+
+        async function checkLiveTrackingPermissions() {
+            try {
+                const res = await fetch('/api/auth/me');
+                if (res.ok) {
+                    const data = await res.json();
+                    const user = data.user;
+                    if (user) {
+                        const isSuper = user.is_superadmin;
+                        const perms = user.permissions || [];
+                        const hasPerm = (p) => isSuper || perms.includes(p);
+
+                        const routeBtn = document.getElementById('btn-nav-route-dashboard');
+                        if (routeBtn && !hasPerm('routes.view')) {
+                            routeBtn.style.display = 'none';
+                        }
+
+                        const rebalBtn = document.getElementById('btn-rebalance');
+                        if (rebalBtn && !hasPerm('routes.reoptimize') && !hasPerm('routes.edit')) {
+                            rebalBtn.style.display = 'none';
+                        }
+
+                        const msgBtn = document.getElementById('btn-admin-messages');
+                        if (msgBtn && !hasPerm('tracking.driver_chat')) {
+                            msgBtn.style.display = 'none';
+                        }
+                    }
+                }
+            } catch (e) {
+                console.error('Error fetching permissions for live tracking:', e);
+            }
+        }
+        checkLiveTrackingPermissions();
 
         const TRUCK_COLORS = [
             '#2563eb', // Blue

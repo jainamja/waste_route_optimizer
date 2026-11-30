@@ -3092,7 +3092,7 @@ def permission_required(permission_key):
             if not user:
                 if request.is_json or request.path.startswith('/api/'):
                     return jsonify({'error': 'Unauthorized: Login required'}), 401
-                return redirect(url_for('login'))
+                return redirect(url_for('login', next=request.path))
             if user.role != 'ADMIN':
                 return jsonify({'error': 'Forbidden: Admin access required'}), 403
             if not user_has_permission(user, permission_key):
@@ -3107,7 +3107,7 @@ def permission_required(permission_key):
                         pass
                     return jsonify({'error': f"Forbidden: You do not have permission '{permission_key}' to perform this action"}), 403
                 flash("Access denied: You do not have permission to access this feature.", "error")
-                return redirect(url_for('dashboard'))
+                return render_template('admin_dashboard.html', initial_tab='overview', access_error=f"Forbidden: You do not have permission '{permission_key}' to access this feature"), 403
             return f(*args, **kwargs)
         return decorated_function
     return decorator
@@ -3120,7 +3120,7 @@ def any_permission_required(*permission_keys):
             if not user:
                 if request.is_json or request.path.startswith('/api/'):
                     return jsonify({'error': 'Unauthorized: Login required'}), 401
-                return redirect(url_for('login'))
+                return redirect(url_for('login', next=request.path))
             if user.role != 'ADMIN':
                 return jsonify({'error': 'Forbidden: Admin access required'}), 403
             has_any = any(user_has_permission(user, pk) for pk in permission_keys)
@@ -3136,7 +3136,7 @@ def any_permission_required(*permission_keys):
                         pass
                     return jsonify({'error': 'Forbidden: Insufficient permissions to perform this action'}), 403
                 flash("Access denied: You do not have permission to access this feature.", "error")
-                return redirect(url_for('dashboard'))
+                return render_template('admin_dashboard.html', initial_tab='overview', access_error="Forbidden: Insufficient permissions to access this feature"), 403
             return f(*args, **kwargs)
         return decorated_function
     return decorator
@@ -3406,6 +3406,7 @@ def privacy_policy():
     return render_template('privacy_policy.html')
 
 @app.route('/generate')
+@app.route('/select-start-point')
 @permission_required('routes.generate_view')
 def index():
     return render_template('select_start_point.html')
@@ -3415,17 +3416,37 @@ def index():
 @app.route('/admin')
 @admin_required
 def dashboard():
+    caller = get_current_user()
     initial_tab = request.args.get('tab', 'overview')
     if initial_tab in ['customers', 'master-customers']:
+        if not (getattr(caller, 'is_superadmin', False) or user_has_permission(caller, 'customers.view')):
+            if request.is_json or request.path.startswith('/api/'):
+                return jsonify({'error': "Forbidden: You do not have permission 'customers.view'"}), 403
+            return render_template('admin_dashboard.html', initial_tab='overview', access_error="Forbidden: Access to Master Customers denied"), 403
         try:
             migrate_saved_template_customers_to_master()
         except Exception:
             pass
+    elif initial_tab == 'templates':
+        if not (getattr(caller, 'is_superadmin', False) or user_has_permission(caller, 'templates.view')):
+            if request.is_json or request.path.startswith('/api/'):
+                return jsonify({'error': "Forbidden: You do not have permission 'templates.view'"}), 403
+            return render_template('admin_dashboard.html', initial_tab='overview', access_error="Forbidden: Access to Saved Templates denied"), 403
+    elif initial_tab == 'drivers':
+        if not (getattr(caller, 'is_superadmin', False) or user_has_permission(caller, 'drivers.view')):
+            if request.is_json or request.path.startswith('/api/'):
+                return jsonify({'error': "Forbidden: You do not have permission 'drivers.view'"}), 403
+            return render_template('admin_dashboard.html', initial_tab='overview', access_error="Forbidden: Access to Driver Management denied"), 403
+    elif initial_tab == 'users':
+        if not (getattr(caller, 'is_superadmin', False) or user_has_permission(caller, 'users.view')):
+            if request.is_json or request.path.startswith('/api/'):
+                return jsonify({'error': "Forbidden: You do not have permission 'users.view'"}), 403
+            return render_template('admin_dashboard.html', initial_tab='overview', access_error="Forbidden: Access to User Management denied"), 403
     return render_template('admin_dashboard.html', initial_tab=initial_tab)
 
 @app.route('/master-customers')
 @app.route('/admin/customers')
-@admin_required
+@permission_required('customers.view')
 def admin_customers_page():
     try:
         migrate_saved_template_customers_to_master()
@@ -3435,7 +3456,7 @@ def admin_customers_page():
 
 @app.route('/saved-templates')
 @app.route('/admin/templates')
-@admin_required
+@permission_required('templates.view')
 def admin_templates_page():
     return render_template('admin_dashboard.html', initial_tab='templates')
 
@@ -8964,7 +8985,7 @@ def validate_and_check_duplicates(data_rows):
 
 
 @app.route('/api/master_customers/import_preview', methods=['POST'])
-@admin_required
+@any_permission_required('customers.import_excel', 'customers.import_word', 'customers.import_csv')
 def master_customers_import_preview():
     if 'file' not in request.files:
         return jsonify({'success': False, 'error': 'No file uploaded'}), 400
@@ -9023,7 +9044,7 @@ def master_customers_import_preview():
 
 
 @app.route('/api/master_customers/import_confirm', methods=['POST'])
-@admin_required
+@any_permission_required('customers.import_excel', 'customers.import_word', 'customers.import_csv')
 def master_customers_import_confirm():
     data = request.get_json(silent=True) or {}
     preview_id = data.get('preview_id')
@@ -9151,7 +9172,7 @@ def master_customers_import_confirm():
 
 
 @app.route('/api/master_customers/import_error_report/<preview_id>', methods=['GET'])
-@admin_required
+@any_permission_required('customers.import_excel', 'customers.import_word', 'customers.import_csv')
 def master_customers_import_error_report(preview_id):
     cached = import_preview_cache.get(preview_id)
     if not cached:

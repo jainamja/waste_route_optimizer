@@ -611,7 +611,7 @@
         <div style="display:flex; gap:12px; align-items:center;">
             <button onclick="openAddStopModal()" class="btn btn-primary" id="add-stop-btn" style="background:#10b981; border:none; display:none;"><i class="fa-solid fa-plus"></i> Add Stop</button>
             
-            <a href="/live" class="btn btn-primary" target="_blank" style="text-decoration:none;"><i class="fa-solid fa-satellite-dish"></i> Open Live Tracking</a>
+            <a href="/live" class="btn btn-primary" id="btn-open-live-tracking" target="_blank" style="text-decoration:none;"><i class="fa-solid fa-satellite-dish"></i> Open Live Tracking</a>
             <button onclick="document.getElementById('save-template-modal').style.display='flex'" class="btn btn-outline" id="save-template-btn" style="display:none;">
                 <i class="fa-solid fa-bookmark"></i> Save as Template
             </button>
@@ -621,7 +621,7 @@
             <button type="button" class="theme-toggle-btn" onclick="window.toggleTheme()" aria-label="Toggle light/dark theme" title="Toggle theme">
                 <i class="fa-solid fa-moon"></i>
             </button>
-            <a href="/" class="btn" style="background:var(--primary); color:white; border:none; margin-left:8px; text-decoration:none;"><i class="fa-solid fa-house"></i> Control Panel</a>
+            <a href="/" id="btn-nav-control-panel" class="btn" style="background:var(--primary); color:white; border:none; margin-left:8px; text-decoration:none;"><i class="fa-solid fa-house"></i> Control Panel</a>
             <a href="/logout" class="btn" style="background:var(--border); color:var(--text-main); text-decoration:none; margin-left:8px;"><i class="fa-solid fa-arrow-right-from-bracket"></i> Logout</a>
         </div>
     </div>
@@ -631,7 +631,7 @@
         <i class="fa-solid fa-map-location-dot"></i>
         <h2 class="heading">No Routes Active</h2>
         <p>You haven't generated any optimized routes yet. Please return to the Setup page to configure your fleet and upload your stops.</p>
-        <a href="/" class="btn btn-primary">Go to Setup</a>
+        <a href="/" id="btn-empty-go-to-setup" class="btn btn-primary">Go to Setup</a>
     </div>
 
     <div id="error-state" class="empty-state" style="display: none;">
@@ -794,6 +794,36 @@
             setTimeout(() => { map.invalidateSize(); }, 500);
         }
 
+        let currentUser = null;
+        async function checkLiveDashboardPermissions() {
+            try {
+                const res = await fetch('/api/auth/me');
+                if (res.ok) {
+                    const authData = await res.json();
+                    currentUser = authData.user;
+                    if (currentUser) {
+                        const isSuper = currentUser.is_superadmin;
+                        const perms = currentUser.permissions || [];
+                        const hasPerm = (p) => isSuper || perms.includes(p);
+
+                        const liveBtn = document.getElementById('btn-open-live-tracking');
+                        if (liveBtn && !hasPerm('tracking.view_map')) {
+                            liveBtn.style.display = 'none';
+                        }
+
+                        if (!hasPerm('routes.generate_view')) {
+                            const setupNav = document.getElementById('btn-nav-control-panel');
+                            if (setupNav) setupNav.style.display = 'none';
+                            const emptySetup = document.getElementById('btn-empty-go-to-setup');
+                            if (emptySetup) emptySetup.style.display = 'none';
+                        }
+                    }
+                }
+            } catch (e) {
+                console.error('Failed to fetch user permissions in live dashboard:', e);
+            }
+        }
+
         function loadData() {
             const setDisplay = (id, val) => {
                 let el = document.getElementById(id);
@@ -838,9 +868,28 @@
                     setDisplay('error-state', 'none');
                     setDisplay('dashboard-content', 'flex');
                     setDisplay('live-indicator', 'flex');
-                    setDisplay('export-btn', 'inline-flex');
-                    setDisplay('add-stop-btn', 'inline-flex');
-                    setDisplay('save-template-btn', resData.is_from_template ? 'none' : 'inline-flex');
+
+                    const isSuper = currentUser && currentUser.is_superadmin;
+                    const perms = (currentUser && currentUser.permissions) || [];
+                    const hasPerm = (p) => !currentUser || isSuper || perms.includes(p);
+
+                    if (hasPerm('customers.export')) {
+                        setDisplay('export-btn', 'inline-flex');
+                    } else {
+                        setDisplay('export-btn', 'none');
+                    }
+
+                    if (hasPerm('routes.edit')) {
+                        setDisplay('add-stop-btn', 'inline-flex');
+                    } else {
+                        setDisplay('add-stop-btn', 'none');
+                    }
+
+                    if (hasPerm('templates.create') && !resData.is_from_template) {
+                        setDisplay('save-template-btn', 'inline-flex');
+                    } else {
+                        setDisplay('save-template-btn', 'none');
+                    }
                     
                     updateHeaderStats();
                     renderMap();
@@ -1013,6 +1062,19 @@
                     let popupHtml = `<div class="map-popup-card">`;
                     customersHere.forEach(c => {
                         let isDone = c.status === 'COMPLETED';
+                        const isSuper = currentUser && currentUser.is_superadmin;
+                        const perms = (currentUser && currentUser.permissions) || [];
+                        const canMark = !currentUser || isSuper || perms.includes('routes.mark_collected');
+                        let markBtnHtml = '';
+                        if (canMark) {
+                            markBtnHtml = `
+                                <button class="btn btn-sm ${isDone ? '' : 'btn-primary'}" onclick="markCompleted(${c.id})" ${isDone ? 'disabled style="background:var(--bg); color:var(--text-muted); border:1px solid var(--border);"' : ''}>
+                                    ${isDone ? '<i class="fa-solid fa-check"></i> Completed' : 'Mark Completed'}
+                                </button>
+                            `;
+                        } else if (isDone) {
+                            markBtnHtml = `<span style="font-size:12px; color:var(--green); font-weight:600;"><i class="fa-solid fa-check"></i> Completed</span>`;
+                        }
                         popupHtml += `
                             <div style="margin-bottom:12px; border-bottom:1px solid var(--border); padding-bottom:12px;">
                                 <h4>${escapeHtml(c.name)}</h4>
@@ -1020,9 +1082,7 @@
                                     ${c.phone ? '<i class="fa-solid fa-phone"></i> ' + escapeHtml(c.phone) + '<br>' : ''}
                                     ${c.address ? '<i class="fa-solid fa-location-dot"></i> ' + escapeHtml(c.address) : ''}
                                 </p>
-                                <button class="btn btn-sm ${isDone ? '' : 'btn-primary'}" onclick="markCompleted(${c.id})" ${isDone ? 'disabled style="background:var(--bg); color:var(--text-muted); border:1px solid var(--border);"' : ''}>
-                                    ${isDone ? '<i class="fa-solid fa-check"></i> Completed' : 'Mark Completed'}
-                                </button>
+                                ${markBtnHtml}
                             </div>
                         `;
                     });
@@ -1146,6 +1206,12 @@
                 }
             });
 
+            const isSuper = currentUser && currentUser.is_superadmin;
+            const perms = (currentUser && currentUser.permissions) || [];
+            const canEditCust = !currentUser || isSuper || perms.includes('customers.edit');
+            const canEditRoute = !currentUser || isSuper || perms.includes('routes.edit');
+            const canAssignDriver = !currentUser || isSuper || perms.includes('routes.assign_driver');
+
             Object.keys(trucksInfo).sort((a, b) => parseInt(a) - parseInt(b)).forEach((t, i) => {
                 let info = trucksInfo[t];
                 let pct = Math.round((info.completed / info.total) * 100) || 0;
@@ -1231,8 +1297,8 @@
                                             <div class="stop-name" style="display:flex; align-items:center; ${nameDec}">${displayName}${confHtml}</div>
                                             ${!isDone && !isDepot ? `
                                                 <div style="display:flex; align-items:center; gap:2px; margin-left:8px;">
-                                                    <button onclick="openEditCustomerModal(${customer.id}, '${currentSr}', ${actualTruckId})" style="background:none; border:none; color:#4f46e5; cursor:pointer; padding:4px 6px; border-radius:6px; font-size:13px;" title="Edit Customer Details"><i class="fa-solid fa-pen-to-square"></i></button>
-                                                    <button onclick="removeStop(${customer.id}, ${customer.truck})" style="background:none; border:none; color:#ef4444; cursor:pointer; padding:4px 6px; border-radius:6px; font-size:13px;" title="Remove Stop"><i class="fa-solid fa-trash"></i></button>
+                                                    ${canEditCust ? `<button onclick="openEditCustomerModal(${customer.id}, '${currentSr}', ${actualTruckId})" style="background:none; border:none; color:#4f46e5; cursor:pointer; padding:4px 6px; border-radius:6px; font-size:13px;" title="Edit Customer Details"><i class="fa-solid fa-pen-to-square"></i></button>` : ''}
+                                                    ${canEditRoute ? `<button onclick="removeStop(${customer.id}, ${customer.truck})" style="background:none; border:none; color:#ef4444; cursor:pointer; padding:4px 6px; border-radius:6px; font-size:13px;" title="Remove Stop"><i class="fa-solid fa-trash"></i></button>` : ''}
                                                 </div>
                                             ` : ''}
                                         </div>
@@ -1277,11 +1343,13 @@
                         
                         ${stopsListHtml}
 
+                        ${canAssignDriver ? `
                         <div style="display:flex;gap:10px;margin-top:16px;">
                             <button onclick="openAssignModal('${t}')" style="flex:1;display:flex;align-items:center;justify-content:center;gap:8px;padding:10px 0;border:none;border-radius:10px;background:${assignedDriver ? '#10b981' : 'var(--primary)'};color:white;font-size:13px;font-weight:600;cursor:pointer;font-family:Inter,sans-serif;">
                                 ${assignBtnLabel}
                             </button>
                         </div>
+                        ` : ''}
                         <div style="display:flex;gap:10px;margin-top:10px;">
                             <a href="${dirUrl}" target="_blank" style="flex:1;display:flex;align-items:center;justify-content:center;gap:8px;padding:10px 0;border:1px solid var(--border);border-radius:10px;text-decoration:none;color:var(--text-main);font-size:13px;font-weight:600;background:white;">
                                 <i class="fa-solid fa-map-location-dot" style="color:var(--primary);"></i> Map
@@ -2031,7 +2099,10 @@
             btn.disabled = false;
         };
 
-        window.onload = loadData;
+        window.onload = async function() {
+            await checkLiveDashboardPermissions();
+            loadData();
+        };
     </script>
 </body>
 </html>
