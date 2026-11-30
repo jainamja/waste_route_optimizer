@@ -308,7 +308,7 @@ class TestAdversarialSecurity(unittest.TestCase):
             db.session.commit()
 
         admin_token = generate_auth_token(self.admin)
-        res = self.client.get(f'/download_excel?admin_token={admin_token}')
+        res = self.client.get('/download_excel', headers={'X-Admin-Token': admin_token})
         self.assertEqual(res.status_code, 200)
 
         # Parse downloaded excel file and inspect cells

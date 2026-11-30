@@ -109,7 +109,9 @@ class TestAdminMobileAuth(unittest.TestCase):
         token = generate_auth_token(self.admin)
         res = self.client.get(f'/api/admin_token_auth?token={token}&next=/dashboard')
         self.assertEqual(res.status_code, 302)
-        self.assertIn(f'/dashboard?admin_token={token}', res.headers.get('Location', ''))
+        # Security: token MUST NOT be leaked in the Location redirect URL
+        self.assertEqual(res.headers.get('Location'), '/dashboard')
+        self.assertNotIn('admin_token=', res.headers.get('Location', ''))
         
         # Verify session was set
         with self.client.session_transaction() as sess:
@@ -122,9 +124,9 @@ class TestAdminMobileAuth(unittest.TestCase):
 
         from waste_route_optimizer import generate_auth_token
         token = generate_auth_token(self.admin)
-        # With valid signed admin_token query parameter -> 200 OK
+        # Security: admin_token query parameter is strictly rejected to prevent URL token leakage and session bypass
         res_auth = self.client.get(f'/api/templates?admin_token={token}')
-        self.assertEqual(res_auth.status_code, 200)
+        self.assertEqual(res_auth.status_code, 401)
 
         # Raw integer ID MUST fail with 401
         res_raw_id = self.client.get(f'/api/templates?admin_token={self.admin.id}')

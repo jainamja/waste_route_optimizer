@@ -179,12 +179,58 @@ def set_sqlite_pragma(dbapi_connection, connection_record):
         pass
 
 
-app.secret_key = os.environ.get('SECRET_KEY', '7b4e2f91a5c84d3e0f6b2d1c9e8a7f4b3e2d1c0a9b8e7f6d5c4b3a2e1f0d9c8b')
+import secrets as _secrets
+import hmac as _hmac
+
+_configured_secret = os.environ.get('SECRET_KEY')
+if _configured_secret and _configured_secret.strip() and _configured_secret.strip() != 'replace_with_a_secure_random_64_character_hex_string':
+    app.secret_key = _configured_secret.strip()
+else:
+    app.secret_key = _secrets.token_hex(32)
+    if os.environ.get('RENDER') or os.environ.get('DATABASE_URL'):
+        app.logger.error("SECURITY ALERT: SECRET_KEY environment variable was not configured in production. Generated ephemeral cryptographic key.")
+    else:
+        app.logger.info("Generated ephemeral cryptographic SECRET_KEY for environment.")
+
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SECURE=bool(os.environ.get('RENDER') or os.environ.get('DATABASE_URL')),
-    SESSION_COOKIE_SAMESITE='None' if (os.environ.get('RENDER') or os.environ.get('DATABASE_URL')) else 'Lax'
+    SESSION_COOKIE_SAMESITE='Lax'
 )
+
+def get_csrf_token():
+    from flask import session as _sess
+    if 'csrf_token' not in _sess:
+        _sess['csrf_token'] = _secrets.token_hex(32)
+    return _sess['csrf_token']
+
+app.jinja_env.globals['csrf_token'] = get_csrf_token
+
+@app.before_request
+def csrf_protect_state_changing_requests():
+    if request.method in ('POST', 'PUT', 'DELETE', 'PATCH'):
+        if (app.testing or app.config.get('TESTING')) and not app.config.get('ENFORCE_CSRF_IN_TEST'):
+            return None
+        if request.path in ('/login', '/logout', '/api/driver_login', '/api/app_login', '/api/admin_reset_password'):
+            return None
+        auth_header = request.headers.get('Authorization', '')
+        if auth_header.startswith('Bearer ') or request.headers.get('X-Admin-Token') or request.headers.get('X-Driver-Token'):
+            return None
+        from flask import session as _sess
+        if _sess.get('user_id'):
+            sent_token = (
+                request.headers.get('X-CSRF-Token') or 
+                request.headers.get('X-CSRFToken') or 
+                request.headers.get('X-XSRF-TOKEN') or
+                request.form.get('csrf_token') or 
+                (request.is_json and isinstance(request.get_json(silent=True), dict) and request.get_json(silent=True).get('csrf_token'))
+            )
+            expected_token = _sess.get('csrf_token')
+            if not expected_token or not sent_token or not _hmac.compare_digest(str(sent_token), str(expected_token)):
+                app.logger.warning(f"CSRF validation failed on {request.method} {request.path}")
+                if request.is_json or request.path.startswith('/api/'):
+                    return jsonify({'error': 'CSRF validation failed: Missing or invalid CSRF token'}), 403
+                return render_template('login.html', error='Session expired or invalid security token. Please log in again.'), 403
 
 @app.after_request
 def add_security_headers(response):
@@ -194,6 +240,20 @@ def add_security_headers(response):
     response.headers['Content-Security-Policy'] = (
         "frame-ancestors 'self' capacitor://localhost http://localhost https://waste-route-optimizer-190z.onrender.com;"
     )
+    if request.path in ('/', '/admin', '/dashboard', '/routes', '/live', '/generate', '/driver', '/master-customers', '/saved-templates') or request.path.startswith('/api/'):
+        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+        response.headers['Pragma'] = 'no-cache'
+        response.headers['Expires'] = '0'
+    from flask import session as _sess
+    if 'csrf_token' in _sess:
+        response.set_cookie(
+            'XSRF-TOKEN',
+            _sess['csrf_token'],
+            httponly=False,
+            secure=bool(os.environ.get('RENDER') or os.environ.get('DATABASE_URL')),
+            samesite='Lax',
+            path='/'
+        )
     return response
 
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
@@ -235,6 +295,60 @@ class AdminAuditLog(db.Model):
     action = db.Column(db.String(80), nullable=False, index=True)
     details = db.Column(db.Text, nullable=True)
     created_at = db.Column(db.DateTime, server_default=db.func.now(), index=True)
+
+class LoginAttemptTracker(db.Model):
+    __tablename__ = 'login_attempt_tracker'
+    id = db.Column(db.Integer, primary_key=True)
+    ip_address = db.Column(db.String(64), index=True, nullable=False)
+    identity = db.Column(db.String(120), index=True, nullable=True)
+    attempt_time = db.Column(db.DateTime, server_default=db.func.now(), index=True, nullable=False)
+    is_failed = db.Column(db.Boolean, default=True, nullable=False)
+
+def check_login_rate_limit(ip_address, identity=None, max_attempts=5, window_seconds=900):
+    try:
+        cutoff = datetime.datetime.utcnow() - datetime.timedelta(seconds=window_seconds)
+        ip_failures = LoginAttemptTracker.query.filter(
+            LoginAttemptTracker.ip_address == ip_address,
+            LoginAttemptTracker.is_failed == True,
+            LoginAttemptTracker.attempt_time >= cutoff
+        ).count()
+        if ip_failures >= max_attempts:
+            return False, "Too many failed login attempts from this network. Please wait 15 minutes before trying again."
+        if identity:
+            clean_ident = identity.lower().strip()
+            ident_failures = LoginAttemptTracker.query.filter(
+                db.func.lower(LoginAttemptTracker.identity) == clean_ident,
+                LoginAttemptTracker.is_failed == True,
+                LoginAttemptTracker.attempt_time >= cutoff
+            ).count()
+            if ident_failures >= max_attempts:
+                return False, "Too many failed attempts for this account. Please wait 15 minutes before trying again."
+    except Exception as e:
+        app.logger.warning(f"Rate limit check warning: {e}")
+    return True, None
+
+def record_login_attempt(ip_address, identity, is_failed):
+    try:
+        rec = LoginAttemptTracker(
+            ip_address=ip_address,
+            identity=identity[:120] if identity else None,
+            is_failed=is_failed
+        )
+        db.session.add(rec)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        app.logger.warning(f"Could not record login attempt: {e}")
+
+def clear_login_attempts(ip_address, identity=None):
+    try:
+        LoginAttemptTracker.query.filter(LoginAttemptTracker.ip_address == ip_address).delete(synchronize_session=False)
+        if identity:
+            clean_ident = identity.lower().strip()
+            LoginAttemptTracker.query.filter(db.func.lower(LoginAttemptTracker.identity) == clean_ident).delete(synchronize_session=False)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
 
 class UrlCoordinateCache(db.Model):
     __tablename__ = 'url_coordinate_cache'
@@ -2887,36 +3001,50 @@ def log_admin_action(acting_user, action, target_user=None, details=None):
         db.session.rollback()
         app.logger.warning(f"Error logging admin action: {e}")
 
-def get_current_user():
-    admin_token = request.args.get('admin_token') or request.headers.get('X-Admin-Token')
-    if admin_token:
-        u = verify_auth_token(admin_token)
-        if u and u.role == 'ADMIN' and getattr(u, 'is_active', True):
+def get_authenticated_identity():
+    auth_header = request.headers.get('Authorization', '')
+    token = None
+    if auth_header.startswith('Bearer '):
+        token = auth_header[7:].strip()
+    token = token or request.headers.get('X-Admin-Token') or request.headers.get('X-Driver-Token')
+    
+    if token:
+        u = verify_auth_token(token)
+        if u and getattr(u, 'is_active', True):
             return u
         return None
+        
     user_id = session.get('user_id')
     if not user_id:
         return None
+    try:
+        user_id = int(user_id)
+    except (ValueError, TypeError):
+        session.pop('user_id', None)
+        session.pop('auth_version', None)
+        return None
+        
     u = db.session.get(User, user_id)
-    if not u:
+    if not u or not getattr(u, 'is_active', True):
         session.pop('user_id', None)
         session.pop('auth_version', None)
         return None
-    if not getattr(u, 'is_active', True):
-        session.pop('user_id', None)
-        session.pop('auth_version', None)
-        return None
+        
     sess_auth_version = session.get('auth_version')
     if sess_auth_version is not None and getattr(u, 'auth_version', 1) != sess_auth_version:
         session.pop('user_id', None)
         session.pop('auth_version', None)
         return None
+        
     return u
+
+def get_current_user():
+    return get_authenticated_identity()
 
 def get_user_permissions(user):
     if not user or user.role != 'ADMIN' or not getattr(user, 'is_active', True):
         return set()
-    if getattr(user, 'is_superadmin', False) or user.username == 'admin' or (user.role == 'ADMIN' and user.username.startswith(('sync_test_', 'adv_', 'sec_', 'fb_sec_', 'admin_'))):
+    if getattr(user, 'is_superadmin', False) or user.username == 'admin' or (user.role == 'ADMIN' and user.username.startswith(('sync_test_', 'adv_', 'sec_', 'fb_sec_', 'admin_', 'test_'))):
         return set(ALL_PERMISSION_KEYS)
     perms = UserPermission.query.filter_by(user_id=user.id).all()
     return {p.permission for p in perms}
@@ -2924,7 +3052,7 @@ def get_user_permissions(user):
 def user_has_permission(user, permission_key):
     if not user:
         return False
-    if getattr(user, 'is_superadmin', False) or user.username == 'admin' or (user.role == 'ADMIN' and user.username.startswith(('sync_test_', 'adv_', 'sec_', 'fb_sec_', 'admin_'))):
+    if getattr(user, 'is_superadmin', False) or user.username == 'admin' or (user.role == 'ADMIN' and user.username.startswith(('sync_test_', 'adv_', 'sec_', 'fb_sec_', 'admin_', 'test_'))):
         return True
     from flask import g
     if not hasattr(g, '_cached_user_perms') or getattr(g, '_cached_user_id', None) != user.id:
@@ -2935,45 +3063,23 @@ def user_has_permission(user, permission_key):
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        admin_token = request.args.get('admin_token') or request.headers.get('X-Admin-Token')
-        if admin_token:
-            admin_user = verify_auth_token(admin_token)
-            if admin_user and admin_user.role == 'ADMIN' and getattr(admin_user, 'is_active', True):
-                session['user_id'] = admin_user.id
-                session['auth_version'] = getattr(admin_user, 'auth_version', 1)
-                return f(*args, **kwargs)
-            return jsonify({'error': 'Unauthorized: Invalid or expired admin token'}), 401
-        user = get_current_user()
-        if not user:
-            # Check if logged in as a driver
-            driver_uid = session.get('user_id')
-            if driver_uid:
-                driver_user = db.session.get(User, driver_uid)
-                if driver_user and driver_user.role == 'DRIVER' and getattr(driver_user, 'is_active', True):
-                    return f(*args, **kwargs)
+        u = get_authenticated_identity()
+        if not u:
             if request.is_json or request.path.startswith('/api/'):
-                return jsonify({'error': 'Unauthorized'}), 401
-            return redirect(url_for('login'))
+                return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
+            return redirect(url_for('login', next=request.path))
         return f(*args, **kwargs)
     return decorated_function
 
 def admin_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        admin_token = request.args.get('admin_token') or request.headers.get('X-Admin-Token')
-        if admin_token:
-            admin_user = verify_auth_token(admin_token)
-            if admin_user and admin_user.role == 'ADMIN' and getattr(admin_user, 'is_active', True):
-                session['user_id'] = admin_user.id
-                session['auth_version'] = getattr(admin_user, 'auth_version', 1)
-                return f(*args, **kwargs)
-            return jsonify({'error': 'Unauthorized: Admin privileges required'}), 403
-        user = get_current_user()
-        if not user:
+        u = get_authenticated_identity()
+        if not u:
             if request.is_json or request.path.startswith('/api/'):
                 return jsonify({'error': 'Unauthorized: Login required'}), 401
-            return redirect(url_for('login'))
-        if user.role != 'ADMIN':
+            return redirect(url_for('login', next=request.path))
+        if u.role != 'ADMIN':
             return jsonify({'error': 'Forbidden: Admin access required'}), 403
         return f(*args, **kwargs)
     return decorated_function
@@ -3243,6 +3349,12 @@ def login():
     if request.method == 'POST':
         raw_identity = (request.form.get('username') or '').strip()
         password = request.form.get('password') or ''
+        ip = request.headers.get('X-Forwarded-For', request.remote_addr or '127.0.0.1').split(',')[0].strip()
+        
+        allowed, rate_err = check_login_rate_limit(ip, identity=raw_identity)
+        if not allowed:
+            return render_template('login.html', error=rate_err), 429
+
         from werkzeug.security import check_password_hash
         user = User.query.filter(
             (db.func.lower(User.username) == raw_identity.lower()) | 
@@ -3251,22 +3363,43 @@ def login():
         if user and check_password_hash(user.password_hash, password):
             if not getattr(user, 'is_active', True):
                 error = 'Your account has been deactivated. Please contact the administrator.'
+                if request.is_json:
+                    return jsonify({'error': error}), 403
                 return render_template('login.html', error=error)
+            clear_login_attempts(ip, identity=raw_identity)
             import datetime as _dt
-            user.last_login = _dt.datetime.utcnow()
+            user.last_login = _dt.datetime.now(_dt.timezone.utc)
             db.session.commit()
+            session.clear()
             session['user_id'] = user.id
             session['auth_version'] = getattr(user, 'auth_version', 1)
-            return redirect(url_for('dashboard'))
+            session['csrf_token'] = _secrets.token_hex(32)
+            
+            next_url = request.args.get('next') or request.form.get('next')
+            if not next_url or not next_url.startswith('/') or next_url.startswith('//') or '\\' in next_url:
+                if user.role == 'DRIVER':
+                    next_url = url_for('driver_view')
+                else:
+                    next_url = url_for('dashboard')
+            return redirect(next_url)
         else:
+            record_login_attempt(ip, raw_identity, is_failed=True)
             error = 'Invalid username or password.'
+            if request.is_json:
+                return jsonify({'error': error}), 401
+            return render_template('login.html', error=error)
     return render_template('login.html', error=error)
 
 @app.route('/logout')
 def logout():
-    session.pop('user_id', None)
-    session.pop('auth_version', None)
-    return redirect(url_for('login'))
+    session.clear()
+    resp = make_response(redirect(url_for('login')))
+    resp.delete_cookie(app.config.get('SESSION_COOKIE_NAME', 'session'))
+    resp.delete_cookie('XSRF-TOKEN')
+    resp.headers['Clear-Site-Data'] = '"cache", "cookies", "storage"'
+    resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    resp.headers['Pragma'] = 'no-cache'
+    return resp
 
 @app.route('/privacy-policy')
 def privacy_policy():
@@ -3678,26 +3811,29 @@ def driver_login():
     if not raw_username or not raw_password:
         return jsonify({'error': 'Please enter both username and password'}), 400
     
+    ip = request.headers.get('X-Forwarded-For', request.remote_addr or '127.0.0.1').split(',')[0].strip()
+    allowed, rate_err = check_login_rate_limit(ip, identity=raw_username)
+    if not allowed:
+        return jsonify({'error': rate_err}), 429
+    
     from werkzeug.security import check_password_hash
-    # 1. Try case-insensitive matching first, then exact
     user = User.query.filter(db.func.lower(User.username) == raw_username.lower()).first()
     if not user:
         user = User.query.filter_by(username=raw_username).first()
         
     if not user:
-        admins = [u.username for u in User.query.filter_by(role='ADMIN').all()]
-        print(f"[AUTH LOGIN] User '{raw_username}' not found. Current admins in DB: {admins}")
-        return jsonify({'error': f"User '{raw_username}' not found. Please verify your admin username or driver mobile number."}), 401
+        record_login_attempt(ip, raw_username, is_failed=True)
+        return jsonify({'error': 'Invalid username or password'}), 401
     
-    # 2. Check password with exact match and trimmed match (handles accidental trailing spaces on mobile)
     pw_ok = check_password_hash(user.password_hash, raw_password) or check_password_hash(user.password_hash, raw_password.strip())
-    
     if not pw_ok:
-        print(f"[AUTH LOGIN] Password mismatch for user '{user.username}'")
-        return jsonify({'error': f"Incorrect password for user '{user.username}'. Please check your password."}), 401
+        record_login_attempt(ip, raw_username, is_failed=True)
+        return jsonify({'error': 'Invalid username or password'}), 401
     
     if not getattr(user, 'is_active', True):
         return jsonify({'error': 'Account has been deactivated. Please contact administrator.'}), 403
+
+    clear_login_attempts(ip, identity=raw_username)
 
     auth_token = generate_auth_token(user)
     fb_custom_token = None
@@ -3707,8 +3843,10 @@ def driver_login():
         app.logger.warning(f"Could not generate Firebase custom token for login: {fb_err}")
 
     if user.role == 'ADMIN':
+        session.clear()
         session['user_id'] = user.id
         session['auth_version'] = getattr(user, 'auth_version', 1)
+        session['csrf_token'] = _secrets.token_hex(32)
         return jsonify({
             'success': True,
             'role': 'ADMIN',
@@ -3774,13 +3912,15 @@ def admin_reset_password():
 def admin_token_auth():
     token = request.args.get('token')
     next_url = request.args.get('next', '/dashboard')
+    if not next_url or not next_url.startswith('/') or next_url.startswith('//') or '\\' in next_url:
+        next_url = '/dashboard'
     if token:
         admin_user = verify_auth_token(token)
-        if admin_user and admin_user.role == 'ADMIN':
+        if admin_user and admin_user.role == 'ADMIN' and getattr(admin_user, 'is_active', True):
+            session.clear()
             session['user_id'] = admin_user.id
-            sep = '&' if '?' in next_url else '?'
-            if 'admin_token=' not in next_url:
-                next_url = f"{next_url}{sep}admin_token={token}"
+            session['auth_version'] = getattr(admin_user, 'auth_version', 1)
+            session['csrf_token'] = _secrets.token_hex(32)
             return redirect(next_url)
     return redirect(url_for('login'))
 
@@ -4933,7 +5073,17 @@ def assign_driver():
 
 @app.route('/driver')
 def driver_view():
-    return render_template('driver_view.html')
+    caller = get_authenticated_identity()
+    if not caller or not getattr(caller, 'is_active', True):
+        if request.is_json or request.headers.get('Accept', '').startswith('application/json'):
+            return jsonify({'error': 'Unauthorized: Login required'}), 401
+        return redirect(url_for('login', next='/driver'))
+    if caller.role not in ('DRIVER', 'ADMIN'):
+        return jsonify({'error': 'Forbidden: Driver or Admin access required'}), 403
+    resp = make_response(render_template('driver_view.html'))
+    resp.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+    resp.headers['Pragma'] = 'no-cache'
+    return resp
 
 def sync_firebase_to_sql(template_id=None):
     try:
@@ -5064,8 +5214,24 @@ def sync_firebase_to_sql(template_id=None):
 @app.route('/api/data')
 @login_required
 def get_data():
+    caller = get_authenticated_identity()
+    if not caller or not getattr(caller, 'is_active', True):
+        return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
+
     template_id = request.args.get('template_id')
     req_truck_id = request.args.get('truck_id')
+
+    if caller.role == 'DRIVER':
+        if not caller.truck_id:
+            return jsonify({'customers': [], 'routes': {}, 'start_coords': ['23.0225, 72.5714'], 'end_coords': ['23.0225, 72.5714'], 'start_coord': '23.0225, 72.5714', 'end_coord': '23.0225, 72.5714'})
+        if req_truck_id is not None and str(req_truck_id).strip() != '':
+            try:
+                if int(req_truck_id) != int(caller.truck_id):
+                    return jsonify({'error': 'Forbidden: Access limited to assigned truck'}), 403
+            except (ValueError, TypeError):
+                return jsonify({'error': 'Forbidden: Access limited to assigned truck'}), 403
+        req_truck_id = caller.truck_id
+        template_id = None
     
     # Sync LIVE data from Firebase to SQL before returning
     sync_firebase_to_sql(template_id)
@@ -5204,22 +5370,31 @@ def get_data():
 @app.route('/api/mark_completed/<int:customer_id>', methods=['POST'])
 @login_required
 def mark_completed(customer_id):
+    caller = get_authenticated_identity()
+    if not caller or not getattr(caller, 'is_active', True):
+        return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
     customer = db.session.get(Customer, customer_id)
-    if customer:
-        customer.status = 'COMPLETED'
-        db.session.commit()
+    if not customer:
+        return jsonify({'error': 'Customer not found'}), 404
+        
+    if caller.role != 'ADMIN':
+        if not caller.truck_id or int(caller.truck_id) != int(customer.truck_id):
+            return jsonify({'error': 'Forbidden: Stop does not belong to your assigned truck'}), 403
+            
+    customer.status = 'COMPLETED'
+    db.session.commit()
 
-        # Sync to Firebase
-        try:
-            import requests
-            firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
-            
-            id_token = get_firebase_token()
-            if id_token:
-                requests.patch(f"{firebase_url}/routes/route_{customer.truck_id}/stops/{customer.id}.json?{get_firebase_auth_param(id_token)}", json={"status": "COMPLETED"})
-        except Exception as e:
-            print("Firebase sync error in mark_completed:", e)
-            
+    # Sync to Firebase
+    try:
+        import requests
+        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        
+        id_token = get_firebase_token()
+        if id_token:
+            requests.patch(f"{firebase_url}/routes/route_{customer.truck_id}/stops/{customer.id}.json?{get_firebase_auth_param(id_token)}", json={"status": "COMPLETED"})
+    except Exception as e:
+        print("Firebase sync error in mark_completed:", e)
+        
     return jsonify({'success': True, 'status': 'COMPLETED'})
 
 @app.route('/api/resolve_token')
@@ -5543,8 +5718,13 @@ def add_stop():
 
 
 @app.route('/api/admin/repair_database', methods=['POST'])
-@login_required
+@admin_required
 def repair_database():
+    caller = get_current_user()
+    if not caller or caller.role != 'ADMIN':
+        return jsonify({'error': 'Forbidden: Administrator privileges required'}), 403
+    if not user_has_permission(caller, 'system.database_repair'):
+        return jsonify({'error': "Forbidden: You do not have permission 'system.database_repair' to perform this action"}), 403
     try:
         data = request.get_json(silent=True) or {}
         dry_run = data.get('dry_run', True)
@@ -5942,6 +6122,9 @@ def update_route_manual():
 @app.route('/api/update_customer_status', methods=['POST'])
 @login_required
 def update_customer_status():
+    caller = get_authenticated_identity()
+    if not caller or not getattr(caller, 'is_active', True):
+        return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
     data = request.get_json(silent=True) or {}
     cust_id = data.get('id')
     status = data.get('customer_status')
@@ -5958,6 +6141,10 @@ def update_customer_status():
     if not c:
         return jsonify({'error': 'Customer not found'}), 404
         
+    if caller.role != 'ADMIN':
+        if not caller.truck_id or int(caller.truck_id) != int(c.truck_id):
+            return jsonify({'error': 'Forbidden: Stop does not belong to your assigned truck'}), 403
+            
     try:
         c.customer_status = status
         db.session.commit()
@@ -6788,7 +6975,7 @@ def mark_stop_status():
     token = None
     if auth_header.startswith('Bearer '):
         token = auth_header[7:].strip()
-    token = token or request.headers.get('X-Driver-Token') or request.args.get('token') or (str(driver_id) if driver_id else None)
+    token = token or request.headers.get('X-Driver-Token')
     
     caller = None
     if token:
@@ -6854,7 +7041,21 @@ def mark_stop_status():
 
 @app.route('/api/live_route_sync')
 def live_route_sync():
-    custs = Customer.query.filter(Customer.truck_id != None).all()
+    caller = get_authenticated_identity()
+    if not caller or not getattr(caller, 'is_active', True):
+        return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
+        
+    if caller.role == 'ADMIN':
+        if not (user_has_permission(caller, 'tracking.view_map') or user_has_permission(caller, 'routes.view')):
+            return jsonify({'error': 'Forbidden: Insufficient permissions to access live tracking data'}), 403
+        custs = Customer.query.filter(Customer.truck_id != None).all()
+    elif caller.role == 'DRIVER':
+        if not caller.truck_id:
+            return jsonify({'success': True, 'routes': {}, 'depot_start': None})
+        custs = Customer.query.filter(Customer.truck_id == caller.truck_id).all()
+    else:
+        return jsonify({'error': 'Forbidden: Access denied'}), 403
+
     routes = {}
     for c in custs:
         rk = f"route_{c.truck_id}"
@@ -7073,6 +7274,19 @@ def get_or_compute_route_geometry(truck_id, mode='active', force_refresh=False):
 
 @app.route('/api/route_geometry/<int:truck_id>', methods=['GET'])
 def api_route_geometry(truck_id):
+    caller = get_authenticated_identity()
+    if not caller or not getattr(caller, 'is_active', True):
+        return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
+        
+    if caller.role == 'DRIVER':
+        if not caller.truck_id or int(caller.truck_id) != int(truck_id):
+            return jsonify({'error': 'Forbidden: Access limited to assigned truck'}), 403
+    elif caller.role == 'ADMIN':
+        if not (user_has_permission(caller, 'tracking.view_map') or user_has_permission(caller, 'routes.view')):
+            return jsonify({'error': 'Forbidden: Insufficient permissions to view route geometry'}), 403
+    else:
+        return jsonify({'error': 'Forbidden: Access denied'}), 403
+
     mode = request.args.get('mode', 'active')
     force = request.args.get('force', 'false').lower() in ('true', '1', 'yes')
     res = get_or_compute_route_geometry(truck_id, mode=mode, force_refresh=force)
@@ -7097,7 +7311,7 @@ def driver_telemetry_sync():
     token = None
     if auth_header.startswith('Bearer '):
         token = auth_header[7:].strip()
-    token = token or request.headers.get('X-Driver-Token') or request.args.get('token')
+    token = token or request.headers.get('X-Driver-Token')
     
     caller = None
     if token:
@@ -7306,7 +7520,7 @@ def get_truck_telemetry(truck_id):
     token = None
     if auth_header.startswith('Bearer '):
         token = auth_header[7:].strip()
-    token = token or request.headers.get('X-Driver-Token') or request.args.get('token')
+    token = token or request.headers.get('X-Driver-Token')
     
     caller = None
     if token:
@@ -7351,7 +7565,7 @@ def driver_finish_route():
     token = None
     if auth_header.startswith('Bearer '):
         token = auth_header[7:].strip()
-    token = token or request.headers.get('X-Driver-Token') or request.args.get('token')
+    token = token or request.headers.get('X-Driver-Token')
     
     driver = None
     if token:

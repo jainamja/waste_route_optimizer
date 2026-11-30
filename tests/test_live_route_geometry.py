@@ -3,7 +3,7 @@ import json
 import math
 from unittest.mock import patch
 from waste_route_optimizer import (
-    app, db, Customer, Metadata,
+    app, db, Customer, Metadata, User,
     haversine_distance_m,
     get_or_compute_route_geometry
 )
@@ -13,12 +13,20 @@ def client():
     app.config['TESTING'] = True
     with app.app_context():
         db.create_all()
-        # Clean test state for truck 99
+        admin = User.query.filter_by(username='admin').first()
+        if not admin:
+            admin = User(username='admin', role='ADMIN', name='Admin', is_active=True, is_superadmin=True)
+            db.session.add(admin)
         Customer.query.filter_by(truck_id=99).delete()
         Metadata.query.filter(Metadata.key.like('route_geo_99_%')).delete()
         db.session.commit()
+        admin_id = admin.id
 
     with app.test_client() as c:
+        with c.session_transaction() as sess:
+            sess['user_id'] = admin_id
+            sess['role'] = 'ADMIN'
+            sess['auth_version'] = 1
         yield c
 
     with app.app_context():

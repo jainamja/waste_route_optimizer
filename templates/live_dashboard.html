@@ -357,40 +357,39 @@
 <script>
 (function() {
     try {
-        const p = new URLSearchParams(window.location.search);
-        let t = p.get('admin_token');
-        if (t) {
-            sessionStorage.setItem('admin_token', t);
-        } else {
-            t = sessionStorage.getItem('admin_token');
+        sessionStorage.removeItem('admin_token');
+        sessionStorage.removeItem('driver_token');
+        localStorage.removeItem('admin_token');
+        if (window.location.search && window.location.search.includes('admin_token=')) {
+            const cleanParams = new URLSearchParams(window.location.search);
+            cleanParams.delete('admin_token');
+            const newSearch = cleanParams.toString() ? ('?' + cleanParams.toString()) : '';
+            window.history.replaceState({}, document.title, window.location.pathname + newSearch + window.location.hash);
         }
-        
-        if (t) {
-            const origFetch = window.fetch;
-            window.fetch = function(url, opts) {
-                opts = opts || {};
-                if (typeof url === 'string' && (url.startsWith('/') || url.includes(window.location.origin))) {
-                    opts.headers = opts.headers || {};
+
+        function getCookie(name) {
+            const v = document.cookie.match('(^|;) ?' + name + '=([^;]*)(;|$)');
+            return v ? v[2] : null;
+        }
+        const origFetch = window.fetch;
+        window.fetch = function(url, opts) {
+            opts = opts || {};
+            const method = (opts.method || 'GET').toUpperCase();
+            if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
+                opts.headers = opts.headers || {};
+                const xsrf = getCookie('XSRF-TOKEN');
+                if (xsrf) {
                     if (opts.headers instanceof Headers) {
-                        if (!opts.headers.has('X-Admin-Token')) opts.headers.append('X-Admin-Token', t);
+                        if (!opts.headers.has('X-CSRF-Token')) opts.headers.append('X-CSRF-Token', xsrf);
                     } else if (Array.isArray(opts.headers)) {
-                        opts.headers.push(['X-Admin-Token', t]);
+                        opts.headers.push(['X-CSRF-Token', xsrf]);
                     } else {
-                        opts.headers['X-Admin-Token'] = t;
+                        opts.headers['X-CSRF-Token'] = xsrf;
                     }
                 }
-                return origFetch.call(this, url, opts);
-            };
-
-            document.addEventListener('DOMContentLoaded', function() {
-                document.querySelectorAll('a').forEach(function(el) {
-                    const href = el.getAttribute('href');
-                    if (href && href.startsWith('/') && !href.startsWith('/logout') && !href.includes('admin_token=')) {
-                        el.setAttribute('href', href + (href.includes('?') ? '&' : '?') + 'admin_token=' + encodeURIComponent(t));
-                    }
-                });
-            });
-        }
+            }
+            return origFetch.call(this, url, opts);
+        };
     } catch(e) {}
 })();
 </script>

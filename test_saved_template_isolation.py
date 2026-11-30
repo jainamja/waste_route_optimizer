@@ -9,6 +9,7 @@ from waste_route_optimizer import app, db, User, Customer, SavedTemplate, Metada
 class TestSavedTemplateIsolation(unittest.TestCase):
     def setUp(self):
         self.app = app
+        self.app.config['TESTING'] = True
         self.client = self.app.test_client()
         self.ctx = self.app.app_context()
         self.ctx.push()
