@@ -363,3 +363,44 @@ def test_deactivate_user_still_works(setup_test_environment):
     with app.app_context():
         u = db.session.get(User, env['bystander_id'])
         assert u.is_active is True
+
+def test_admin_named_user_without_superadmin_status_rejected(setup_test_environment):
+    """Adversarial Test 3: An admin account named 'admin' without is_superadmin=True must receive HTTP 403."""
+    env = setup_test_environment
+    client = app.test_client()
+
+    with app.app_context():
+        pa = db.session.get(User, env['pa_id'])
+        pa.password_hash = generate_password_hash('pa_temp_pw')
+        pa.is_superadmin = False
+        db.session.commit()
+
+    try:
+        # Login as the demoted 'admin' account
+        login_res = client.post('/login', data={'username': 'admin', 'password': 'pa_temp_pw'})
+        assert login_res.status_code == 302
+
+        # Attempt DELETE - MUST be rejected with 403 because is_superadmin is False
+        res = client.delete(f"/api/admin/users/{env['target_id']}")
+        assert res.status_code == 403
+        data = res.get_json()
+        assert 'Only Super Administrators have authority' in data.get('error', '')
+    finally:
+        with app.app_context():
+            pa = db.session.get(User, env['pa_id'])
+            pa.is_superadmin = True
+            db.session.commit()
+
+def test_parameter_tampering_role_or_username_rejected(setup_test_environment):
+    """Adversarial Test 4: Custom admin tampering with submitted body parameters (username='admin', role='SUPERADMIN') is rejected -> HTTP 403."""
+    env = setup_test_environment
+    client = app.test_client()
+
+    client.post('/login', data={'username': 'unauth_custom_admin', 'password': 'unauthpass123'})
+    res = client.delete(
+        f"/api/admin/users/{env['target_id']}",
+        json={'username': 'admin', 'role': 'SUPERADMIN', 'is_superadmin': True}
+    )
+    assert res.status_code == 403
+    data = res.get_json()
+    assert 'Only Super Administrators have authority' in data.get('error', '')

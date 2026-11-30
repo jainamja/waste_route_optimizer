@@ -4331,8 +4331,8 @@ def api_admin_delete_user(user_id):
     if not acting_user:
         return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
 
-    # Requirement 4.1: Only Super Admin can permanently delete users
-    is_acting_super = getattr(acting_user, 'is_superadmin', False) or (acting_user and acting_user.username == 'admin')
+    # Requirement 4.1: Only Super Admin can permanently delete users (derived strictly from trusted is_superadmin attribute)
+    is_acting_super = bool(acting_user and getattr(acting_user, 'is_superadmin', False))
     if not is_acting_super:
         return jsonify({'error': 'Forbidden: Only Super Administrators have authority to permanently delete users'}), 403
 
