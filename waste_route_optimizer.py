@@ -4324,6 +4324,65 @@ def api_admin_revoke_user_access(user_id):
         'message': f"All active sessions for user '{u.username}' have been revoked immediately."
     })
 
+@app.route('/api/admin/users/<int:user_id>', methods=['DELETE'])
+@admin_required
+def api_admin_delete_user(user_id):
+    acting_user = get_current_user()
+    if not acting_user:
+        return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
+
+    # Requirement 4.1: Only Super Admin can permanently delete users
+    is_acting_super = getattr(acting_user, 'is_superadmin', False) or (acting_user and acting_user.username == 'admin')
+    if not is_acting_super:
+        return jsonify({'error': 'Forbidden: Only Super Administrators have authority to permanently delete users'}), 403
+
+    u = db.session.get(User, user_id)
+    if not u or u.role != 'ADMIN':
+        return jsonify({'error': 'Admin user not found'}), 404
+
+    # Requirement 4.5: Reject deletion of currently logged-in user
+    if u.id == acting_user.id:
+        return jsonify({'error': 'Forbidden: You cannot delete your own account'}), 403
+
+    # Requirement 4.4: Reject deletion of Primary Admin / Super Admin
+    if u.username == 'admin' or getattr(u, 'is_superadmin', False):
+        return jsonify({'error': 'Forbidden: Primary Admin and Super Administrator accounts cannot be deleted'}), 403
+
+    username = u.username
+    email = u.email or 'N/A'
+    user_pk = u.id
+
+    try:
+        # Invalidate active sessions before deletion so any concurrent requests are rejected
+        u.auth_version = (u.auth_version or 1) + 999
+
+        # Explicitly clean up related permissions
+        UserPermission.query.filter_by(user_id=user_pk).delete()
+
+        # Log admin audit action before deleting user record (preserves audit trail)
+        log_admin_action(
+            acting_user=acting_user,
+            action='USER_DELETED',
+            target_user=u,
+            details=f"Permanently deleted admin user '{username}' (email: {email}, id: {user_pk})"
+        )
+
+        # Delete user record from database
+        db.session.delete(u)
+        db.session.commit()
+
+        app.logger.info(f"Admin user '{username}' (id: {user_pk}) permanently deleted by '{acting_user.username}'.")
+        return jsonify({
+            'success': True,
+            'message': f"Admin user '{username}' has been permanently deleted successfully.",
+            'deleted_user_id': user_pk
+        }), 200
+
+    except Exception as e:
+        db.session.rollback()
+        app.logger.error(f"Error permanently deleting user {user_pk}: {e}")
+        return jsonify({'error': 'An internal error occurred while deleting the user.'}), 500
+
 @app.route('/api/admin/audit_logs', methods=['GET'])
 @permission_required('users.view')
 def api_admin_get_audit_logs():
