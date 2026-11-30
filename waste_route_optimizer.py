@@ -3544,7 +3544,7 @@ def ensure_driver_truck_assignments():
             print("ensure_driver_truck_assignments error:", e)
 
 @app.route('/api/drivers', methods=['GET'])
-@permission_required('drivers.view')
+@any_permission_required('drivers.view', 'trucks.view')
 def get_drivers():
     drivers = User.query.filter_by(role='DRIVER').order_by(User.truck_id.asc(), User.id.asc()).all()
     drivers_data = []
@@ -4324,7 +4324,7 @@ def api_admin_get_audit_logs():
     return jsonify({'success': True, 'logs': out})
 
 @app.route('/api/admin_create_driver', methods=['POST'])
-@permission_required('drivers.create')
+@any_permission_required('drivers.create', 'trucks.create')
 def admin_create_driver():
     with assignment_coordination_guard():
         data = request.get_json(silent=True) or {}
@@ -4414,7 +4414,7 @@ def admin_create_driver():
         return jsonify({'success': True, 'truck_id': new_driver.truck_id})
 
 @app.route('/api/admin_set_driver_truck', methods=['POST'])
-@permission_required('drivers.assign_truck')
+@any_permission_required('drivers.assign_truck', 'drivers.edit', 'trucks.edit')
 def admin_set_driver_truck():
     with assignment_coordination_guard():
         data = request.get_json(silent=True) or {}
@@ -4636,7 +4636,7 @@ def admin_set_driver_truck():
         return jsonify({'success': True, 'truck_id': driver.truck_id})
 
 @app.route('/api/admin_delete_driver/<int:driver_id>', methods=['DELETE', 'POST'])
-@permission_required('drivers.delete')
+@any_permission_required('drivers.delete', 'trucks.delete')
 def admin_delete_driver(driver_id):
     with assignment_coordination_guard():
         driver = db.session.get(User, driver_id)
@@ -4746,7 +4746,7 @@ def admin_delete_driver(driver_id):
         return jsonify({'success': True})
 
 @app.route('/api/admin_sync_driver_assignments', methods=['POST'])
-@permission_required('drivers.assign_truck')
+@any_permission_required('drivers.assign_truck', 'drivers.edit')
 def admin_sync_driver_assignments():
     with assignment_coordination_guard():
         outbox_info = [{"id": o.id, "driver_id": o.driver_id, "target_truck": o.target_truck, "revision": o.revision, "status": o.status, "last_error": o.last_error} for o in AssignmentOutbox.query.all()]
@@ -5253,6 +5253,12 @@ def get_data():
                 return jsonify({'error': 'Forbidden: Access limited to assigned truck'}), 403
         req_truck_id = caller.truck_id
         template_id = None
+    elif caller.role == 'ADMIN' and not getattr(caller, 'is_superadmin', False):
+        if not (user_has_permission(caller, 'routes.view') or 
+                user_has_permission(caller, 'routes.view_details') or 
+                user_has_permission(caller, 'tracking.view_map') or 
+                user_has_permission(caller, 'routes.generate_view')):
+            return jsonify({'error': 'Forbidden: You do not have permission to view route data'}), 403
     
     # Sync LIVE data from Firebase to SQL before returning
     sync_firebase_to_sql(template_id)
@@ -5401,6 +5407,9 @@ def mark_completed(customer_id):
     if caller.role != 'ADMIN':
         if not caller.truck_id or int(caller.truck_id) != int(customer.truck_id):
             return jsonify({'error': 'Forbidden: Stop does not belong to your assigned truck'}), 403
+    elif not getattr(caller, 'is_superadmin', False):
+        if not (user_has_permission(caller, 'routes.edit') or user_has_permission(caller, 'routes.view')):
+            return jsonify({'error': 'Forbidden: You do not have permission to mark stops completed'}), 403
             
     customer.status = 'COMPLETED'
     db.session.commit()
@@ -5499,7 +5508,7 @@ def resolve_token():
     return jsonify({'error': 'Invalid or expired token'}), 401
 
 @app.route('/download_excel')
-@any_permission_required('routes.generate_view', 'routes.view')
+@any_permission_required('routes.generate_view', 'routes.view', 'customers.export')
 def download_excel():
     customers = Customer.query.order_by(Customer.truck_id.asc(), Customer.stop_number.asc()).all()
     if not customers: return "No data", 400
@@ -5528,7 +5537,7 @@ def download_excel():
     return send_file(export_path, as_attachment=True)
 
 @app.route('/api/remove_stop', methods=['POST'])
-@permission_required('routes.edit')
+@any_permission_required('routes.edit', 'templates.remove_customer')
 def remove_stop():
     data = request.get_json(silent=True) or {}
     cust_id = data.get('customer_id')
@@ -6165,6 +6174,9 @@ def update_customer_status():
     if caller.role != 'ADMIN':
         if not caller.truck_id or int(caller.truck_id) != int(c.truck_id):
             return jsonify({'error': 'Forbidden: Stop does not belong to your assigned truck'}), 403
+    elif not getattr(caller, 'is_superadmin', False):
+        if not (user_has_permission(caller, 'routes.edit') or user_has_permission(caller, 'customers.edit')):
+            return jsonify({'error': 'Forbidden: You do not have permission to update customer status'}), 403
             
     try:
         c.customer_status = status
@@ -7007,8 +7019,12 @@ def mark_stop_status():
     if not caller:
         return jsonify({'error': 'Unauthorized: Valid driver or admin authentication required'}), 401
 
-    if caller.role != 'ADMIN' and truck_id and caller.truck_id and int(caller.truck_id) != int(truck_id):
-        return jsonify({'error': 'Forbidden: Driver is not assigned to this truck'}), 403
+    if caller.role != 'ADMIN':
+        if truck_id and caller.truck_id and int(caller.truck_id) != int(truck_id):
+            return jsonify({'error': 'Forbidden: Driver is not assigned to this truck'}), 403
+    elif not getattr(caller, 'is_superadmin', False):
+        if not (user_has_permission(caller, 'routes.edit') or user_has_permission(caller, 'routes.view')):
+            return jsonify({'error': 'Forbidden: You do not have permission to update stop status'}), 403
     
     stop_ids_to_update = set()
     if stop_id:
@@ -7067,7 +7083,7 @@ def live_route_sync():
         return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
         
     if caller.role == 'ADMIN':
-        if not (user_has_permission(caller, 'tracking.view_map') or user_has_permission(caller, 'routes.view')):
+        if not (user_has_permission(caller, 'tracking.view_map') or user_has_permission(caller, 'tracking.view_driver_progress') or user_has_permission(caller, 'routes.view')):
             return jsonify({'error': 'Forbidden: Insufficient permissions to access live tracking data'}), 403
         custs = Customer.query.filter(Customer.truck_id != None).all()
     elif caller.role == 'DRIVER':
@@ -7552,8 +7568,15 @@ def get_truck_telemetry(truck_id):
     if not caller or not getattr(caller, 'is_active', True):
         return jsonify({'error': 'Unauthorized: Valid active driver or admin token required'}), 401
 
-    if caller.role != 'ADMIN' and caller.truck_id and int(caller.truck_id) != int(truck_id):
-        return jsonify({'error': 'Forbidden: Access limited to assigned truck'}), 403
+    if caller.role != 'ADMIN':
+        if caller.truck_id and int(caller.truck_id) != int(truck_id):
+            return jsonify({'error': 'Forbidden: Access limited to assigned truck'}), 403
+    elif not getattr(caller, 'is_superadmin', False):
+        if not (user_has_permission(caller, 'tracking.view_map') or 
+                user_has_permission(caller, 'tracking.view_trucks') or 
+                user_has_permission(caller, 'tracking.view_details') or 
+                user_has_permission(caller, 'routes.view')):
+            return jsonify({'error': 'Forbidden: You do not have permission to view truck telemetry'}), 403
 
     try:
         limit = max(1, min(int(request.args.get('limit', 200)), 1000))
@@ -7671,7 +7694,7 @@ def delete_template(t_id):
     return jsonify({'success': True})
 
 @app.route('/api/deploy_template/<int:t_id>', methods=['POST'])
-@permission_required('templates.deploy')
+@any_permission_required('templates.deploy', 'routes.deploy')
 def deploy_template(t_id):
     mode = request.args.get('mode', 'deploy')
     t = db.session.get(SavedTemplate, t_id)
