@@ -218,6 +218,8 @@
         .t-pill.online { background: #dcfce7; color: #166534; }
         .t-pill.weak { background: #fef3c7; color: #92400e; }
         .t-pill.syncing { background: #dbeafe; color: #1e40af; }
+        .t-pill.location-unavailable { background: #e0f2fe; color: #0369a1; }
+        .t-pill.stale { background: #fef3c7; color: #b45309; }
         .t-pill.gps-disabled { background: #fee2e2; color: #991b1b; }
         .t-pill.offline { background: #f1f5f9; color: #475569; }
         .t-pill.finished { background: #10b981; color: white; }
@@ -719,6 +721,7 @@
             db = { ref: () => noopRef };
         }
         let liveTruckMarkers = {};
+        window.liveTruckMarkers = liveTruckMarkers;
         let visibleRouteTrucks = new Set();
         let activeRouteLayers = {}; // tId -> route layer state
         let activeTrailLayers = {}; // tId -> Leaflet layerGroup
@@ -813,8 +816,15 @@
                     merged[prop] = data[prop];
                 }
             }
-            // Never lose existing valid coordinates if incoming status patch lacks them
-            if (data.currentLat === undefined && data.lat === undefined && data.latitude === undefined) {
+            // Explicit offline or location_available=false must clear stale active coordinate projections
+            if (data.status === 'offline' || data.location_available === false || data.locationAvailable === false) {
+                if (data.currentLat === null) merged.currentLat = null;
+                if (data.currentLng === null) merged.currentLng = null;
+                if (data.status === 'offline') {
+                    merged.lat = null;
+                    merged.lng = null;
+                }
+            } else if (data.currentLat === undefined && data.lat === undefined && data.latitude === undefined) {
                 if (existing.currentLat !== undefined) merged.currentLat = existing.currentLat;
                 if (existing.currentLng !== undefined) merged.currentLng = existing.currentLng;
                 if (existing.lat !== undefined) merged.lat = existing.lat;
@@ -831,35 +841,29 @@
         };
         var mergeTruckData = window.mergeTruckData;
 
-        fetch('/api/firebase_custom_token')
-            .then(r => r.json())
-            .then(d => {
-                if (d.firebase_custom_token) {
-                    return firebase.auth().signInWithCustomToken(d.firebase_custom_token);
-                }
-            })
-            .catch(err => {
-                console.warn("[FIREBASE] Admin custom token auth warning:", err);
-            })
-            .then(() => {
-            // Centralized listener registry to prevent duplicate subscriptions
-            window.activeFirebaseListeners = window.activeFirebaseListeners || {};
-            function registerFirebaseListener(key, ref, eventType, callback, errCallback) {
-                if (window.activeFirebaseListeners[key]) return;
-                ref.on(eventType, callback, errCallback);
-                window.activeFirebaseListeners[key] = { ref: ref, eventType: eventType, callback: callback };
-            }
-            window.registerFirebaseListener = registerFirebaseListener;
+        // Centralized listener registry to prevent duplicate subscriptions
+        window.activeFirebaseListeners = window.activeFirebaseListeners || {};
+        function registerFirebaseListener(key, ref, eventType, callback, errCallback) {
+            if (window.activeFirebaseListeners[key]) return;
+            ref.on(eventType, callback, errCallback);
+            window.activeFirebaseListeners[key] = { ref: ref, eventType: eventType, callback: callback };
+        }
+        window.registerFirebaseListener = registerFirebaseListener;
 
-            function unregisterFirebaseListener(key) {
-                const entry = window.activeFirebaseListeners[key];
-                if (entry) {
-                    try { entry.ref.off(entry.eventType, entry.callback); } catch(e){}
-                    delete window.activeFirebaseListeners[key];
-                }
+        function unregisterFirebaseListener(key) {
+            const entry = window.activeFirebaseListeners[key];
+            if (entry) {
+                try { entry.ref.off(entry.eventType, entry.callback); } catch(e){}
+                delete window.activeFirebaseListeners[key];
             }
-            window.unregisterFirebaseListener = unregisterFirebaseListener;
+        }
+        window.unregisterFirebaseListener = unregisterFirebaseListener;
 
+        window._firebaseAuthRetryCount = 0;
+        window._firebaseAuthRetryTimer = null;
+        window._lastHttpTelemetryOkAt = 0;
+
+        function attachTelemetryFirebaseListeners() {
             // 1. Listen to driver_locations root node
             registerFirebaseListener('driver_locations_root', db.ref('driver_locations'), 'value', snap => {
                 let locs = snap.val() || {};
@@ -874,6 +878,7 @@
                 scheduleRender();
             }, err => {
                 console.warn("driver_locations root read failed, using individual fallback.", err);
+                unregisterFirebaseListener('driver_locations_root');
                 usingFallback = true;
                 fallbackToIndividualListeners();
             });
@@ -889,30 +894,87 @@
                 scheduleRender();
             }, err => {
                 console.warn("trucks root read failed, using individual fallback.", err);
+                unregisterFirebaseListener('trucks_root');
                 usingFallback = true;
                 fallbackToIndividualListeners();
             });
 
             attachRoutesListener();
-            fetchDrivers();
-        }).catch(e => console.error("Firebase auth failed:", e));
+        }
+
+        function initFirebaseAuthAndListeners(isRetry) {
+            fetch('/api/firebase_custom_token')
+                .then(r => r.json().then(d => ({ ok: r.ok, status: r.status, body: d })))
+                .then(async ({ ok, status, body }) => {
+                    if (ok && body && body.firebase_custom_token && typeof firebase !== 'undefined' && firebase.auth) {
+                        try {
+                            await firebase.auth().signInWithCustomToken(body.firebase_custom_token);
+                            window._firebaseAuthReady = true;
+                            window._firebaseAuthRetryCount = 0;
+                            // Re-attach any root listeners that previously failed before auth succeeded
+                            attachTelemetryFirebaseListeners();
+                            return;
+                        } catch (signErr) {
+                            console.warn("[FIREBASE] Custom token signIn warning:", signErr);
+                        }
+                    } else {
+                        console.warn("[FIREBASE] Admin custom token unavailable (HTTP " + status + "); relying on HTTP telemetry & scheduling retry.");
+                    }
+                    throw new Error('Firebase custom token auth pending');
+                })
+                .catch(() => {
+                    attachTelemetryFirebaseListeners();
+                    if (window._firebaseAuthRetryCount < 6 && !window._firebaseAuthRetryTimer) {
+                        const delay = Math.min(30000, 3000 * Math.pow(2, window._firebaseAuthRetryCount));
+                        window._firebaseAuthRetryCount += 1;
+                        window._firebaseAuthRetryTimer = setTimeout(() => {
+                            window._firebaseAuthRetryTimer = null;
+                            initFirebaseAuthAndListeners(true);
+                        }, delay);
+                    }
+                });
+        }
+
+        attachTelemetryFirebaseListeners();
+        fetchDrivers();
+        initFirebaseAuthAndListeners(false);
 
         function fetchDrivers() {
             fetch('/api/data').then(r => r.json()).then(data => {
                 let drvs = data.drivers || [];
-                driverMap = {};
-                truckToDriver = {};
-                driverAssignedRoutes = {};
-                driverAssignedTemplateNames = {};
+                let prevTruckToDriver = Object.assign({}, truckToDriver || {});
+                let nextDriverMap = {};
+                let nextTruckToDriver = {};
+                let nextAssignedRoutes = {};
+                let nextAssignedNames = {};
                 drvs.forEach(d => {
                     if (d.truck_id) {
-                        driverMap[d.truck_id] = d.name || d.username;
-                        truckToDriver[d.truck_id] = d.id;
-                        driverAssignedRoutes[d.truck_id] = d.assigned_template_id || null;
-                        driverAssignedTemplateNames[d.truck_id] = d.assigned_template_name || null;
+                        nextDriverMap[d.truck_id] = d.name || d.username;
+                        nextTruckToDriver[d.truck_id] = d.id;
+                        nextAssignedRoutes[d.truck_id] = d.assigned_template_id || null;
+                        nextAssignedNames[d.truck_id] = d.assigned_template_name || null;
                         ensureTruckRouteListener(d.truck_id);
                     }
                 });
+                // Clear stale cached location if a truck changed driver or lost its driver
+                Object.keys(prevTruckToDriver).forEach(oldTid => {
+                    if (prevTruckToDriver[oldTid] !== nextTruckToDriver[oldTid]) {
+                        if (window.liveTrucks && window.liveTrucks[oldTid]) {
+                            delete window.liveTrucks[oldTid];
+                        }
+                        if (liveTruckMarkers[oldTid]) {
+                            if (liveTruckMarkers[oldTid]._animFrameId) {
+                                cancelAnimationFrame(liveTruckMarkers[oldTid]._animFrameId);
+                            }
+                            map.removeLayer(liveTruckMarkers[oldTid]);
+                            delete liveTruckMarkers[oldTid];
+                        }
+                    }
+                });
+                driverMap = nextDriverMap;
+                truckToDriver = nextTruckToDriver;
+                driverAssignedRoutes = nextAssignedRoutes;
+                driverAssignedTemplateNames = nextAssignedNames;
                 window.driverMap = driverMap;
                 window.truckToDriver = truckToDriver;
                 window.driverAssignedRoutes = driverAssignedRoutes;
@@ -1012,31 +1074,48 @@
             fetch('/api/live_route_sync')
                 .then(r => r.json())
                 .then(data => {
-                    if (data && data.success && data.routes) {
+                    if (data && data.success) {
+                        window._lastHttpTelemetryOkAt = Date.now();
                         let changed = false;
-                        for (let rk in data.routes) {
-                            if (!routesData[rk]) routesData[rk] = { stops: {} };
-                            if (!routesData[rk].stops) routesData[rk].stops = {};
-                            let sMap = data.routes[rk].stops || {};
-                            for (let sId in sMap) {
-                                let existing = routesData[rk].stops[sId];
-                                let fresh = sMap[sId];
-                                if (!existing || existing.status !== fresh.status) {
-                                    routesData[rk].stops[sId] = Object.assign(existing || {}, fresh);
-                                    changed = true;
+                        if (data.routes) {
+                            for (let rk in data.routes) {
+                                if (!routesData[rk]) routesData[rk] = { stops: {} };
+                                if (!routesData[rk].stops) routesData[rk].stops = {};
+                                let sMap = data.routes[rk].stops || {};
+                                for (let sId in sMap) {
+                                    let existing = routesData[rk].stops[sId];
+                                    let fresh = sMap[sId];
+                                    if (!existing || existing.status !== fresh.status) {
+                                        routesData[rk].stops[sId] = Object.assign(existing || {}, fresh);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if (changed) {
+                                window._routesNeedRender = true;
+                            }
+                        }
+                        if (data.fleet_telemetry && typeof data.fleet_telemetry === 'object') {
+                            let ft = data.fleet_telemetry;
+                            for (let tid in ft) {
+                                let incoming = ft[tid];
+                                if (!incoming) continue;
+                                let existing = window.liveTrucks[String(tid)];
+                                let inTs = parseTimestamp(incoming.lastUpdated || incoming.timestamp || incoming.heartbeatAt);
+                                let exTs = existing ? parseTimestamp(existing.lastUpdated || existing.timestamp || existing.heartbeatAt) : 0;
+                                if (!existing || inTs >= exTs) {
+                                    mergeLocationData(window.liveTrucks, String(tid), incoming);
                                 }
                             }
                         }
-                        if (changed) {
-                            window._routesNeedRender = true;
-                            scheduleRender();
-                        }
+                        scheduleRender();
                     }
                 })
                 .catch(e => console.warn("[HTTP ROUTE SYNC] warning:", e));
         }
-        setInterval(syncRoutesHttp, 6000);
-        setTimeout(syncRoutesHttp, 1500);
+        window.syncRoutesHttp = syncRoutesHttp;
+        setInterval(syncRoutesHttp, 5000);
+        setTimeout(syncRoutesHttp, 150);
 
         let isFirebaseConnected = false;
         function updateGlobalLiveIndicator() {
@@ -1044,7 +1123,8 @@
             const txt = document.getElementById('global-status-text');
             if (!dot || !txt) return;
 
-            if (!isFirebaseConnected) {
+            let httpSyncHealthy = (Date.now() - (window._lastHttpTelemetryOkAt || 0)) < 20000;
+            if (!isFirebaseConnected && !httpSyncHealthy) {
                 dot.style.background = '#f59e0b';
                 dot.className = '';
                 txt.textContent = 'RECONNECTING...';
@@ -1053,6 +1133,7 @@
             }
 
             let activeOnlineCount = 0;
+            let liveGpsCount = 0;
             let totalAssignedTrucks = 0;
             if (typeof getAllTrackableTruckIds === 'function') {
                 let allIds = getAllTrackableTruckIds();
@@ -1061,18 +1142,22 @@
                     let hasAssigned = Boolean(driverAssignedRoutes[tId] || driverAssignedRoutes[String(tId)]);
                     if (hasAssigned) {
                         totalAssignedTrucks++;
-                        if (isTruckOnline(tData)) {
+                        let info = getGpsStatusInfo(tData, false);
+                        if (info.isOnline) {
                             activeOnlineCount++;
+                            if (info.hasLocation) liveGpsCount++;
                         }
                     }
                 });
             }
 
             if (activeOnlineCount > 0) {
-                dot.style.background = '#10b981';
+                dot.style.background = liveGpsCount > 0 ? '#10b981' : '#3b82f6';
                 dot.className = 'pulse-dot pulse';
-                txt.textContent = `LIVE (${activeOnlineCount} ACTIVE)`;
-                txt.style.color = '#10b981';
+                txt.textContent = liveGpsCount > 0
+                    ? `LIVE (${activeOnlineCount} ACTIVE)`
+                    : `ONLINE (${activeOnlineCount} • NO GPS)`;
+                txt.style.color = liveGpsCount > 0 ? '#10b981' : '#2563eb';
             } else {
                 dot.style.background = '#94a3b8';
                 dot.className = 'pulse-dot';
@@ -1203,8 +1288,8 @@
             
             // Sort ascending by timestamp so latest updates take precedence
             nodes.sort((a, b) => {
-                let tsA = Number(a.lastUpdated || a.timestamp || 0);
-                let tsB = Number(b.lastUpdated || b.timestamp || 0);
+                let tsA = parseTimestamp(a.lastUpdated || a.timestamp || a.heartbeatAt || 0);
+                let tsB = parseTimestamp(b.lastUpdated || b.timestamp || b.heartbeatAt || 0);
                 return tsA - tsB;
             });
 
@@ -1215,11 +1300,21 @@
                         unified[k] = n[k];
                     }
                 }
+                // Respect explicit coordinate clearance / offline override from a newer node
+                if (n.status === 'offline' || n.location_available === false || n.locationAvailable === false) {
+                    if (n.currentLat === null) unified.currentLat = null;
+                    if (n.currentLng === null) unified.currentLng = null;
+                    if (n.status === 'offline') {
+                        unified.lat = null;
+                        unified.lng = null;
+                    }
+                }
             });
 
-            // Ensure coordinates are preserved from the freshest node that has them
+            // Only backfill coordinates if latest node did NOT explicitly report offline / locationUnavailable
+            let explicitlyNoLoc = (unified.status === 'offline' || unified.location_available === false || unified.locationAvailable === false);
             let coords = getTruckCoords(unified);
-            if (!coords) {
+            if (!coords && !explicitlyNoLoc) {
                 for (let i = nodes.length - 1; i >= 0; i--) {
                     let c = getTruckCoords(nodes[i]);
                     if (c) {
@@ -1235,65 +1330,120 @@
 
         function getTruckCoords(truckData) {
             if (!truckData) return null;
-            let lat = truckData.currentLat !== undefined ? truckData.currentLat : (truckData.lat !== undefined ? truckData.lat : truckData.latitude);
-            let lng = truckData.currentLng !== undefined ? truckData.currentLng : (truckData.lng !== undefined ? truckData.lng : truckData.longitude);
-            if (lat !== undefined && lng !== undefined && !isNaN(parseFloat(lat)) && !isNaN(parseFloat(lng))) {
-                lat = parseFloat(lat);
-                lng = parseFloat(lng);
-                if (lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180 && (lat !== 0 || lng !== 0)) {
-                    return [lat, lng];
+            let lat = truckData.currentLat !== undefined && truckData.currentLat !== null
+                ? truckData.currentLat
+                : (truckData.lat !== undefined && truckData.lat !== null ? truckData.lat : truckData.latitude);
+            let lng = truckData.currentLng !== undefined && truckData.currentLng !== null
+                ? truckData.currentLng
+                : (truckData.lng !== undefined && truckData.lng !== null ? truckData.lng : truckData.longitude);
+            if (typeof lat === 'boolean' || typeof lng === 'boolean') return null;
+            if (lat !== undefined && lat !== null && lng !== undefined && lng !== null) {
+                let numLat = parseFloat(lat);
+                let numLng = parseFloat(lng);
+                if (Number.isFinite(numLat) && Number.isFinite(numLng)) {
+                    if (numLat >= -90 && numLat <= 90 && numLng >= -180 && numLng <= 180 && (Math.abs(numLat) >= 0.0001 || Math.abs(numLng) >= 0.0001)) {
+                        return [numLat, numLng];
+                    }
                 }
             }
             return null;
         }
+        window.getTruckCoords = getTruckCoords;
 
-        function isTruckOnline(truckData) {
-            if (!truckData) return false;
-            if (truckData.status === 'offline' || truckData.status === 'gps_disabled') return false;
-            if (truckData.routeCompleted && truckData.status !== 'online') return false;
-            let ts = parseTimestamp(truckData.timestamp || truckData.lastUpdated);
-            if (!ts) return false;
-            let diff = Date.now() - ts;
-            if (diff > 120000) return false;
-            if (truckData.status === 'online' || truckData.status === 'syncing') return true;
-            return diff < 60000;
-        }
-
-        function getGpsStatusInfo(tData, isFinished) {
+        function evaluateTruckTrackingState(tData, isFinished) {
             if (isFinished) {
-                return { label: 'Completed', cls: 'finished', dotColor: '#10b981', state: 'finished' };
+                return { label: 'Completed', cls: 'finished', dotColor: '#10b981', state: 'finished', isOnline: false, hasLocation: false };
             }
             if (!tData) {
-                return { label: 'Offline', cls: 'offline', dotColor: '#64748b', state: 'offline' };
+                return { label: 'Offline', cls: 'offline', dotColor: '#64748b', state: 'offline', isOnline: false, hasLocation: false };
             }
-            if (tData.status === 'gps_disabled') {
-                return { label: 'GPS Disabled', cls: 'gps-disabled', dotColor: '#ef4444', state: 'gps_disabled' };
+
+            let now = Date.now();
+            let rawStatus = String(tData.status || '').toLowerCase();
+            let coords = getTruckCoords(tData);
+            let hbTs = parseTimestamp(tData.heartbeatAt || tData.lastUpdated || tData.timestamp);
+            let gpsTs = parseTimestamp(tData.gpsTimestamp || (coords ? (tData.timestamp || tData.lastUpdated) : 0));
+            let latestTs = Math.max(hbTs, gpsTs);
+            let hbAge = hbTs > 0 ? Math.max(0, now - hbTs) : Infinity;
+            let gpsAge = gpsTs > 0 ? Math.max(0, now - gpsTs) : Infinity;
+            let latestAge = latestTs > 0 ? Math.max(0, now - latestTs) : Infinity;
+
+            // 1. Offline checks: explicit offline status OR stale/missing heartbeat past cutoff (>15m without heartbeat, or >60m)
+            if (rawStatus === 'offline' || latestTs === 0 || hbAge > 900000 || latestAge > 3600000) {
+                let mins = latestTs > 0 ? Math.floor(latestAge / 60000) : null;
+                let timeLabel = mins && mins > 0 ? `Offline (${mins > 120 ? Math.floor(mins / 60) + 'h' : mins + 'm'} ago)` : 'Offline';
+                return { label: timeLabel, cls: 'offline', dotColor: '#64748b', state: 'offline', isOnline: false, hasLocation: false, lastUpdateTs: latestTs };
             }
-            if (tData.status === 'syncing') {
-                return { label: 'Syncing', cls: 'syncing', dotColor: '#3b82f6', state: 'syncing' };
+
+            let hasFreshHeartbeat = (hbAge <= 120000);
+            let permDenied = (String(tData.gpsPermission || tData.gps_permission || '').toLowerCase() === 'denied');
+            let explicitLocUnavail = (tData.locationAvailable === false || tData.location_available === false || rawStatus === 'gps_disabled');
+
+            // 2. ONLINE + LOCATION UNAVAILABLE (permission denied, GPS off, or active session without valid fix)
+            if (hasFreshHeartbeat && (permDenied || explicitLocUnavail || !coords)) {
+                let reasonLabel = permDenied ? 'Online • GPS Denied' : 'Online • Location Unavailable';
+                return {
+                    label: reasonLabel,
+                    cls: permDenied ? 'gps-disabled' : 'location-unavailable',
+                    dotColor: permDenied ? '#ef4444' : '#3b82f6',
+                    state: 'location_unavailable',
+                    isOnline: true,
+                    hasLocation: false,
+                    lastUpdateTs: hbTs
+                };
             }
-            
-            let ts = parseTimestamp(tData.timestamp || tData.lastUpdated);
-            let diff = ts > 0 ? (Date.now() - ts) : Infinity;
-            
-            if (tData.status === 'offline' || diff > 3600000 || ts === 0) {
-                let mins = ts > 0 ? Math.floor(diff / 60000) : null;
-                let timeLabel = mins ? `Offline (${mins > 120 ? Math.floor(mins / 60) + 'h' : mins + 'm'} ago)` : 'Offline';
-                return { label: timeLabel, cls: 'offline', dotColor: '#64748b', state: 'offline' };
+
+            // 3. STALE LOCATION: driver has coordinates, not offline, but GPS/heartbeat outdated (> 2 minutes)
+            if (coords && (gpsAge > 120000 || (!hasFreshHeartbeat && hbAge > 120000))) {
+                let refTs = gpsTs > 0 ? gpsTs : hbTs;
+                let mins = Math.max(2, Math.floor((now - refTs) / 60000));
+                return {
+                    label: `Stale (${mins}m ago)`,
+                    cls: 'stale',
+                    dotColor: '#f59e0b',
+                    state: 'stale',
+                    isOnline: false,
+                    hasLocation: true,
+                    lastUpdateTs: refTs
+                };
             }
-            
-            if (diff > 120000) {
-                let mins = Math.floor(diff / 60000);
-                return { label: `Stale (${mins}m ago)`, cls: 'stale', dotColor: '#f59e0b', state: 'stale' };
+
+            if (!hasFreshHeartbeat && !coords) {
+                let mins = Math.floor(hbAge / 60000);
+                return {
+                    label: mins > 0 ? `Offline (${mins}m ago)` : 'Offline',
+                    cls: 'offline',
+                    dotColor: '#64748b',
+                    state: 'offline',
+                    isOnline: false,
+                    hasLocation: false,
+                    lastUpdateTs: hbTs
+                };
             }
-            
+
+            if (rawStatus === 'syncing' && coords && gpsAge <= 120000) {
+                return { label: 'Syncing', cls: 'syncing', dotColor: '#3b82f6', state: 'syncing', isOnline: true, hasLocation: true, lastUpdateTs: gpsTs };
+            }
+
+            // 4. ONLINE + LOCATION AVAILABLE (Live or Weak GPS)
             let acc = tData.accuracy !== undefined && tData.accuracy !== null ? parseFloat(tData.accuracy) : null;
-            if (acc !== null && !isNaN(acc) && acc > 30) {
-                return { label: `Weak GPS (±${Math.round(acc)}m)`, cls: 'weak', dotColor: '#f59e0b', state: 'weak' };
+            if (coords && acc !== null && !isNaN(acc) && acc > 30) {
+                return { label: `Weak GPS (±${Math.round(acc)}m)`, cls: 'weak', dotColor: '#f59e0b', state: 'weak', isOnline: true, hasLocation: true, lastUpdateTs: gpsTs || hbTs };
             }
-            
-            return { label: 'Live', cls: 'online', dotColor: '#10b981', state: 'online' };
+
+            return { label: 'Live', cls: 'online', dotColor: '#10b981', state: 'online', isOnline: true, hasLocation: Boolean(coords), lastUpdateTs: gpsTs || hbTs };
         }
+        window.evaluateTruckTrackingState = evaluateTruckTrackingState;
+
+        function isTruckOnline(truckData) {
+            return Boolean(evaluateTruckTrackingState(truckData, false).isOnline);
+        }
+        window.isTruckOnline = isTruckOnline;
+
+        function getGpsStatusInfo(tData, isFinished) {
+            return evaluateTruckTrackingState(tData, isFinished);
+        }
+        window.getGpsStatusInfo = getGpsStatusInfo;
 
         function toggleTruckTrail(tId) {
             let strId = String(tId);
@@ -1698,12 +1848,26 @@
                 }
 
                 let telemetryBadge = '';
-                if (tData && (tData.accuracy || tData.speed || tData.timestamp || tData.lastUpdated)) {
+                if (gpsInfo.state === 'location_unavailable') {
+                    let reasonTxt = (tData && (tData.last_error || tData.locationError)) || (gpsInfo.label || 'Location Unavailable');
+                    let hbTimeAgo = '';
+                    let hbTs = parseTimestamp(tData && (tData.heartbeatAt || tData.lastUpdated || tData.timestamp));
+                    if (hbTs > 0) {
+                        let sec = Math.max(0, Math.floor((Date.now() - hbTs) / 1000));
+                        hbTimeAgo = sec < 60 ? `${sec}s ago` : `${Math.floor(sec/60)}m ago`;
+                    }
+                    telemetryBadge = `
+                        <div style="display:flex; justify-content:space-between; align-items:center; font-size:11px; font-weight:600; color:#0369a1; margin-top:8px; background:#f0f9ff; padding:5px 8px; border-radius:6px; border:1px solid #bae6fd;">
+                            <span><i class="fa-solid fa-location-crosshairs"></i> ${reasonTxt}</span>
+                            ${hbTimeAgo ? `<span><i class="fa-regular fa-clock"></i> ${hbTimeAgo}</span>` : ''}
+                        </div>
+                    `;
+                } else if (tData && (tData.accuracy || tData.speed || tData.timestamp || tData.lastUpdated || tData.gpsTimestamp)) {
                     let accStr = tData.accuracy ? `±${Math.round(tData.accuracy)}m` : '';
                     let speedVal = tData.speed ? Math.round(parseFloat(tData.speed) * (parseFloat(tData.speed) > 20 ? 1 : 3.6)) : 0;
                     let speedStr = `${speedVal} km/h`;
                     let timeAgo = '';
-                    let ts = parseTimestamp(tData.timestamp || tData.lastUpdated);
+                    let ts = parseTimestamp(tData.gpsTimestamp || tData.timestamp || tData.lastUpdated);
                     if (ts > 0) {
                         let sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
                         timeAgo = sec < 60 ? `${sec}s ago` : `${Math.floor(sec/60)}m ago`;
@@ -1909,7 +2073,7 @@
                 let isFinished = (hasAssigned && st && st.total > 0 && st.left === 0);
                 let gpsInfo = getGpsStatusInfo(tData, isFinished);
 
-                if (!coords || !hasAssigned || (isFinished && !isOnline)) {
+                if (!coords || !hasAssigned || gpsInfo.state === 'offline' || gpsInfo.state === 'location_unavailable' || (isFinished && !isOnline)) {
                     if (liveTruckMarkers[tId]) {
                         if (liveTruckMarkers[tId]._animFrameId) {
                             cancelAnimationFrame(liveTruckMarkers[tId]._animFrameId);
@@ -2039,17 +2203,26 @@
         }
 
         function getRelativeTimeString(tData, isOnline) {
-            let latestTime = tData ? (tData.lastUpdated || tData.timestamp) : null;
-            if (latestTime) {
+            let stateInfo = evaluateTruckTrackingState(tData, false);
+            if (stateInfo.state === 'gps_disabled' || (tData && tData.status === 'gps_disabled')) {
+                return `<span style="color:#ef4444; font-weight:700;">🔴 GPS PERMISSION DISABLED</span>`;
+            }
+            if (stateInfo.state === 'location_unavailable') {
+                return `<span style="color:#0369a1; font-weight:700;">🔵 ONLINE &bull; LOCATION UNAVAILABLE</span>`;
+            }
+            let latestTime = parseTimestamp(tData ? (tData.gpsTimestamp || tData.timestamp || tData.lastUpdated || tData.heartbeatAt) : 0);
+            if (latestTime > 0) {
                 let diffSeconds = Math.max(0, Math.floor((Date.now() - latestTime) / 1000));
-                if (tData.status === 'gps_disabled') {
-                    return `<span style="color:#ef4444; font-weight:700;">🔴 GPS PERMISSION DISABLED</span>`;
+                if (stateInfo.state === 'offline') {
+                    let hrs = Math.floor(diffSeconds / 3600);
+                    let mins = Math.floor((diffSeconds % 3600) / 60);
+                    return `<span style="color:#64748b; font-weight:700;">⚪ OFFLINE (${hrs > 0 ? hrs + 'h ' : ''}${mins}m ago)</span>`;
                 } else if (diffSeconds < 20) {
                     return `<span style="color:#10b981; font-weight:700;">🟢 LIVE</span>`;
                 } else if (diffSeconds < 60) {
                     return `<span style="color:#10b981; font-weight:700;">🟢 LIVE (${diffSeconds}s ago)</span>`;
-                } else if (diffSeconds < 180) {
-                    return `<span style="color:#f59e0b; font-weight:700;">🟡 RECENT (${Math.floor(diffSeconds/60)}m ago)</span>`;
+                } else if (diffSeconds < 120) {
+                    return `<span style="color:#10b981; font-weight:700;">🟢 LIVE (1m ago)</span>`;
                 } else if (diffSeconds < 3600) {
                     return `<span style="color:#f59e0b; font-weight:700;">🟡 STALE (${Math.floor(diffSeconds/60)}m ago)</span>`;
                 } else {
@@ -2060,7 +2233,7 @@
             } else if (isOnline) {
                 return '<span style="color:#10b981; font-weight:700;">🟢 LIVE</span>';
             }
-            return '<span style="color:#64748b; font-weight:600;">⚪ Offline (Last Known Fix)</span>';
+            return '<span style="color:#64748b; font-weight:600;">⚪ Offline (No Recent Fix)</span>';
         }
         
         // Refresh popup time counters every second without triggering marker animations or route redrawing

@@ -90,11 +90,21 @@ public class GpsSyncManager {
     }
 
     public boolean isConnected() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                Network activeNet = cm.getActiveNetwork();
+                NetworkCapabilities caps = activeNet != null ? cm.getNetworkCapabilities(activeNet) : null;
+                if (caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    isNetworkConnected.set(true);
+                }
+            }
+        } catch (Exception ignored) {}
         return isNetworkConnected.get();
     }
 
     public void triggerSync() {
-        if (!isNetworkConnected.get()) {
+        if (!isConnected()) {
             return;
         }
 

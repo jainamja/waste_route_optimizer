@@ -1,5 +1,6 @@
 package com.wasteroute.driver;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -8,6 +9,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.location.Location;
 import android.location.LocationManager;
@@ -25,6 +27,8 @@ import android.util.Log;
 
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
+import androidx.core.location.LocationManagerCompat;
 
 import com.google.android.gms.location.FusedLocationProviderClient;
 import com.google.android.gms.location.LocationCallback;
@@ -46,6 +50,8 @@ import java.util.concurrent.Executors;
 
 public class LocationService extends Service {
     private static final String TAG = "LocationService";
+    private static volatile LocationService activeInstance = null;
+
     private FusedLocationProviderClient fusedLocationClient;
     private LocationCallback locationCallback;
     private String driverId;
@@ -58,8 +64,11 @@ public class LocationService extends Service {
     private final String ALERT_CHANNEL_ID = "DispatchAlertChannel";
 
     private volatile boolean isRunning = true;
+    private volatile boolean isForegroundStarted = false;
+    private volatile long lastLiveFixTimeMs = 0L;
     private long lastProcessedAlertTime = 0;
     private boolean alertPollingStarted = false;
+    private boolean heartbeatStarted = false;
 
     private GpsDatabaseHelper dbHelper;
     private GpsAccuracyValidator accuracyValidator;
@@ -67,9 +76,35 @@ public class LocationService extends Service {
     private NotificationManager notificationManager;
     private LocationManager locationManager;
 
+    /**
+     * Safely updates tokens in memory and in any currently active LocationService
+     * without launching a foreground service from background or non-tracking state.
+     */
+    public static void updateTokens(String newIdToken, String newFlaskToken) {
+        ForegroundServiceGuard.updateCachedTokens(newIdToken, newFlaskToken);
+        LocationService instance = activeInstance;
+        if (instance != null) {
+            if (ForegroundServiceGuard.isNonEmpty(newIdToken)) {
+                instance.idToken = newIdToken;
+                instance.tokenExpiresAt = ForegroundServiceGuard.getCachedTokenExpiresAt();
+            }
+            if (ForegroundServiceGuard.isNonEmpty(newFlaskToken)) {
+                instance.flaskToken = newFlaskToken;
+            }
+            if (instance.syncManager != null) {
+                instance.syncManager.triggerSync();
+            }
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+        activeInstance = this;
+        idToken = ForegroundServiceGuard.getCachedIdToken();
+        flaskToken = ForegroundServiceGuard.getCachedFlaskToken();
+        tokenExpiresAt = ForegroundServiceGuard.getCachedTokenExpiresAt();
+
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this);
         lastProcessedAlertTime = System.currentTimeMillis();
 
@@ -96,42 +131,56 @@ public class LocationService extends Service {
         });
     }
 
+    private boolean hasLocationPermission() {
+        return ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
     @SuppressLint("MissingPermission")
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent != null ? intent.getAction() : null;
         if (intent != null) {
-            if ("UPDATE_TOKEN".equals(intent.getAction())) {
-                if (intent.hasExtra("idToken")) {
-                    String t = intent.getStringExtra("idToken");
-                    if (t != null && !t.isEmpty()) {
-                        idToken = t;
-                        tokenExpiresAt = System.currentTimeMillis() + 3300 * 1000;
-                    }
-                }
-                if (intent.hasExtra("flaskToken")) {
-                    flaskToken = intent.getStringExtra("flaskToken");
-                }
-                Log.i(TAG, "LocationService received token update from app");
-                if (syncManager != null) {
-                    syncManager.triggerSync();
-                }
-                return START_STICKY;
-            }
-            if (intent.hasExtra("driverId")) driverId = intent.getStringExtra("driverId");
-            if (intent.hasExtra("truckId")) truckId = intent.getStringExtra("truckId");
             if (intent.hasExtra("idToken")) {
-                String token = intent.getStringExtra("idToken");
-                if (token != null && !token.isEmpty()) {
-                    idToken = token;
+                String t = intent.getStringExtra("idToken");
+                if (ForegroundServiceGuard.isNonEmpty(t)) {
+                    idToken = t;
                     tokenExpiresAt = System.currentTimeMillis() + 3300 * 1000;
+                    ForegroundServiceGuard.updateCachedTokens(t, null);
                 }
             }
             if (intent.hasExtra("flaskToken")) {
-                flaskToken = intent.getStringExtra("flaskToken");
+                String ft = intent.getStringExtra("flaskToken");
+                if (ForegroundServiceGuard.isNonEmpty(ft)) {
+                    flaskToken = ft;
+                    ForegroundServiceGuard.updateCachedTokens(null, ft);
+                }
+            }
+            if (!ForegroundServiceGuard.ACTION_UPDATE_TOKEN.equals(action)) {
+                if (intent.hasExtra("driverId")) driverId = intent.getStringExtra("driverId");
+                if (intent.hasExtra("truckId")) truckId = intent.getStringExtra("truckId");
             }
         }
         if (driverId == null && truckId != null) driverId = truckId;
         if (truckId == null && driverId != null) truckId = driverId;
+
+        boolean hasTarget = ForegroundServiceGuard.isNonEmpty(driverId) || ForegroundServiceGuard.isNonEmpty(truckId);
+        ForegroundServiceGuard.StartDirective directive = ForegroundServiceGuard.evaluateStartDirective(
+                action, hasLocationPermission(), hasTarget, isForegroundStarted);
+
+        if (directive == ForegroundServiceGuard.StartDirective.UPDATE_TOKEN_ONLY) {
+            Log.i(TAG, "LocationService received token update while active");
+            if (syncManager != null) {
+                syncManager.triggerSync();
+            }
+            return START_STICKY;
+        }
+
+        if (directive != ForegroundServiceGuard.StartDirective.START_TRACKING) {
+            Log.w(TAG, "Stopping LocationService safely due to directive: " + directive);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
 
         createNotificationChannels();
 
@@ -148,10 +197,17 @@ public class LocationService extends Service {
                 .setPriority(NotificationCompat.PRIORITY_LOW)
                 .build();
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
-        } else {
-            startForeground(1, notification);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+            } else {
+                startForeground(1, notification);
+            }
+            isForegroundStarted = true;
+        } catch (Exception fgsEx) {
+            Log.e(TAG, "Unable to enter foreground for LocationService: " + fgsEx.getMessage(), fgsEx);
+            stopSelf();
+            return START_NOT_STICKY;
         }
 
         startLocationUpdates();
@@ -161,11 +217,47 @@ public class LocationService extends Service {
             startAlertPolling();
         }
 
+        if (!heartbeatStarted) {
+            heartbeatStarted = true;
+            startHeartbeatLoop();
+        }
+
         if (syncManager != null) {
             syncManager.triggerSync();
         }
 
         return START_STICKY;
+    }
+
+    private void startHeartbeatLoop() {
+        new Thread(() -> {
+            while (isRunning) {
+                try {
+                    long ageSinceLive = System.currentTimeMillis() - lastLiveFixTimeMs;
+                    boolean permOk = hasLocationPermission();
+                    boolean locEnabled = true;
+                    try {
+                        if (locationManager != null) {
+                            locEnabled = LocationManagerCompat.isLocationEnabled(locationManager);
+                        }
+                    } catch (Exception ignored) {}
+
+                    if (!permOk) {
+                        sendHeartbeatToBackend("online", false, "denied", "Location permission missing", null, null, null);
+                    } else if (!locEnabled) {
+                        sendHeartbeatToBackend("online", false, "granted", "Device location disabled", null, null, null);
+                    } else if (lastLiveFixTimeMs == 0L || ageSinceLive > 20_000L) {
+                        sendHeartbeatToBackend("online", false, "granted", "Waiting for GPS satellite fix", null, null, null);
+                    }
+                    Thread.sleep(15_000L);
+                } catch (InterruptedException ie) {
+                    break;
+                } catch (Exception e) {
+                    Log.w(TAG, "Heartbeat loop warning: " + e.getMessage());
+                    try { Thread.sleep(15_000L); } catch (Exception ignored) {}
+                }
+            }
+        }).start();
     }
 
     private void updateForegroundNotification(boolean isWeak) {
@@ -384,6 +476,10 @@ public class LocationService extends Service {
         if (locationCallback != null) {
             return;
         }
+        if (!hasLocationPermission()) {
+            Log.w(TAG, "Cannot start location updates: location permission missing");
+            return;
+        }
 
         // High-accuracy continuous GPS tracking (1.5s interval with 1.0s fastest rate)
         LocationRequest locationRequest = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1500)
@@ -391,7 +487,7 @@ public class LocationService extends Service {
                 .setMinUpdateDistanceMeters(0.5f)
                 .build();
 
-        locationCallback = new LocationCallback() {
+        LocationCallback callback = new LocationCallback() {
             @Override
             public void onLocationResult(LocationResult locationResult) {
                 if (locationResult == null) return;
@@ -401,7 +497,22 @@ public class LocationService extends Service {
             }
         };
 
-        fusedLocationClient.requestLocationUpdates(locationRequest, locationCallback, Looper.getMainLooper());
+        try {
+            fusedLocationClient.requestLocationUpdates(locationRequest, callback, Looper.getMainLooper());
+            locationCallback = callback;
+            // Immediately query current / last-known fix so tracking starts without waiting for movement
+            fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                    .addOnSuccessListener(loc -> {
+                        if (loc != null) processIncomingLocation(loc);
+                    });
+        } catch (SecurityException se) {
+            Log.e(TAG, "SecurityException requesting location updates", se);
+            locationCallback = null;
+            stopSelf();
+        } catch (Exception e) {
+            Log.e(TAG, "Exception requesting location updates", e);
+            locationCallback = null;
+        }
     }
 
     private void processIncomingLocation(Location loc) {
@@ -413,19 +524,6 @@ public class LocationService extends Service {
 
         locationExecutor.execute(() -> {
             try {
-                // Check if GPS is enabled on device
-                if (locationManager != null && !locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                    Log.w(TAG, "GPS Provider is disabled on device");
-                    if (idToken != null && !idToken.isEmpty()) {
-                        String gpsDisabledPayload = String.format(Locale.US,
-                                "{\"status\": \"gps_disabled\", \"lastUpdated\": %d}",
-                                System.currentTimeMillis());
-                        patchToFirebase("https://wasteroutelive-default-rtdb.firebaseio.com/trucks/" + effectiveTruckId + ".json?auth=" + idToken, gpsDisabledPayload);
-                    }
-                    updateForegroundNotification(true);
-                    return;
-                }
-
                 // 1. Accuracy and Reasonableness Validation
                 GpsAccuracyValidator.ValidationResult result = accuracyValidator.validate(loc);
                 if (!result.isValid) {
@@ -448,33 +546,50 @@ public class LocationService extends Service {
                 record.provider = loc.getProvider() != null ? loc.getProvider() : "fused";
                 record.captureTime = captureTime;
 
-                long rowId = dbHelper.insert(record);
+                dbHelper.insert(record);
 
                 // 3. Update persistent notification with status
                 updateForegroundNotification(result.isWeakAccuracy);
 
-                // 4. If live eligible and network connected, upload real-time point directly to Firebase
-                if (result.isLiveEligible && syncManager != null && syncManager.isConnected()) {
-                    ensureIdToken();
-                    if (idToken != null && !idToken.isEmpty()) {
-                        String statusStr = "online";
-                        String singlePayload = String.format(Locale.US,
-                                "{\"currentLat\": %.6f, \"currentLng\": %.6f, \"speed\": %.2f, \"heading\": %.2f, \"accuracy\": %.1f, \"lastUpdated\": %d, \"timestamp\": %d, \"status\": \"%s\"}",
-                                loc.getLatitude(), loc.getLongitude(),
-                                loc.hasSpeed() ? loc.getSpeed() : 0.0f,
-                                loc.hasBearing() ? loc.getBearing() : 0.0f,
-                                loc.hasAccuracy() ? loc.getAccuracy() : 0.0f,
-                                captureTime, captureTime, statusStr);
+                // 4. Normalize metrics for Firebase rules: speed [0..300] km/h, heading [0..360), accuracy >= 0
+                float rawSpeedMps = loc.hasSpeed() ? Math.max(0.0f, loc.getSpeed()) : 0.0f;
+                float speedKmh = Math.min(rawSpeedMps * 3.6f, 300.0f);
+                float rawHeading = loc.hasBearing() ? loc.getBearing() : 0.0f;
+                float normHeading = ((rawHeading % 360.0f) + 360.0f) % 360.0f;
+                float normAccuracy = loc.hasAccuracy() ? Math.max(0.0f, loc.getAccuracy()) : 0.0f;
 
-                        patchToFirebase("https://wasteroutelive-default-rtdb.firebaseio.com/trucks/" + effectiveTruckId + ".json?auth=" + idToken, singlePayload);
+                if (result.isLiveEligible) {
+                    lastLiveFixTimeMs = System.currentTimeMillis();
+                    if (syncManager == null || syncManager.isConnected()) {
+                        ensureIdToken();
+                        if (idToken != null && !idToken.isEmpty()) {
+                            String truckPayload = String.format(Locale.US,
+                                    "{\"currentLat\": %.6f, \"currentLng\": %.6f, \"lat\": %.6f, \"lng\": %.6f, \"speed\": %.1f, \"heading\": %.1f, \"accuracy\": %.1f, \"lastUpdated\": %d, \"timestamp\": %d, \"status\": \"online\"}",
+                                    loc.getLatitude(), loc.getLongitude(),
+                                    loc.getLatitude(), loc.getLongitude(),
+                                    speedKmh, normHeading, normAccuracy,
+                                    captureTime, captureTime);
 
-                        if (effectiveDriverId != null && !effectiveDriverId.isEmpty()) {
-                            patchToFirebase("https://wasteroutelive-default-rtdb.firebaseio.com/driver_locations/" + effectiveDriverId + ".json?auth=" + idToken, singlePayload);
+                            String driverPayload = String.format(Locale.US,
+                                    "{\"currentLat\": %.6f, \"currentLng\": %.6f, \"speed\": %.1f, \"heading\": %.1f, \"accuracy\": %.1f, \"lastUpdated\": %d, \"timestamp\": %d, \"status\": \"online\"}",
+                                    loc.getLatitude(), loc.getLongitude(),
+                                    speedKmh, normHeading, normAccuracy,
+                                    captureTime, captureTime);
+
+                            patchToFirebaseWithRefresh("https://wasteroutelive-default-rtdb.firebaseio.com/trucks/" + effectiveTruckId, truckPayload);
+
+                            if (effectiveDriverId != null && !effectiveDriverId.isEmpty()) {
+                                patchToFirebaseWithRefresh("https://wasteroutelive-default-rtdb.firebaseio.com/driver_locations/" + effectiveDriverId, driverPayload);
+                            }
                         }
                     }
+                } else {
+                    Log.i(TAG, "Queued non-live GPS fix (" + result.status + "): " + result.reason);
+                    sendHeartbeatToBackend("online", true, "granted", null,
+                            loc.getLatitude(), loc.getLongitude(), normAccuracy);
                 }
 
-                // 5. Trigger background synchronization for any queued records
+                // 5. Trigger background synchronization for durable backend persistence + fallback mirror
                 if (syncManager != null) {
                     syncManager.triggerSync();
                 }
@@ -485,10 +600,25 @@ public class LocationService extends Service {
         });
     }
 
-    private void patchToFirebase(String urlStr, String jsonPayload) {
+    private void patchToFirebaseWithRefresh(String baseNodeUrl, String jsonPayload) {
+        if (baseNodeUrl == null || idToken == null || idToken.isEmpty()) return;
+        int code = patchToFirebase(baseNodeUrl + ".json?auth=" + idToken, jsonPayload);
+        if (code == 401 || code == 403) {
+            idToken = null;
+            tokenExpiresAt = 0;
+            ensureIdToken();
+            if (idToken != null && !idToken.isEmpty()) {
+                patchToFirebase(baseNodeUrl + ".json?auth=" + idToken, jsonPayload);
+            }
+        }
+    }
+
+    private int patchToFirebase(String urlStr, String jsonPayload) {
+        int code = -1;
+        HttpURLConnection conn = null;
         try {
             URL url = new URL(urlStr);
-            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("PATCH");
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Connection", "keep-alive");
@@ -501,9 +631,9 @@ public class LocationService extends Service {
                 os.write(input, 0, input.length);
             }
 
-            int code = conn.getResponseCode();
+            code = conn.getResponseCode();
             if (code == 401 || code == 403) {
-                Log.w(TAG, "Firebase " + code + " Unauthorized/Forbidden - clearing token to refresh");
+                Log.w(TAG, "Firebase " + code + " Unauthorized/Forbidden - refreshing token");
                 idToken = null;
                 tokenExpiresAt = 0;
             } else if (code >= 200 && code < 300) {
@@ -511,9 +641,61 @@ public class LocationService extends Service {
             } else {
                 Log.w(TAG, "Firebase PATCH returned: " + code);
             }
-            conn.disconnect();
         } catch (Exception e) {
             Log.e(TAG, "patchToFirebase exception: " + e.getMessage());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return code;
+    }
+
+    private void sendHeartbeatToBackend(
+            String statusStr,
+            boolean locationAvailable,
+            String gpsPermission,
+            String gpsError,
+            Double lat,
+            Double lng,
+            Float accuracy
+    ) {
+        if (flaskToken == null || flaskToken.isEmpty()) return;
+        HttpURLConnection conn = null;
+        try {
+            JSONObject body = new JSONObject();
+            if (truckId != null && !truckId.isEmpty()) {
+                try { body.put("truck_id", Integer.parseInt(truckId)); } catch (NumberFormatException ignored) {}
+            }
+            if (driverId != null && !driverId.isEmpty()) {
+                try { body.put("driver_id", Integer.parseInt(driverId)); } catch (NumberFormatException ignored) {}
+            }
+            body.put("status", statusStr != null ? statusStr : "online");
+            body.put("location_available", locationAvailable);
+            if (gpsPermission != null) body.put("gps_permission", gpsPermission);
+            if (gpsError != null) body.put("gps_error", gpsError);
+            if (lat != null && lng != null) {
+                body.put("latitude", lat);
+                body.put("longitude", lng);
+            }
+            if (accuracy != null) body.put("accuracy", accuracy);
+
+            URL url = new URL("https://waste-route-optimizer-190z.onrender.com/api/driver/heartbeat");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Authorization", "Bearer " + flaskToken);
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(4000);
+            conn.setDoOutput(true);
+
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(body.toString().getBytes("utf-8"));
+            }
+            int code = conn.getResponseCode();
+            Log.d(TAG, "Backend heartbeat (" + statusStr + ", locAvail=" + locationAvailable + ") -> HTTP " + code);
+        } catch (Exception e) {
+            Log.w(TAG, "Backend heartbeat error: " + e.getMessage());
+        } finally {
+            if (conn != null) conn.disconnect();
         }
     }
 
@@ -619,6 +801,10 @@ public class LocationService extends Service {
     public void onDestroy() {
         super.onDestroy();
         isRunning = false;
+        isForegroundStarted = false;
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
 
         if (syncManager != null) {
             syncManager.unregister();
@@ -629,7 +815,9 @@ public class LocationService extends Service {
         } catch (Exception ignored) {}
 
         if (fusedLocationClient != null && locationCallback != null) {
-            fusedLocationClient.removeLocationUpdates(locationCallback);
+            try {
+                fusedLocationClient.removeLocationUpdates(locationCallback);
+            } catch (Exception ignored) {}
             locationCallback = null;
         }
 
@@ -639,6 +827,9 @@ public class LocationService extends Service {
         if (effectiveDriverId != null || effectiveTruckId != null) {
             new Thread(() -> {
                 try {
+                    sendHeartbeatToBackend("offline", false,
+                            hasLocationPermission() ? "granted" : "denied",
+                            null, null, null, null);
                     ensureIdToken();
                     if (idToken != null && !idToken.isEmpty()) {
                         String offlineJson = String.format(Locale.US,

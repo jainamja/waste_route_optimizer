@@ -29,70 +29,89 @@ public class BackgroundLocationPlugin extends Plugin {
     private static final String TAG = "BackgroundLocation";
     private static final String ALERT_CHANNEL_ID = "DispatchAlertChannel";
 
+    private boolean hasAnyLocationPermission(Context ctx) {
+        return ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                || ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
     @PluginMethod
     public void start(PluginCall call) {
-        if (ContextCompat.checkSelfPermission(getContext(), Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            call.reject("Location permission not granted");
-            return;
-        }
+        try {
+            Context ctx = getContext();
+            if (ctx == null || !hasAnyLocationPermission(ctx)) {
+                call.reject("Location permission not granted");
+                return;
+            }
 
-        String driverId = call.getString("driverId");
-        String truckId = call.getString("truckId");
-        String idToken = call.getString("idToken");
-        String flaskToken = call.getString("flaskToken");
+            String driverId = call.getString("driverId");
+            String truckId = call.getString("truckId");
+            String idToken = call.getString("idToken");
+            String flaskToken = call.getString("flaskToken");
 
-        if (driverId == null && truckId != null) {
-            driverId = truckId;
-        }
-        if (truckId == null && driverId != null) {
-            truckId = driverId;
-        }
+            if (!ForegroundServiceGuard.isNonEmpty(driverId) && ForegroundServiceGuard.isNonEmpty(truckId)) {
+                driverId = truckId;
+            }
+            if (!ForegroundServiceGuard.isNonEmpty(truckId) && ForegroundServiceGuard.isNonEmpty(driverId)) {
+                truckId = driverId;
+            }
 
-        if (driverId == null) {
-            call.reject("Must provide driverId or truckId");
-            return;
-        }
+            if (!ForegroundServiceGuard.isNonEmpty(driverId)) {
+                call.reject("Must provide driverId or truckId");
+                return;
+            }
 
-        Intent intent = new Intent(getContext(), LocationService.class);
-        intent.putExtra("driverId", driverId);
-        intent.putExtra("truckId", truckId);
-        if (idToken != null && !idToken.isEmpty()) {
-            intent.putExtra("idToken", idToken);
-        }
-        if (flaskToken != null && !flaskToken.isEmpty()) {
-            intent.putExtra("flaskToken", flaskToken);
-        }
+            LocationService.updateTokens(idToken, flaskToken);
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            getContext().startForegroundService(intent);
-        } else {
-            getContext().startService(intent);
-        }
+            Intent intent = new Intent(ctx, LocationService.class);
+            intent.putExtra("driverId", driverId);
+            intent.putExtra("truckId", truckId);
+            if (ForegroundServiceGuard.isNonEmpty(idToken)) {
+                intent.putExtra("idToken", idToken);
+            }
+            if (ForegroundServiceGuard.isNonEmpty(flaskToken)) {
+                intent.putExtra("flaskToken", flaskToken);
+            }
 
-        call.resolve();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(intent);
+            } else {
+                ctx.startService(intent);
+            }
+
+            call.resolve();
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to start LocationService safely: " + e.getMessage(), e);
+            call.reject("Unable to start background location service: " + e.getMessage());
+        }
     }
 
     @PluginMethod
     public void updateToken(PluginCall call) {
-        String idToken = call.getString("idToken");
-        String flaskToken = call.getString("flaskToken");
-        Intent intent = new Intent(getContext(), LocationService.class);
-        intent.setAction("UPDATE_TOKEN");
-        if (idToken != null && !idToken.isEmpty()) intent.putExtra("idToken", idToken);
-        if (flaskToken != null && !flaskToken.isEmpty()) intent.putExtra("flaskToken", flaskToken);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            getContext().startForegroundService(intent);
-        } else {
-            getContext().startService(intent);
+        try {
+            String idToken = call.getString("idToken");
+            String flaskToken = call.getString("flaskToken");
+            // Update in-process cache and any active LocationService without calling startForegroundService
+            LocationService.updateTokens(idToken, flaskToken);
+            call.resolve();
+        } catch (Exception e) {
+            Log.w(TAG, "updateToken warning: " + e.getMessage());
+            call.resolve();
         }
-        call.resolve();
     }
 
     @PluginMethod
     public void stop(PluginCall call) {
-        Intent intent = new Intent(getContext(), LocationService.class);
-        getContext().stopService(intent);
-        call.resolve();
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                Intent intent = new Intent(ctx, LocationService.class);
+                ctx.stopService(intent);
+            }
+            call.resolve();
+        } catch (Exception e) {
+            Log.w(TAG, "stop LocationService warning: " + e.getMessage());
+            call.resolve();
+        }
     }
 
     @PluginMethod
@@ -198,8 +217,12 @@ public class BackgroundLocationPlugin extends Plugin {
     @PluginMethod
     public void checkOverlayPermission(PluginCall call) {
         boolean canDraw = true;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            canDraw = Settings.canDrawOverlays(getContext());
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && getContext() != null) {
+                canDraw = Settings.canDrawOverlays(getContext());
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "checkOverlayPermission error: " + e.getMessage());
         }
         JSObject ret = new JSObject();
         ret.put("hasPermission", canDraw);
@@ -208,14 +231,18 @@ public class BackgroundLocationPlugin extends Plugin {
 
     @PluginMethod
     public void requestOverlayPermission(PluginCall call) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            if (!Settings.canDrawOverlays(getContext())) {
+        try {
+            Context ctx = getContext();
+            if (ctx != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(ctx)) {
                 Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                        Uri.parse("package:" + getContext().getPackageName()));
+                        Uri.parse("package:" + ctx.getPackageName()));
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                getContext().startActivity(intent);
+                ctx.startActivity(intent);
             }
+            call.resolve();
+        } catch (Exception e) {
+            Log.w(TAG, "requestOverlayPermission error: " + e.getMessage());
+            call.reject("Unable to open overlay settings: " + e.getMessage());
         }
-        call.resolve();
     }
 }

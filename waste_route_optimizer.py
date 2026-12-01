@@ -505,6 +505,244 @@ class TruckTelemetryHistory(db.Model):
             'synced_at': self.synced_at.strftime('%Y-%m-%d %H:%M:%S') if self.synced_at else None
         }
 
+
+class DriverLiveState(db.Model):
+    """Latest authoritative driver presence, GPS availability, and validated coordinates."""
+    __tablename__ = 'driver_live_states'
+    driver_id = db.Column(db.Integer, primary_key=True)
+    truck_id = db.Column(db.Integer, nullable=True, index=True)
+    status = db.Column(db.String(32), default='offline', nullable=False)
+    location_available = db.Column(db.Boolean, default=False, nullable=False)
+    gps_permission = db.Column(db.String(24), nullable=True)
+    location_provider = db.Column(db.String(32), nullable=True)
+    last_error = db.Column(db.String(160), nullable=True)
+    latitude = db.Column(db.Float, nullable=True)
+    longitude = db.Column(db.Float, nullable=True)
+    accuracy = db.Column(db.Float, nullable=True)
+    speed = db.Column(db.Float, nullable=True)
+    heading = db.Column(db.Float, nullable=True)
+    heartbeat_at = db.Column(db.BigInteger, default=0, nullable=False)
+    location_at = db.Column(db.BigInteger, default=0, nullable=False)
+    updated_at = db.Column(db.BigInteger, default=0, nullable=False)
+
+    def to_dict(self):
+        return {
+            'driver_id': self.driver_id,
+            'truck_id': self.truck_id,
+            'status': self.status or 'offline',
+            'location_available': bool(self.location_available),
+            'gps_permission': self.gps_permission,
+            'location_provider': self.location_provider,
+            'last_error': self.last_error,
+            'currentLat': self.latitude,
+            'currentLng': self.longitude,
+            'accuracy': self.accuracy,
+            'speed': self.speed,
+            'heading': self.heading,
+            'heartbeatAt': self.heartbeat_at or 0,
+            'gpsTimestamp': self.location_at or 0,
+            'timestamp': self.location_at or self.heartbeat_at or 0,
+            'lastUpdated': self.heartbeat_at or self.updated_at or self.location_at or 0
+        }
+
+
+def is_valid_gps_coord(lat_val, lng_val):
+    """Validate finite geographic coordinates while rejecting Null Island (0, 0)."""
+    import math
+    try:
+        if lat_val is None or lng_val is None:
+            return False, None, None
+        lat = float(lat_val)
+        lng = float(lng_val)
+    except (ValueError, TypeError):
+        return False, None, None
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        return False, None, None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        return False, None, None
+    if abs(lat) < 0.0001 and abs(lng) < 0.0001:
+        return False, None, None
+    return True, lat, lng
+
+
+def _clamp_firebase_telemetry_values(speed_val=None, heading_val=None, accuracy_val=None):
+    """Normalize speed [0..300], heading [0..360), accuracy >= 0 for Firebase RTDB rules."""
+    import math
+    safe_speed = 0.0
+    if speed_val is not None:
+        try:
+            sp = float(speed_val)
+            if math.isfinite(sp) and sp >= 0:
+                safe_speed = min(sp, 300.0)
+        except (ValueError, TypeError):
+            pass
+
+    safe_heading = 0.0
+    if heading_val is not None:
+        try:
+            hd = float(heading_val)
+            if math.isfinite(hd):
+                safe_heading = hd % 360.0
+        except (ValueError, TypeError):
+            pass
+
+    safe_acc = 0.0
+    if accuracy_val is not None:
+        try:
+            ac = float(accuracy_val)
+            if math.isfinite(ac) and ac >= 0:
+                safe_acc = ac
+        except (ValueError, TypeError):
+            pass
+    return safe_speed, safe_heading, safe_acc
+
+
+def _sync_driver_assignment_best_effort(driver):
+    """Ensure /driver_assignments/{driver.id} in Firebase RTDB matches SQLite on login/session restore."""
+    if not driver or getattr(driver, 'role', None) != 'DRIVER':
+        return
+    if app.config.get('TESTING'):
+        if app.config.get('ENABLE_RTDB_SYNC_IN_TESTS', False):
+            try:
+                set_driver_rtdb_assignment(driver.id, driver.truck_id, retries=1, timeout=3)
+            except Exception as sync_err:
+                app.logger.warning(f"Best-effort driver assignment RTDB sync skipped for driver {driver.id}: {sync_err}")
+        return
+    did = int(driver.id)
+    tid = driver.truck_id
+    def _bg_sync():
+        try:
+            with app.app_context():
+                set_driver_rtdb_assignment(did, tid, retries=1, timeout=3)
+        except Exception as sync_err:
+            app.logger.warning(f"Best-effort driver assignment RTDB sync skipped for driver {did}: {sync_err}")
+    threading.Thread(target=_bg_sync, daemon=True).start()
+
+
+def upsert_driver_live_state(
+    driver_id,
+    truck_id=None,
+    status='online',
+    location_available=None,
+    gps_permission=None,
+    location_provider=None,
+    last_error=None,
+    latitude=None,
+    longitude=None,
+    accuracy=None,
+    speed=None,
+    heading=None,
+    heartbeat_at=None,
+    location_at=None,
+    clear_coords=False,
+    commit=True
+):
+    """Upsert durable live driver presence and latest validated coordinates without fabricating positions."""
+    now_ms = int(time.time() * 1000)
+    state = db.session.get(DriverLiveState, int(driver_id))
+    if not state:
+        state = DriverLiveState(driver_id=int(driver_id))
+        db.session.add(state)
+
+    if truck_id is not None:
+        try:
+            new_tid = int(truck_id)
+        except (ValueError, TypeError):
+            new_tid = None
+        if state.truck_id is not None and new_tid != state.truck_id:
+            # Driver switched trucks: clear old coordinates tied to previous truck
+            state.latitude = None
+            state.longitude = None
+            state.accuracy = None
+            state.speed = 0.0
+            state.heading = 0.0
+            state.location_at = 0
+            state.location_available = False
+        state.truck_id = new_tid
+    elif clear_coords:
+        state.truck_id = None
+
+    clean_status = (status or 'offline').strip().lower()
+    if clean_status not in ('online', 'offline', 'syncing', 'active'):
+        clean_status = 'online'
+    state.status = 'online' if clean_status == 'active' else clean_status
+
+    if gps_permission is not None:
+        state.gps_permission = str(gps_permission)[:24]
+    if location_provider is not None:
+        state.location_provider = str(location_provider)[:32]
+    if last_error is not None:
+        state.last_error = str(last_error)[:160]
+
+    eff_hb = int(heartbeat_at) if heartbeat_at else now_ms
+    if eff_hb >= (state.heartbeat_at or 0):
+        state.heartbeat_at = eff_hb
+
+    coords_ok, valid_lat, valid_lng = is_valid_gps_coord(latitude, longitude)
+    if clear_coords or state.status == 'offline':
+        state.latitude = None
+        state.longitude = None
+        state.accuracy = None
+        state.speed = 0.0
+        state.heading = 0.0
+        state.location_available = False
+        if clear_coords:
+            state.location_at = 0
+    elif coords_ok:
+        eff_loc_ts = int(location_at) if location_at else eff_hb
+        if eff_loc_ts >= (state.location_at or 0):
+            s_spd, s_hdg, s_acc = _clamp_firebase_telemetry_values(speed, heading, accuracy)
+            state.latitude = valid_lat
+            state.longitude = valid_lng
+            state.accuracy = s_acc if accuracy is not None else state.accuracy
+            state.speed = s_spd if speed is not None else (state.speed or 0.0)
+            state.heading = s_hdg if heading is not None else (state.heading or 0.0)
+            state.location_at = eff_loc_ts
+            state.location_available = True if location_available is None else bool(location_available)
+            state.last_error = None
+    elif location_available is not None:
+        state.location_available = bool(location_available)
+        if not state.location_available:
+            state.latitude = None
+            state.longitude = None
+            state.location_at = 0
+
+    state.updated_at = max(state.updated_at or 0, now_ms)
+    if commit:
+        try:
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            app.logger.warning(f"Error committing DriverLiveState for driver {driver_id}: {e}")
+    return state
+
+
+def build_fleet_telemetry_snapshot():
+    """Return latest verified telemetry & presence per active assigned truck from SQL."""
+    snapshot = {}
+    drivers = User.query.filter(User.role == 'DRIVER', User.truck_id != None).all()
+    driver_by_id = {d.id: d for d in drivers}
+
+    try:
+        states = DriverLiveState.query.all()
+    except Exception:
+        states = []
+
+    for st in states:
+        drv = driver_by_id.get(st.driver_id)
+        if not drv or drv.truck_id is None or st.truck_id != drv.truck_id:
+            continue
+        tid_str = str(drv.truck_id)
+        row = st.to_dict()
+        row['driverName'] = drv.name or drv.username
+        row['truckId'] = drv.truck_id
+        existing = snapshot.get(tid_str)
+        if not existing or (row.get('lastUpdated', 0) >= existing.get('lastUpdated', 0)):
+            snapshot[tid_str] = row
+
+    return snapshot
+
+
 with app.app_context():
     db.create_all()
     
@@ -516,6 +754,7 @@ with app.app_context():
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_assignment_outbox_driver_id ON assignment_outbox (driver_id);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_assignment_outbox_status ON assignment_outbox (status);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_truck_telemetry_truck_capture ON truck_telemetry_history (truck_id, capture_time);"))
+        db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_driver_live_states_truck_id ON driver_live_states (truck_id);"))
         db.session.commit()
     except Exception:
         db.session.rollback()
@@ -3958,6 +4197,8 @@ def driver_login():
     auth_token = generate_auth_token(user)
     fb_custom_token = None
     try:
+        if user.role == 'DRIVER':
+            _sync_driver_assignment_best_effort(user)
         fb_custom_token, _ = create_firebase_custom_token(user)
     except Exception as fb_err:
         app.logger.warning(f"Could not generate Firebase custom token for login: {fb_err}")
@@ -4824,6 +5065,13 @@ def admin_set_driver_truck():
         except Exception as e:
             app.logger.warning(f"Legacy route sync warning: {e}")
 
+        try:
+            for ev in evicted_drivers:
+                upsert_driver_live_state(ev.id, truck_id=None, status='offline', clear_coords=True, commit=False)
+            upsert_driver_live_state(driver.id, truck_id=driver.truck_id, status='offline', clear_coords=True, commit=True)
+        except Exception:
+            pass
+
         return jsonify({'success': True, 'truck_id': driver.truck_id})
 
 @app.route('/api/admin_delete_driver/<int:driver_id>', methods=['DELETE', 'POST'])
@@ -5683,6 +5931,7 @@ def resolve_token():
 
             fb_custom_token = None
             try:
+                _sync_driver_assignment_best_effort(driver)
                 fb_custom_token, _ = create_firebase_custom_token(driver)
             except Exception:
                 pass
@@ -6825,11 +7074,23 @@ def assign_route():
                 requests.put(f"{firebase_url}/routes/{route_key}.json?{get_firebase_auth_param(id_token)}", json={"stops": stops_payload})
                 requests.patch(f"{firebase_url}/trucks/{driver.truck_id}.json?{get_firebase_auth_param(id_token)}", json={
                     "status": "offline",
+                    "routeCompleted": False,
                     "driverName": driver.name or driver.username,
                     "driverId": driver.id
                 })
         except Exception as e:
             print("Firebase sync error assigning:", e)
+
+    try:
+        upsert_driver_live_state(
+            driver_id=driver.id,
+            truck_id=driver.truck_id,
+            status='offline',
+            clear_coords=True,
+            commit=True
+        )
+    except Exception:
+        pass
             
     recompute_route_metrics()
     return jsonify({'success': True})
@@ -7320,8 +7581,38 @@ def live_route_sync():
     return jsonify({
         'success': True,
         'routes': routes,
-        'depot_start': depot_start
+        'depot_start': depot_start,
+        'fleet_telemetry': build_fleet_telemetry_snapshot()
     })
+
+
+@app.route('/api/live_fleet_status', methods=['GET'])
+def live_fleet_status():
+    """Authoritative backend telemetry & online/location availability state per active truck."""
+    caller = get_authenticated_identity()
+    if not caller or not getattr(caller, 'is_active', True):
+        return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
+
+    if caller.role == 'ADMIN':
+        if not (user_has_permission(caller, 'tracking.view_map') or
+                user_has_permission(caller, 'tracking.view_trucks') or
+                user_has_permission(caller, 'tracking.view_driver_progress') or
+                user_has_permission(caller, 'routes.view')):
+            return jsonify({'error': 'Forbidden: Insufficient permissions'}), 403
+        return jsonify({
+            'success': True,
+            'server_time': int(time.time() * 1000),
+            'fleet_telemetry': build_fleet_telemetry_snapshot()
+        })
+    elif caller.role == 'DRIVER':
+        snap = build_fleet_telemetry_snapshot()
+        filtered = {str(caller.truck_id): snap[str(caller.truck_id)]} if (caller.truck_id and str(caller.truck_id) in snap) else {}
+        return jsonify({
+            'success': True,
+            'server_time': int(time.time() * 1000),
+            'fleet_telemetry': filtered
+        })
+    return jsonify({'error': 'Forbidden: Access denied'}), 403
 
 
 def haversine_distance_m(lat1, lon1, lat2, lon2):
@@ -7698,9 +7989,31 @@ def driver_telemetry_sync():
             app.logger.error(f"Error persisting telemetry batch: {e}")
             return jsonify({'error': 'Database error persisting telemetry'}), 500
 
-    # Strict Ordering Update for Firebase RTDB
+    # Strict Ordering Update for Firebase RTDB & SQL Live State
     firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
     id_token = get_firebase_token()
+    now_ms = int(time.time() * 1000)
+
+    for tid, latest_fix in truck_latest_fixes.items():
+        s_speed, s_heading, s_acc = _clamp_firebase_telemetry_values(
+            latest_fix.get('speed'), latest_fix.get('bearing'), latest_fix.get('accuracy')
+        )
+        upsert_driver_live_state(
+            driver_id=latest_fix.get('driver_id') or caller.id,
+            truck_id=tid,
+            status='online' if (now_ms - latest_fix['capture_time']) < 120000 else 'offline',
+            location_available=(now_ms - latest_fix['capture_time']) < 120000,
+            gps_permission='granted',
+            latitude=latest_fix['latitude'],
+            longitude=latest_fix['longitude'],
+            accuracy=s_acc,
+            speed=s_speed,
+            heading=s_heading,
+            heartbeat_at=max(now_ms, int(latest_fix['capture_time'])),
+            location_at=int(latest_fix['capture_time']),
+            commit=True
+        )
+
     if id_token and truck_latest_fixes:
         for tid, latest_fix in truck_latest_fixes.items():
             try:
@@ -7715,18 +8028,21 @@ def driver_telemetry_sync():
                 if latest_fix['capture_time'] >= existing_ts:
                     now_ms = time.time() * 1000
                     status_str = "online" if (now_ms - latest_fix['capture_time']) < 120000 else "offline"
+                    s_speed, s_heading, s_acc = _clamp_firebase_telemetry_values(
+                        latest_fix.get('speed'), latest_fix.get('bearing'), latest_fix.get('accuracy')
+                    )
                     patch_payload = {
                         "currentLat": latest_fix['latitude'],
                         "currentLng": latest_fix['longitude'],
-                        "speed": latest_fix['speed'] or 0.0,
-                        "heading": latest_fix['bearing'] or 0.0,
-                        "accuracy": latest_fix['accuracy'] or 0.0,
-                        "timestamp": latest_fix['capture_time'],
-                        "lastUpdated": datetime.datetime.fromtimestamp(latest_fix['capture_time'] / 1000.0, tz=datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC'),
+                        "speed": s_speed,
+                        "heading": s_heading,
+                        "accuracy": s_acc,
+                        "timestamp": int(latest_fix['capture_time']),
+                        "lastUpdated": int(latest_fix['capture_time']),
                         "status": status_str
                     }
                     requests.patch(f"{firebase_url}/trucks/{tid}.json?{get_firebase_auth_param(id_token)}", json=patch_payload, timeout=3)
-                    
+
                     if latest_fix.get('driver_id'):
                         requests.patch(f"{firebase_url}/driver_locations/{latest_fix['driver_id']}.json?{get_firebase_auth_param(id_token)}", json=patch_payload, timeout=3)
                 else:
@@ -7741,6 +8057,121 @@ def driver_telemetry_sync():
         'rejected_count': rejected_count,
         'total_received': len(records)
     })
+
+
+@app.route('/api/driver/heartbeat', methods=['POST'])
+def driver_heartbeat():
+    """
+    Records authenticated driver online/offline presence, GPS permission/availability state,
+    and optional fresh validated coordinates cleanly without fabricating locations.
+    """
+    auth_header = request.headers.get('Authorization', '')
+    token = None
+    if auth_header.startswith('Bearer '):
+        token = auth_header[7:].strip()
+    token = token or request.headers.get('X-Driver-Token')
+
+    caller = verify_auth_token(token) if token else (db.session.get(User, session.get('user_id')) if session.get('user_id') else None)
+    if not caller or not getattr(caller, 'is_active', True):
+        return jsonify({'error': 'Unauthorized: Valid active driver or admin token required'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    req_truck_id = payload.get('truck_id')
+    try:
+        truck_id_val = int(req_truck_id) if req_truck_id is not None and str(req_truck_id).strip() != '' else caller.truck_id
+    except (ValueError, TypeError):
+        return jsonify({'error': 'Invalid truck_id'}), 400
+
+    driver_id_val = caller.id
+    if caller.role != 'ADMIN':
+        if caller.truck_id is not None and truck_id_val is not None and int(truck_id_val) != int(caller.truck_id):
+            return jsonify({'error': 'Forbidden: Driver is not assigned to this truck'}), 403
+        truck_id_val = caller.truck_id
+    elif payload.get('driver_id'):
+        try:
+            driver_id_val = int(payload.get('driver_id'))
+        except (ValueError, TypeError):
+            driver_id_val = caller.id
+
+    status_in = (payload.get('status') or 'online').strip().lower()
+    if status_in not in ('online', 'offline', 'syncing'):
+        status_in = 'online'
+
+    loc_available_in = payload.get('location_available')
+    gps_perm = payload.get('gps_permission')
+    gps_error = payload.get('gps_error')
+    lat_in = payload.get('latitude', payload.get('lat'))
+    lng_in = payload.get('longitude', payload.get('lng'))
+    coords_ok, valid_lat, valid_lng = is_valid_gps_coord(lat_in, lng_in)
+
+    now_ms = int(time.time() * 1000)
+    clear_coords = (status_in == 'offline')
+    loc_avail_flag = False if status_in == 'offline' else (True if coords_ok else bool(loc_available_in) if loc_available_in is not None else None)
+
+    state = upsert_driver_live_state(
+        driver_id=driver_id_val,
+        truck_id=truck_id_val,
+        status=status_in,
+        location_available=loc_avail_flag,
+        gps_permission=gps_perm,
+        location_provider=payload.get('provider'),
+        last_error=gps_error,
+        latitude=valid_lat if coords_ok else None,
+        longitude=valid_lng if coords_ok else None,
+        accuracy=payload.get('accuracy'),
+        speed=payload.get('speed'),
+        heading=payload.get('bearing', payload.get('heading')),
+        heartbeat_at=now_ms,
+        location_at=payload.get('capture_time') or (now_ms if coords_ok else None),
+        clear_coords=clear_coords,
+        commit=True
+    )
+
+    # Best-effort Firebase RTDB mirror (uses valid schema fields under Admin token)
+    if truck_id_val is not None and not (app.config.get('TESTING') and not app.config.get('ENABLE_RTDB_SYNC_IN_TESTS', False)):
+        try:
+            id_token = get_firebase_token()
+            if id_token:
+                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                fb_patch = {
+                    "status": "offline" if status_in == "offline" else "online",
+                    "lastUpdated": now_ms,
+                    "heartbeatAt": now_ms,
+                    "locationAvailable": bool(state.location_available)
+                }
+                if gps_perm:
+                    fb_patch["gpsPermission"] = str(gps_perm)[:24]
+                if gps_error and not state.location_available:
+                    fb_patch["locationError"] = str(gps_error)[:120]
+                else:
+                    fb_patch["locationError"] = None
+                if status_in == "offline":
+                    fb_patch["currentLat"] = None
+                    fb_patch["currentLng"] = None
+                    fb_patch["speed"] = 0.0
+                    fb_patch["heading"] = 0.0
+                elif coords_ok:
+                    s_speed, s_heading, s_acc = _clamp_firebase_telemetry_values(
+                        payload.get('speed'), payload.get('bearing', payload.get('heading')), payload.get('accuracy')
+                    )
+                    fb_patch["currentLat"] = valid_lat
+                    fb_patch["currentLng"] = valid_lng
+                    fb_patch["lat"] = valid_lat
+                    fb_patch["lng"] = valid_lng
+                    fb_patch["speed"] = s_speed
+                    fb_patch["heading"] = s_heading
+                    fb_patch["accuracy"] = s_acc
+                    fb_patch["timestamp"] = int(state.location_at or now_ms)
+
+                requests.patch(f"{firebase_url}/trucks/{truck_id_val}.json?{get_firebase_auth_param(id_token)}", json=fb_patch, timeout=3)
+                drv_patch = dict(fb_patch)
+                drv_patch.pop("lat", None)
+                drv_patch.pop("lng", None)
+                requests.patch(f"{firebase_url}/driver_locations/{driver_id_val}.json?{get_firebase_auth_param(id_token)}", json=drv_patch, timeout=3)
+        except Exception as hb_fb_err:
+            app.logger.warning(f"[HEARTBEAT] Firebase mirror warning: {hb_fb_err}")
+
+    return jsonify({'success': True, 'state': state.to_dict()})
 
 
 @app.route('/api/truck_telemetry/<int:truck_id>', methods=['GET'])
@@ -7875,6 +8306,17 @@ def driver_finish_route():
                     })
         except Exception as e:
             print("driver_finish_route Firebase cleanup error:", e)
+
+        try:
+            upsert_driver_live_state(
+                driver_id=driver.id,
+                truck_id=eff_truck_id,
+                status='offline',
+                clear_coords=True,
+                commit=True
+            )
+        except Exception:
+            pass
             
         return jsonify({'success': True})
     return jsonify({'error': 'Driver not found'}), 404

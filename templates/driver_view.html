@@ -1952,6 +1952,8 @@
             if (window.gpsInterval) clearInterval(window.gpsInterval);
             
             // 3. Set Firebase to Offline & cancel disconnect hook
+            stopDriverTrackingTimers();
+            sendDriverHeartbeatToBackend({ status: 'offline', locationAvailable: false });
             if (truckId) {
                 const truckRef = db.ref(`trucks/${truckId}/status`);
                 truckRef.set('offline').catch(e=>{});
@@ -2013,11 +2015,126 @@
             }
         };
 
-        async function startGpsPolling() {
-            window.isTrackingActive = true;
-            if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Geolocation) {
-                try { await window.Capacitor.Plugins.Geolocation.requestPermissions(); } catch(e){}
+        function isValidDriverCoord(lat, lng) {
+            if (typeof lat !== 'number' || typeof lng !== 'number' || !isFinite(lat) || !isFinite(lng)) return false;
+            if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
+            if (Math.abs(lat) < 0.0001 && Math.abs(lng) < 0.0001) return false;
+            return true;
+        }
+
+        function stopDriverTrackingTimers() {
+            if (window.gpsInterval) {
+                clearInterval(window.gpsInterval);
+                window.gpsInterval = null;
             }
+            if (window._gpsHeartbeatInterval) {
+                clearInterval(window._gpsHeartbeatInterval);
+                window._gpsHeartbeatInterval = null;
+            }
+            if (window.geoWatchId && navigator.geolocation && navigator.geolocation.clearWatch) {
+                try { navigator.geolocation.clearWatch(window.geoWatchId); } catch(e){}
+                window.geoWatchId = null;
+            }
+            if (window.capWatchId && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Geolocation) {
+                try { window.Capacitor.Plugins.Geolocation.clearWatch({ id: window.capWatchId }).catch(()=>{}); } catch(e){}
+                window.capWatchId = null;
+            }
+        }
+
+        window._lastHeartbeatSentAt = 0;
+        window._lastTelemetryPostAt = 0;
+        window._lastKnownGpsState = { available: false, permission: 'unknown', error: 'Initializing GPS', lat: null, lng: null, accuracy: null, speed: 0, heading: 0, captureTime: 0 };
+
+        async function sendDriverHeartbeatToBackend(opts) {
+            opts = opts || {};
+            const drvToken = window.currentDriverToken;
+            const effTruck = (window.currentTruckId || truckId || '').toString().trim();
+            if (!drvToken || !effTruck) return;
+            try {
+                const payload = {
+                    truck_id: effTruck,
+                    driver_id: window.currentDriverId || driverId || undefined,
+                    status: opts.status || 'online',
+                    location_available: opts.locationAvailable !== undefined ? Boolean(opts.locationAvailable) : Boolean(window._lastKnownGpsState.available),
+                    gps_permission: opts.gpsPermission || window._lastKnownGpsState.permission || 'unknown',
+                    gps_error: opts.gpsError !== undefined ? opts.gpsError : window._lastKnownGpsState.error
+                };
+                if (payload.status !== 'offline' && isValidDriverCoord(opts.lat, opts.lng)) {
+                    payload.latitude = opts.lat;
+                    payload.longitude = opts.lng;
+                    payload.accuracy = opts.accuracy || 0;
+                    payload.speed = opts.speed || 0;
+                    payload.bearing = opts.heading || 0;
+                    payload.capture_time = opts.captureTime || Date.now();
+                }
+                window._lastHeartbeatSentAt = Date.now();
+                await fetch(getBackendUrl() + '/api/driver/heartbeat', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        'X-Driver-Token': drvToken,
+                        'Authorization': 'Bearer ' + drvToken
+                    },
+                    keepalive: payload.status === 'offline',
+                    body: JSON.stringify(payload)
+                }).catch(() => {});
+            } catch (e) {}
+        }
+
+        function postDriverTelemetryToBackend(lat, lng, acc, speedKmh, headingDeg, captureTs) {
+            const drvToken = window.currentDriverToken;
+            const effTruck = (window.currentTruckId || truckId || '').toString().trim();
+            if (!drvToken || !effTruck || !isValidDriverCoord(lat, lng)) return;
+            const now = Date.now();
+            if (now - window._lastTelemetryPostAt < 3000) return;
+            window._lastTelemetryPostAt = now;
+            const rec = {
+                event_id: 'web_' + effTruck + '_' + now + '_' + Math.random().toString(36).slice(2, 8),
+                driver_id: window.currentDriverId || driverId || undefined,
+                truck_id: parseInt(effTruck, 10) || effTruck,
+                latitude: lat,
+                longitude: lng,
+                accuracy: acc >= 0 ? acc : 0,
+                speed: Math.max(0, Math.min(300, speedKmh || 0)),
+                bearing: ((headingDeg || 0) % 360 + 360) % 360,
+                provider: 'webview',
+                capture_time: captureTs || now
+            };
+            fetch(getBackendUrl() + '/api/driver/telemetry_sync', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Driver-Token': drvToken,
+                    'Authorization': 'Bearer ' + drvToken
+                },
+                body: JSON.stringify({ records: [rec] })
+            }).catch(() => {});
+        }
+
+        async function startGpsPolling() {
+            stopDriverTrackingTimers();
+            window.isTrackingActive = true;
+            const effTruckId = (window.currentTruckId || truckId || '').toString().trim();
+            const effDriverId = (window.currentDriverId || driverId || '').toString().trim();
+            if (!effTruckId) return;
+
+            let permState = 'prompt';
+            if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Geolocation) {
+                try {
+                    const perm = await window.Capacitor.Plugins.Geolocation.requestPermissions();
+                    if (perm && (perm.location === 'granted' || perm.coarseLocation === 'granted')) {
+                        permState = 'granted';
+                    } else if (perm && perm.location === 'denied') {
+                        permState = 'denied';
+                    }
+                } catch(e){}
+            } else if (navigator.permissions && navigator.permissions.query) {
+                try {
+                    const p = await navigator.permissions.query({ name: 'geolocation' });
+                    if (p && p.state) permState = p.state;
+                } catch(e){}
+            }
+            window._lastKnownGpsState.permission = permState;
 
             // Automatically launch native Android foreground service so tracking continues in Google Maps
             window.startBackgroundTracking();
@@ -2033,10 +2150,10 @@
             }
 
             const sendGpsData = (pos) => {
-                if (!pos || !pos.coords) return;
+                if (!window.isTrackingActive || !pos || !pos.coords) return;
                 const lat = pos.coords.latitude;
                 const lng = pos.coords.longitude;
-                if (!lat || !lng) return;
+                if (!isValidDriverCoord(lat, lng)) return;
 
                 let heading = (pos.coords.heading !== null && !isNaN(pos.coords.heading) && pos.coords.heading >= 0) ? pos.coords.heading : null;
                 let speed = (pos.coords.speed !== null && !isNaN(pos.coords.speed) && pos.coords.speed >= 0) ? pos.coords.speed : 0;
@@ -2055,39 +2172,97 @@
                 }
                 window.lastGpsCoords = { lat, lng };
 
-                const roundedHeading = heading !== null ? Math.round(heading) : 0;
-                const roundedSpeed = Math.round(speed * 3.6 * 10) / 10;
-                const acc = pos.coords.accuracy || 0;
-                const nowTs = firebase.database.ServerValue.TIMESTAMP;
+                const roundedHeading = heading !== null ? ((Math.round(heading) % 360) + 360) % 360 : 0;
+                const roundedSpeed = Math.max(0, Math.min(300, Math.round(speed * 3.6 * 10) / 10));
+                const acc = (pos.coords.accuracy !== null && !isNaN(pos.coords.accuracy) && pos.coords.accuracy >= 0) ? pos.coords.accuracy : 0;
+                const clientNow = Date.now();
+                const nowTs = (typeof firebase !== 'undefined' && firebase.database && firebase.database.ServerValue)
+                    ? firebase.database.ServerValue.TIMESTAMP
+                    : clientNow;
 
-                // Atomic multi-node write targeting exact permitted telemetry leaf fields
-                const multiUpdates = {};
-                if (truckId) {
-                    multiUpdates[`trucks/${truckId}/currentLat`] = lat;
-                    multiUpdates[`trucks/${truckId}/currentLng`] = lng;
-                    multiUpdates[`trucks/${truckId}/lat`] = lat;
-                    multiUpdates[`trucks/${truckId}/lng`] = lng;
-                    multiUpdates[`trucks/${truckId}/heading`] = roundedHeading;
-                    multiUpdates[`trucks/${truckId}/speed`] = roundedSpeed;
-                    multiUpdates[`trucks/${truckId}/accuracy`] = acc;
-                    multiUpdates[`trucks/${truckId}/lastUpdated`] = nowTs;
-                    multiUpdates[`trucks/${truckId}/timestamp`] = nowTs;
-                    multiUpdates[`trucks/${truckId}/status`] = 'online';
+                window._lastKnownGpsState = {
+                    available: true,
+                    permission: 'granted',
+                    error: null,
+                    lat: lat,
+                    lng: lng,
+                    accuracy: acc,
+                    speed: roundedSpeed,
+                    heading: roundedHeading,
+                    captureTime: clientNow
+                };
+
+                const activeTruck = (window.currentTruckId || truckId || '').toString().trim();
+                const activeDriver = (window.currentDriverId || driverId || '').toString().trim();
+
+                // Update each permitted RTDB path independently so one rule failure never aborts both
+                if (activeTruck && typeof db !== 'undefined' && db) {
+                    db.ref(`trucks/${activeTruck}`).update({
+                        currentLat: lat,
+                        currentLng: lng,
+                        lat: lat,
+                        lng: lng,
+                        heading: roundedHeading,
+                        speed: roundedSpeed,
+                        accuracy: acc,
+                        lastUpdated: nowTs,
+                        timestamp: nowTs,
+                        status: 'online'
+                    }).catch(err => console.warn("Truck RTDB GPS write warning:", err));
                 }
-                if (driverId) {
-                    multiUpdates[`driver_locations/${driverId}/currentLat`] = lat;
-                    multiUpdates[`driver_locations/${driverId}/currentLng`] = lng;
-                    multiUpdates[`driver_locations/${driverId}/heading`] = roundedHeading;
-                    multiUpdates[`driver_locations/${driverId}/speed`] = roundedSpeed;
-                    multiUpdates[`driver_locations/${driverId}/accuracy`] = acc;
-                    multiUpdates[`driver_locations/${driverId}/lastUpdated`] = nowTs;
-                    multiUpdates[`driver_locations/${driverId}/timestamp`] = nowTs;
-                    multiUpdates[`driver_locations/${driverId}/status`] = 'online';
+                if (activeDriver && typeof db !== 'undefined' && db) {
+                    db.ref(`driver_locations/${activeDriver}`).update({
+                        currentLat: lat,
+                        currentLng: lng,
+                        heading: roundedHeading,
+                        speed: roundedSpeed,
+                        accuracy: acc,
+                        lastUpdated: nowTs,
+                        timestamp: nowTs,
+                        status: 'online'
+                    }).catch(err => console.warn("Driver RTDB GPS write warning:", err));
                 }
-                db.ref().update(multiUpdates).catch(err => console.error("GPS write multi-node error:", err));
+
+                postDriverTelemetryToBackend(lat, lng, acc, roundedSpeed, roundedHeading, clientNow);
+                if (Date.now() - window._lastHeartbeatSentAt >= 15000) {
+                    sendDriverHeartbeatToBackend({
+                        status: 'online',
+                        locationAvailable: true,
+                        gpsPermission: 'granted',
+                        gpsError: null,
+                        lat: lat,
+                        lng: lng,
+                        accuracy: acc,
+                        speed: roundedSpeed,
+                        heading: roundedHeading,
+                        captureTime: clientNow
+                    });
+                }
+            };
+
+            const handleGpsUnavailable = (err) => {
+                const msg = (err && err.message) ? String(err.message) : 'Location unavailable';
+                const isDenied = (err && (err.code === 1 || /denied|permission/i.test(msg)));
+                const perm = isDenied ? 'denied' : (window._lastKnownGpsState.permission || 'granted');
+                const freshAge = Date.now() - (window._lastKnownGpsState.captureTime || 0);
+                // Only downgrade locationAvailable if no recent valid fix exists within 20s
+                if (!window._lastKnownGpsState.available || freshAge > 20000) {
+                    window._lastKnownGpsState.available = false;
+                    window._lastKnownGpsState.permission = perm;
+                    window._lastKnownGpsState.error = isDenied ? 'Location permission denied' : msg;
+                    if (Date.now() - window._lastHeartbeatSentAt >= 12000) {
+                        sendDriverHeartbeatToBackend({
+                            status: 'online',
+                            locationAvailable: false,
+                            gpsPermission: perm,
+                            gpsError: window._lastKnownGpsState.error
+                        });
+                    }
+                }
             };
 
             const updateGps = async () => {
+                if (!window.isTrackingActive) return;
                 try {
                     let pos;
                     if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Geolocation) {
@@ -2103,73 +2278,118 @@
                             }, { enableHighAccuracy: true, timeout: 3500 });
                         });
                     }
-                    sendGpsData(pos);
-                } catch (err) { /* silent poll catch */ }
+                    if (pos && pos.coords) {
+                        sendGpsData(pos);
+                    } else {
+                        handleGpsUnavailable(new Error('GPS position unavailable'));
+                    }
+                } catch (err) {
+                    handleGpsUnavailable(err);
+                }
             };
 
             // Start watch position for real-time streaming if supported
             try {
                 if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Geolocation) {
-                    window.Capacitor.Plugins.Geolocation.watchPosition({ enableHighAccuracy: true }, (position) => {
-                        if (position) sendGpsData(position);
-                    }).then(id => { window.capWatchId = id; }).catch(e=>{});
+                    window.Capacitor.Plugins.Geolocation.watchPosition({ enableHighAccuracy: true }, (position, err) => {
+                        if (position && position.coords) sendGpsData(position);
+                        else if (err) handleGpsUnavailable(err);
+                    }).then(id => { window.capWatchId = id; }).catch(handleGpsUnavailable);
                 } else if (navigator.geolocation && navigator.geolocation.watchPosition) {
-                    window.geoWatchId = navigator.geolocation.watchPosition(sendGpsData, e=>{}, { enableHighAccuracy: true });
+                    window.geoWatchId = navigator.geolocation.watchPosition(sendGpsData, handleGpsUnavailable, { enableHighAccuracy: true });
                 }
-            } catch(e){}
+            } catch(e){
+                handleGpsUnavailable(e);
+            }
+
+            // Send immediate online heartbeat without falsely asserting locationAvailable before a real fix arrives
+            sendDriverHeartbeatToBackend({
+                status: 'online',
+                locationAvailable: permState === 'denied' ? false : Boolean(window._lastKnownGpsState.available && (Date.now() - (window._lastKnownGpsState.captureTime || 0) < 20000)),
+                gpsPermission: permState,
+                gpsError: permState === 'denied' ? 'Location permission denied' : (window._lastKnownGpsState.available ? null : 'Acquiring GPS fix')
+            });
 
             updateGps();
             window.gpsInterval = setInterval(updateGps, 1500);
+            window._gpsHeartbeatInterval = setInterval(() => {
+                if (!window.isTrackingActive) return;
+                const hasFreshFix = Boolean(window._lastKnownGpsState.available && (Date.now() - (window._lastKnownGpsState.captureTime || 0) < 25000));
+                sendDriverHeartbeatToBackend({
+                    status: 'online',
+                    locationAvailable: hasFreshFix,
+                    gpsPermission: window._lastKnownGpsState.permission || permState,
+                    gpsError: hasFreshFix ? null : (window._lastKnownGpsState.error || 'Waiting for GPS fix'),
+                    lat: hasFreshFix ? window._lastKnownGpsState.lat : null,
+                    lng: hasFreshFix ? window._lastKnownGpsState.lng : null,
+                    accuracy: hasFreshFix ? window._lastKnownGpsState.accuracy : null
+                });
+            }, 15000);
             
             // Manage Online Presence robustly without premature onDisconnect drops
-            const truckRef = db.ref(`trucks/${truckId}`);
+            const truckRef = db.ref(`trucks/${effTruckId}`);
             truckRef.child('status').set('online').catch(e=>{});
             truckRef.child('lastUpdated').set(firebase.database.ServerValue.TIMESTAMP).catch(e=>{});
             truckRef.child('status').onDisconnect().cancel().catch(e=>{});
             
-            if (driverId) {
-                db.ref(`driver_locations/${driverId}/status`).set('online').catch(e=>{});
-                db.ref(`driver_locations/${driverId}/lastUpdated`).set(firebase.database.ServerValue.TIMESTAMP).catch(e=>{});
-                db.ref(`driver_locations/${driverId}/status`).onDisconnect().cancel().catch(e=>{});
+            if (effDriverId) {
+                db.ref(`driver_locations/${effDriverId}/status`).set('online').catch(e=>{});
+                db.ref(`driver_locations/${effDriverId}/lastUpdated`).set(firebase.database.ServerValue.TIMESTAMP).catch(e=>{});
+                db.ref(`driver_locations/${effDriverId}/status`).onDisconnect().cancel().catch(e=>{});
             }
 
-            db.ref('.info/connected').on('value', (snap) => {
-                if (snap.val() === true) {
-                    if (driverId) {
-                        db.ref(`driver_locations/${driverId}/status`).set('online').catch(e=>{});
-                        db.ref(`driver_locations/${driverId}/lastUpdated`).set(firebase.database.ServerValue.TIMESTAMP).catch(e=>{});
+            if (!window._fbConnectedListenerBound) {
+                window._fbConnectedListenerBound = true;
+                db.ref('.info/connected').on('value', (snap) => {
+                    if (snap.val() === true && window.isTrackingActive) {
+                        const tNow = (window.currentTruckId || truckId || '').toString().trim();
+                        const dNow = (window.currentDriverId || driverId || '').toString().trim();
+                        if (dNow) {
+                            db.ref(`driver_locations/${dNow}/status`).set('online').catch(e=>{});
+                            db.ref(`driver_locations/${dNow}/lastUpdated`).set(firebase.database.ServerValue.TIMESTAMP).catch(e=>{});
+                        }
+                        if (tNow) {
+                            db.ref(`trucks/${tNow}/status`).set('online').catch(e=>{});
+                            db.ref(`trucks/${tNow}/lastUpdated`).set(firebase.database.ServerValue.TIMESTAMP).catch(e=>{});
+                        }
+                        updateGps();
                     }
-                    truckRef.child('status').set('online').catch(e=>{});
-                    truckRef.child('lastUpdated').set(firebase.database.ServerValue.TIMESTAMP).catch(e=>{});
-                }
-            });
+                });
+            }
             
             // Force resume if Capacitor pauses the webview
-            if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) {
-                window.Capacitor.Plugins.App.addListener('appStateChange', ({ isActive }) => {
-                    if (isActive) {
-                        truckRef.child('status').set('online').catch(e=>{});
-                        if (driverId) db.ref(`driver_locations/${driverId}/status`).set('online').catch(e=>{});
+            if (!window._appLifecycleListenersBound) {
+                window._appLifecycleListenersBound = true;
+                if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) {
+                    window.Capacitor.Plugins.App.addListener('appStateChange', ({ isActive }) => {
+                        if (isActive && window.isTrackingActive) {
+                            const tNow = (window.currentTruckId || truckId || '').toString().trim();
+                            const dNow = (window.currentDriverId || driverId || '').toString().trim();
+                            if (tNow) db.ref(`trucks/${tNow}/status`).set('online').catch(e=>{});
+                            if (dNow) db.ref(`driver_locations/${dNow}/status`).set('online').catch(e=>{});
+                            updateGps();
+                            window.startBackgroundTracking();
+                            if (map) {
+                                setTimeout(() => map.invalidateSize(), 100);
+                            }
+                        }
+                    });
+                }
+                
+                // Web fallback visibility safeguard for fast recovery
+                document.addEventListener('visibilitychange', () => {
+                    if (document.visibilityState === 'visible' && window.isTrackingActive) {
+                        const tNow = (window.currentTruckId || truckId || '').toString().trim();
+                        const dNow = (window.currentDriverId || driverId || '').toString().trim();
+                        if (tNow) db.ref(`trucks/${tNow}/status`).set('online').catch(e=>{});
+                        if (dNow) db.ref(`driver_locations/${dNow}/status`).set('online').catch(e=>{});
                         updateGps();
-                        window.startBackgroundTracking();
                         if (map) {
                             setTimeout(() => map.invalidateSize(), 100);
                         }
                     }
                 });
             }
-            
-            // Web fallback visibility safeguard for fast recovery
-            document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState === 'visible') {
-                    truckRef.child('status').set('online').catch(e=>{});
-                    if (driverId) db.ref(`driver_locations/${driverId}/status`).set('online').catch(e=>{});
-                    updateGps();
-                    if (map) {
-                        setTimeout(() => map.invalidateSize(), 100);
-                    }
-                }
-            });
         }
 
         /* -----------------------------------------------------
@@ -2532,10 +2752,31 @@
                             if (res.ok) {
                                 let fresh = await res.json();
                                 let prevAssigned = window.hasAssignedRoute;
+                                let freshTruckId = fresh.truck_id ? String(fresh.truck_id) : '';
+                                let freshDriverId = (fresh.driver_id !== undefined && fresh.driver_id !== null) ? String(fresh.driver_id) : driverId;
+                                let truckChanged = (freshTruckId !== truckId);
+
                                 window.hasAssignedRoute = Boolean(fresh.has_assigned_route);
-                                if (!fresh.has_assigned_route) {
+                                if (truckChanged) {
+                                    stopDriverTrackingTimers();
+                                    truckId = freshTruckId;
+                                    driverId = freshDriverId;
+                                    window.currentTruckId = truckId;
+                                    window.currentDriverId = driverId;
+                                    window.lastGpsCoords = null;
+                                    window._lastKnownGpsState.available = false;
+                                    const titleEl = document.getElementById('truck-title');
+                                    if (titleEl) titleEl.innerText = truckId ? ("Truck " + truckId) : "Driver Dashboard";
+                                    if (truckId) {
+                                        driverMessagingAttached = false;
+                                        try { initDriverMessaging(truckId); } catch(e) {}
+                                        try { startGpsPolling(); } catch(e) {}
+                                    }
+                                }
+                                if (!truckId || !fresh.has_assigned_route) {
                                     showNoRouteAssigned();
-                                } else if (!prevAssigned && fresh.has_assigned_route) {
+                                } else if (truckChanged || (!prevAssigned && fresh.has_assigned_route)) {
+                                    init();
                                     loadDriverRouteFromBackendFallback();
                                 }
                             }
@@ -2917,18 +3158,7 @@
         window.driverLogout = async function() {
             try {
                 // 1. Stop all JS GPS intervals and watchers
-                if (window.gpsInterval) {
-                    clearInterval(window.gpsInterval);
-                    window.gpsInterval = null;
-                }
-                if (window.geoWatchId && navigator.geolocation && navigator.geolocation.clearWatch) {
-                    navigator.geolocation.clearWatch(window.geoWatchId);
-                    window.geoWatchId = null;
-                }
-                if (window.capWatchId && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Geolocation) {
-                    window.Capacitor.Plugins.Geolocation.clearWatch({ id: window.capWatchId }).catch(e=>{});
-                    window.capWatchId = null;
-                }
+                stopDriverTrackingTimers();
                 window.isTrackingActive = false;
 
                 // 2. Stop native Android background service & poll timers if present
@@ -2942,6 +3172,12 @@
                         new Promise(resolve => setTimeout(resolve, 1000))
                     ]);
                 }
+
+                // 2b. Report explicit offline status to backend heartbeat
+                await Promise.race([
+                    sendDriverHeartbeatToBackend({ status: 'offline', locationAvailable: false }),
+                    new Promise(resolve => setTimeout(resolve, 1000))
+                ]);
 
                 // 3. Mark offline in Firebase immediately (bounded so offline networks never hang logout)
                 if (typeof db !== 'undefined' && db && typeof firebase !== 'undefined' && firebase.database) {
@@ -2990,26 +3226,20 @@
         window.toggleTracking = async function() {
             if (window.isTrackingActive) {
                 // Stop tracking
-                if (window.gpsInterval) {
-                    clearInterval(window.gpsInterval);
-                    window.gpsInterval = null;
-                }
-                if (window.geoWatchId && navigator.geolocation && navigator.geolocation.clearWatch) {
-                    navigator.geolocation.clearWatch(window.geoWatchId);
-                    window.geoWatchId = null;
-                }
-                if (window.capWatchId && window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Geolocation) {
-                    window.Capacitor.Plugins.Geolocation.clearWatch({ id: window.capWatchId }).catch(e=>{});
-                    window.capWatchId = null;
-                }
+                stopDriverTrackingTimers();
                 if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BackgroundLocation) {
-                    await window.Capacitor.Plugins.BackgroundLocation.stop().catch(e=>{});
+                    await Promise.race([
+                        window.Capacitor.Plugins.BackgroundLocation.stop().catch(e=>{}),
+                        new Promise(resolve => setTimeout(resolve, 1000))
+                    ]);
                 }
                 window.isTrackingActive = false;
                 document.getElementById('tracking-dot').style.background = '#94a3b8';
                 document.getElementById('tracking-label').innerText = '⚪ LOCATION NOT ACTIVE';
                 document.getElementById('btn-tracking').innerText = 'Start Route';
                 document.getElementById('btn-tracking').style.background = 'var(--primary)';
+
+                await sendDriverHeartbeatToBackend({ status: 'offline', locationAvailable: false });
                 
                 let tid = (window.currentTruckId || truckId || '').toString();
                 let did = (window.currentDriverId || driverId || tid || '').toString();
