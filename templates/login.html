@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Sign In &mdash; TrashTrekyx</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
@@ -11,21 +11,21 @@
     <style>
         body {
             margin: 0;
-            padding: 20px;
+            padding: max(68px, calc(env(safe-area-inset-top, 12px) + 52px)) max(16px, env(safe-area-inset-right, 16px)) max(24px, env(safe-area-inset-bottom, 20px)) max(16px, env(safe-area-inset-left, 16px));
             font-family: 'Inter', sans-serif;
             background: var(--bg);
             color: var(--text-main);
             display: flex;
             justify-content: center;
             align-items: center;
-            min-height: 100vh;
+            min-height: 100dvh;
             position: relative;
         }
 
         .theme-toggle-fixed {
             position: fixed;
-            top: 20px;
-            right: 20px;
+            top: max(14px, env(safe-area-inset-top, 14px));
+            right: max(14px, env(safe-area-inset-right, 14px));
             z-index: 100;
         }
 

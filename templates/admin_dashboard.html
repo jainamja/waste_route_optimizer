@@ -275,8 +275,17 @@
                 max-height: 92vh !important;
             }
             .modal-perm-grid,
-            [style*="minmax(260px, 1fr)"] {
+            [style*="minmax(260px, 1fr)"],
+            .modal-content-lg [style*="grid-template-columns:1fr 1fr"],
+            .modal-content-xl [style*="grid-template-columns:1fr 1fr"],
+            .modal-content-lg [style*="grid-template-columns: 1fr 1fr"],
+            .modal-content-xl [style*="grid-template-columns: 1fr 1fr"] {
                 grid-template-columns: 1fr !important;
+            }
+            .modal-content-xl > div:last-child,
+            .modal-content-lg > div:last-child {
+                flex-wrap: wrap !important;
+                gap: 10px !important;
             }
         }
 
@@ -428,17 +437,31 @@
             gap: 32px;
             width: 100%;
         }
-        @media (max-width: 768px) {
+        @media (max-width: 960px) {
             .admin-nav-container {
-                padding: 0 16px;
+                padding: 6px 12px;
             }
             .admin-nav-tabs {
-                gap: 4px;
+                flex-wrap: wrap;
+                overflow-x: visible;
+                gap: 6px;
+                padding: 2px 0 6px 0;
             }
             .nav-tab-btn {
-                padding: 12px 14px;
-                font-size: 13px;
-                gap: 6px;
+                padding: 8px 11px;
+                font-size: 12.5px;
+                gap: 5px;
+                border-radius: 10px;
+                border: 1px solid var(--border);
+                border-bottom: 2px solid transparent;
+                background: var(--bg-subtle, #f8fafc);
+                flex: 1 1 auto;
+                justify-content: center;
+            }
+            .nav-tab-btn.active {
+                background: var(--primary-subtle, #eff6ff);
+                border-color: var(--primary);
+                border-bottom-color: var(--primary);
             }
         }
 </style>
@@ -3469,7 +3492,9 @@ Do you want to proceed and apply these changes permanently?`;
             }
         }
 
-        window.onload = async function() {
+        async function bootstrapAdminDashboard() {
+            if (window._adminBootstrapped) return;
+            window._adminBootstrapped = true;
             await initAuthAndPermissions();
 
             const isSuper = currentUser && currentUser.is_superadmin;
@@ -3512,7 +3537,13 @@ Do you want to proceed and apply these changes permanently?`;
                     if (hasPerm('customers.view')) loadMasterCustomers();
                 }
             }, 10000);
-        };
+        }
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', bootstrapAdminDashboard);
+        } else {
+            bootstrapAdminDashboard();
+        }
+        window.addEventListener('load', bootstrapAdminDashboard);
     </script>
 </body>
 </html>

@@ -43,7 +43,7 @@
             background-color: var(--bg);
             font-family: 'Inter', sans-serif;
             color: var(--text-main);
-            height: 100vh;
+            height: 100dvh;
             overflow: hidden;
             display: flex;
             flex-direction: column;
@@ -54,14 +54,16 @@
         /* Header */
         .header-bar {
             background: var(--card-bg);
-            padding: 16px 32px;
+            padding: 14px 28px;
             display: flex;
             justify-content: space-between;
             align-items: center;
+            gap: 12px;
             border-bottom: 1px solid var(--border);
             position: sticky;
             top: 0;
             z-index: 1000;
+            flex-wrap: wrap;
         }
         
         .title-area {
@@ -321,38 +323,39 @@
         #qrcode canvas, #qrcode img { max-width: 100%; height: auto; }
         
         @media (max-width: 1024px) {
-            body { overflow-x: hidden; height: auto; overflow: visible; overflow-x: hidden; }
-            .main-split { flex-direction: column; min-height: auto;}
-            .trucks-panel { width: 100%; overflow-y: visible; padding-right: 0;}
-            .map-panel { height: 500px; flex: none; }
+            body { overflow-x: hidden; height: auto; min-height: 100dvh; overflow-y: auto; }
+            .main-split { flex-direction: column; min-height: auto; }
+            .trucks-panel { width: 100%; overflow-y: visible; padding-right: 0; }
+            .map-panel { height: clamp(260px, 46dvh, 460px); flex: none; }
             .stat-strip { grid-template-columns: repeat(2, 1fr); }
-            .header-bar { padding: 12px 20px; }
-            .dashboard-container { padding: 16px 20px; }
+            .header-bar { padding: 12px 16px; }
+            .dashboard-container { padding: 16px; gap: 16px; }
         }
-        @media (max-width: 600px) {
-            .header-bar { flex-direction: column; align-items: flex-start; gap: 12px; }
-            .stat-strip { grid-template-columns: 1fr; }
-            .title-area h1 { font-size: 16px; }
-        }
-    
-        /* Mobile overrides added automatically */
         @media (max-width: 768px) {
-            .header, .header-bar { flex-direction: column !important; align-items: flex-start !important; padding: 16px !important; gap: 12px !important; height: auto !important; }
-            .header-left, .title-area { width: 100% !important; flex-wrap: wrap !important; }
-            .header > div:last-child, .header-bar > div:last-child { width: 100% !important; display: flex !important; flex-wrap: wrap !important; gap: 8px !important; }
-            .header > div:last-child .btn, .header-bar > div:last-child .btn, .header-bar > div:last-child a.btn { flex: 1 1 45% !important; justify-content: center !important; text-align: center !important; padding: 10px 8px !important; font-size: 13px !important; }
-            .container { padding: 16px !important; gap: 16px !important; }
-            .driver-item { flex-direction: column !important; align-items: flex-start !important; gap: 12px !important; }
-            .driver-actions { width: 100% !important; display: flex !important; flex-wrap: wrap !important; gap: 8px !important; }
-            .driver-actions .btn { flex: 1 !important; justify-content: center !important; }
-            .quick-actions { grid-template-columns: 1fr !important; }
-            .main-split { flex-direction: column !important; height: auto !important; }
-            .trucks-panel { width: 100% !important; height: auto !important; overflow: visible !important; }
-            .map-panel { height: 450px !important; flex: none !important; }
-            .login-card { padding: 32px 24px !important; max-width: calc(100% - 32px) !important; box-sizing: border-box !important; }
-            body, html { overflow-x: hidden !important; }
-            .stat-strip { grid-template-columns: 1fr !important; gap: 8px !important; }
-            .stat-card { padding: 12px !important; }
+            .header-bar { flex-direction: column !important; align-items: stretch !important; padding: 10px 14px !important; gap: 8px !important; height: auto !important; }
+            .title-area { width: 100% !important; justify-content: space-between; flex-wrap: wrap !important; gap: 8px !important; }
+            .title-area h1 { font-size: 17px !important; }
+            .header-bar > div:last-child { width: 100% !important; display: flex !important; flex-wrap: wrap !important; gap: 6px !important; margin-left: 0 !important; }
+            .header-bar > div:last-child .btn,
+            .header-bar > div:last-child a.btn { flex: 1 1 auto !important; justify-content: center !important; text-align: center !important; padding: 8px 10px !important; font-size: 12.5px !important; margin-left: 0 !important; }
+            .stat-strip { grid-template-columns: repeat(2, 1fr) !important; gap: 8px !important; }
+            .stat-box { padding: 12px !important; border-radius: 14px !important; gap: 10px !important; }
+            .stat-box .val { font-size: 19px !important; }
+            .map-panel { height: clamp(240px, 44dvh, 400px) !important; border-radius: 16px !important; }
+            #edit-customer-modal [style*="grid-template-columns:1fr 1fr"],
+            #confirmations-modal [style*="display:flex; gap:8px; margin-bottom:16px"] {
+                grid-template-columns: 1fr !important;
+                flex-wrap: wrap !important;
+            }
+        }
+        @media (orientation: landscape) and (max-height: 540px) {
+            body { height: auto; min-height: 100dvh; overflow-y: auto; }
+            .header-bar { flex-direction: row !important; align-items: center !important; padding: 8px 14px !important; }
+            .header-bar > div:last-child { width: auto !important; justify-content: flex-end !important; }
+            .header-bar > div:last-child .btn, .header-bar > div:last-child a.btn { flex: 0 0 auto !important; padding: 6px 10px !important; font-size: 12px !important; }
+            .main-split { flex-direction: row !important; height: 70dvh !important; min-height: 260px !important; }
+            .map-panel { flex: 1 1 auto !important; height: 100% !important; }
+            .trucks-panel { width: 320px !important; height: 100% !important; overflow-y: auto !important; }
         }
 </style>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
@@ -726,6 +729,13 @@
         </div>
     </div>
 
+    <!-- Loading State (prevents blank screen while fetching routes) -->
+    <div id="loading-state" class="empty-state" style="display: block;">
+        <i class="fa-solid fa-circle-notch fa-spin" style="color: var(--primary); opacity: 0.9;"></i>
+        <h2 class="heading">Loading Routes...</h2>
+        <p>Fetching fleet routes and live stop assignments.</p>
+    </div>
+
     <!-- Empty State -->
     <div id="empty-state" class="empty-state" style="display: none;">
         <i class="fa-solid fa-map-location-dot"></i>
@@ -823,8 +833,13 @@
             messagingSenderId: "141692937729",
             appId: "1:141692937729:web:66398f74c16562c5d58200"
         };
-        firebase.initializeApp(firebaseConfig);
-        const db = firebase.database();
+        let db = null;
+        try {
+            if (typeof firebase !== 'undefined' && firebase.initializeApp) {
+                firebase.initializeApp(firebaseConfig);
+                db = firebase.database();
+            }
+        } catch(e) { console.warn("[FIREBASE] Live dashboard init warning:", e); }
         let liveTruckMarkers = {};
 
         function startLiveTracking() {
@@ -884,15 +899,22 @@
         const colors = ['#2F5FFF', '#e11d48', '#059669', '#d97706', '#7c3aed', '#0284c7', '#be123c', '#0f766e', '#a16207', '#6d28d9'];
         
         function initMap() {
-            if(map) map.remove();
+            if(map) {
+                try { map.remove(); } catch(e){}
+                map = null;
+            }
+            if (typeof L === 'undefined' || !L.map) return;
             map = L.map("map", { zoomControl: false }).setView([23.0225, 72.5714], 11);
             L.control.zoom({ position: 'bottomright' }).addTo(map);
             // Light basemap
             L.tileLayer("https://{s}.google.com/vt/lyrs=m&hl=en&x={x}&y={y}&z={z}", { maxZoom: 20, subdomains:["mt0","mt1","mt2","mt3"] }).addTo(map);
             
             // Force Leaflet to recalculate on mobile layout to prevent grey squares
-            setTimeout(() => { map.invalidateSize(); }, 500);
+            setTimeout(() => { try { if (map) map.invalidateSize(); } catch(e){} }, 150);
+            setTimeout(() => { try { if (map) map.invalidateSize(); } catch(e){} }, 450);
         }
+        window.addEventListener('resize', () => setTimeout(() => { try { if (map) map.invalidateSize(); } catch(e){} }, 120));
+        window.addEventListener('orientationchange', () => setTimeout(() => { try { if (map) map.invalidateSize(); } catch(e){} }, 220));
 
         let currentUser = null;
         async function checkLiveDashboardPermissions() {
@@ -953,6 +975,7 @@
                         }
                     }
 
+                    setDisplay('loading-state', 'none');
                     if (resData.error || !resData.routes || resData.routes.length === 0) {
                         setDisplay('empty-state', 'block');
                         setDisplay('error-state', 'none');
@@ -964,6 +987,7 @@
                         return;
                     }
                     data = resData;
+                    setDisplay('loading-state', 'none');
                     setDisplay('empty-state', 'none');
                     setDisplay('error-state', 'none');
                     setDisplay('dashboard-content', 'flex');
@@ -997,6 +1021,7 @@
                 })
                 .catch(err => {
                     console.error("Failed to load routes:", err);
+                    setDisplay('loading-state', 'none');
                     setDisplay('empty-state', 'none');
                     setDisplay('dashboard-content', 'none');
                     
@@ -2199,10 +2224,18 @@
             btn.disabled = false;
         };
 
-        window.onload = async function() {
+        async function bootstrapLiveDashboard() {
+            if (window._liveDashBootstrapped) return;
+            window._liveDashBootstrapped = true;
             await checkLiveDashboardPermissions();
             loadData();
-        };
+        }
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', bootstrapLiveDashboard);
+        } else {
+            bootstrapLiveDashboard();
+        }
+        window.addEventListener('load', bootstrapLiveDashboard);
     </script>
 </body>
 </html>

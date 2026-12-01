@@ -649,3 +649,57 @@ def test_production_samesite_none_cookie_and_select_start_point_csrf():
             assert 'ADMIN_TOKEN_SYNC' in txt
             assert 'ADMIN_REQUEST_TOKEN' in txt
 
+
+def test_driver_sql_fallback_and_blank_screen_guards(client):
+    """Driver /api/data SQL fallback works token-only for assigned truck, and Driver UI templates retain blank-screen guards."""
+    import os
+
+    # 1. Driver authenticates via /api/driver_login and loads SQL stops via /api/data without browser cookies
+    res_login = client.post('/api/driver_login', json={
+        'username': 'test_driver_route',
+        'password': 'DriverPass@2026'
+    })
+    assert res_login.status_code == 200
+    token = res_login.get_json()['token']
+
+    clean_client = app.test_client()
+    res_data = clean_client.get('/api/data', headers={'X-Driver-Token': token})
+    assert res_data.status_code == 200
+    payload = res_data.get_json()
+    assert isinstance(payload.get('customers'), list)
+    assert any(c.get('name') == 'Test Customer 99' for c in payload['customers'])
+
+    # Cross-truck access attempt is denied with 403
+    res_cross = clean_client.get('/api/data?truck_id=98', headers={'X-Driver-Token': token})
+    assert res_cross.status_code == 403
+
+    # Driver without truck receives empty list with 200 (never crashes)
+    res_notruck = client.post('/api/driver_login', json={
+        'username': 'test_driver_notruck',
+        'password': 'DriverPass@2026'
+    })
+    notruck_token = res_notruck.get_json()['token']
+    res_empty = app.test_client().get('/api/data', headers={'Authorization': f'Bearer {notruck_token}'})
+    assert res_empty.status_code == 200
+    assert res_empty.get_json().get('customers') == []
+
+    # 2. Verify Driver blank-screen guards across src/index.html, Capacitor android asset, and templates/driver_view.html
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for rel in (
+        ('src', 'index.html'),
+        ('android', 'app', 'src', 'main', 'assets', 'public', 'index.html'),
+        ('templates', 'driver_view.html'),
+    ):
+        with open(os.path.join(root, *rel), 'r', encoding='utf-8') as f:
+            html = f.read()
+        assert 'function ensureDriverContainersVisible()' in html, f"Missing ensureDriverContainersVisible in {rel}"
+        assert 'function showDriverLoadingCard(' in html, f"Missing showDriverLoadingCard in {rel}"
+        assert 'async function loadDriverRouteFromBackendFallback()' in html, f"Missing SQL route fallback in {rel}"
+        assert 'if (typeof L !== \'undefined\' && map)' in html, f"Missing Leaflet offline guard in {rel}"
+        assert 'Math.max(measuredH, 200)' in html, f"Missing minimum snap peek height in {rel}"
+        assert 'isLandscapeCompactMode()' in html, f"Missing landscape compact split handler in {rel}"
+        assert "getElementById('stops-list')" not in html, f"Stale #stops-list typo present in {rel}"
+        assert 'Firebase auth timeout' in html, f"Missing bounded Firebase auth timeout in {rel}"
+        assert "if (loginEl) loginEl.style.display = 'flex';" in html, f"Missing login-overlay restore in {rel}"
+
+

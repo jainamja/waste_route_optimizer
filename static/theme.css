@@ -318,3 +318,30 @@ table tr:hover, .table tr:hover {
     box-shadow: 0 10px 25px rgba(0, 0, 0, 0.7) !important;
     border: 1px solid #243048 !important;
 }
+
+/* ==========================================================================
+   SHARED MOBILE SAFE-AREA & RESPONSIVE SAFETY (Desktop Preserved >= 1025px)
+   ========================================================================== */
+@media (max-width: 1024px) {
+    .modal-backdrop, #add-driver-modal {
+        padding: max(12px, env(safe-area-inset-top, 12px)) max(10px, env(safe-area-inset-right, 10px)) max(12px, env(safe-area-inset-bottom, 12px)) max(10px, env(safe-area-inset-left, 10px)) !important;
+        overflow-y: auto !important;
+        -webkit-overflow-scrolling: touch;
+    }
+    .modal-content, .modal-content-lg, .modal-content-xl {
+        max-height: calc(100dvh - 24px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important;
+    }
+    .leaflet-control-attribution {
+        font-size: 9px !important;
+        max-width: 65vw;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+}
+
+@media (max-width: 640px) {
+    [data-mobile-stack="1"], .modal-grid-2 {
+        grid-template-columns: 1fr !important;
+    }
+}

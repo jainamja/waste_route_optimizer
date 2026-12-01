@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>Waste Route Optimizer - Setup</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet">
@@ -366,33 +366,26 @@
         .custom-div-icon { background: none; border: none; }
         
         /* Mobile overrides */
-        @media (max-width: 900px) {
-            body { padding: 0; flex-direction: column; height: auto; overflow-y: auto; gap: 0; }
+        @media (max-width: 900px) and (orientation: portrait), (max-width: 767px) {
+            body { padding: 0 0 env(safe-area-inset-bottom, 0px) 0; flex-direction: column; height: auto; min-height: 100dvh; overflow-y: auto; gap: 0; }
             .map-panel { display: flex; flex-direction: column; width: 100%; height: auto; flex: none; border-radius: 0; border: none; border-bottom: 1px solid var(--border); position: static; }
-            .map-overlay { position: static; padding: 16px; background: var(--bg); flex-wrap: wrap; pointer-events: auto; }
-            #map { position: relative; height: 350px; flex: none; z-index: 1; }
-            .form-panel { width: 100%; padding: 24px; border-radius: 0; box-shadow: none; flex: none; box-sizing: border-box; }
+            .map-overlay { position: static; padding: 12px 14px; background: var(--bg); flex-wrap: wrap; gap: 10px; pointer-events: auto; }
+            .stat-card { padding: 10px 14px; flex: 1 1 auto; }
+            #map { position: relative; height: clamp(240px, 38dvh, 340px); min-height: 240px; flex: none; z-index: 1; }
+            .form-panel { width: 100%; padding: 18px 16px calc(20px + env(safe-area-inset-bottom, 0px)); border-radius: 0; box-shadow: none; flex: none; box-sizing: border-box; }
             .rail-label { display: none; }
+            .review-grid { grid-template-columns: 1fr; }
         }
-    
-        /* Mobile overrides added automatically */
-        @media (max-width: 768px) {
-            .header, .header-bar { flex-direction: column !important; align-items: flex-start !important; padding: 16px !important; gap: 12px !important; height: auto !important; }
-            .header-left, .title-area { width: 100% !important; flex-wrap: wrap !important; }
-            .header > div:last-child, .header-bar > div:last-child { width: 100% !important; display: flex !important; flex-wrap: wrap !important; gap: 8px !important; }
-            .header > div:last-child .btn, .header-bar > div:last-child .btn, .header-bar > div:last-child a.btn { flex: 1 1 45% !important; justify-content: center !important; text-align: center !important; padding: 10px 8px !important; font-size: 13px !important; }
-            .container { padding: 16px !important; gap: 16px !important; }
-            .driver-item { flex-direction: column !important; align-items: flex-start !important; gap: 12px !important; }
-            .driver-actions { width: 100% !important; display: flex !important; flex-wrap: wrap !important; gap: 8px !important; }
-            .driver-actions .btn { flex: 1 !important; justify-content: center !important; }
-            .quick-actions { grid-template-columns: 1fr !important; }
-            .main-split { flex-direction: column !important; height: auto !important; }
-            .trucks-panel { width: 100% !important; height: auto !important; overflow: visible !important; }
-            .map-panel { height: 450px !important; flex: none !important; }
-            .login-card { padding: 32px 24px !important; max-width: calc(100% - 32px) !important; box-sizing: border-box !important; }
-            body, html { overflow-x: hidden !important; }
-            .stat-strip { grid-template-columns: 1fr !important; gap: 8px !important; }
-            .stat-card { padding: 12px !important; }
+        @media (orientation: landscape) and (max-height: 540px) {
+            body { padding: 10px; gap: 10px; height: 100dvh; flex-direction: row; overflow: hidden; }
+            .map-panel { flex: 1 1 52%; min-width: 0; height: 100%; }
+            .map-overlay { top: 10px; left: 52px; right: 10px; gap: 8px; }
+            .stat-card { padding: 8px 12px; border-radius: 12px; }
+            .form-panel { width: 46%; min-width: 280px; padding: 14px 16px; overflow-y: auto; }
+            .progress-rail { margin-bottom: 14px; }
+            .rail-label { display: none; }
+            .step-title { font-size: 20px; }
+            .step-desc { margin-bottom: 14px; }
         }
 </style>
 <script>
@@ -707,8 +700,16 @@
         var googleStreets = L.tileLayer("https://{s}.google.com/vt/lyrs=m&hl=en&x={x}&y={y}&z={z}", { maxZoom: 20, subdomains:["mt0","mt1","mt2","mt3"] });
         googleStreets.addTo(map);
         
-        // Force recalculation for mobile layouts
-        setTimeout(() => { map.invalidateSize(); }, 500);
+        // Force recalculation for mobile layouts and orientation changes without recreating map
+        setTimeout(() => { try { map.invalidateSize(); } catch(e){} }, 350);
+        window.addEventListener('resize', () => setTimeout(() => { try { if (map) map.invalidateSize(); } catch(e){} }, 120));
+        window.addEventListener('orientationchange', () => setTimeout(() => { try { if (map) map.invalidateSize(); } catch(e){} }, 220));
+        if (typeof ResizeObserver !== 'undefined') {
+            try {
+                const mEl = document.getElementById('map');
+                if (mEl) new ResizeObserver(() => { try { if (map) map.invalidateSize(); } catch(e){} }).observe(mEl);
+            } catch(e){}
+        }
 
         let activeInput = document.getElementById("start_coord");
         let markers = {};

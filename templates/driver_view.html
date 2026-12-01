@@ -98,14 +98,23 @@
             100% { transform: scale(1.15); opacity: 1; }
         }
         #login-overlay {
-            position: fixed; top: 0; left: 0; width: 100%; height: 100%;
+            position: fixed; top: 0; left: 0; width: 100%; height: 100%; height: 100dvh;
             background: #f8fafc; z-index: 10000; display: flex;
-            flex-direction: column; justify-content: center; align-items: center; padding: 20px;
+            flex-direction: column; justify-content: center; align-items: center;
+            padding: max(16px, env(safe-area-inset-top, 16px)) max(16px, env(safe-area-inset-right, 16px)) max(20px, env(safe-area-inset-bottom, 16px)) max(16px, env(safe-area-inset-left, 16px));
+            overflow-y: auto; -webkit-overflow-scrolling: touch;
         }
         .login-box {
-            background: white; padding: 30px; border-radius: 16px;
+            background: white; padding: 28px 24px; border-radius: 16px;
             box-shadow: 0 4px 20px rgba(0,0,0,0.05); width: 100%; max-width: 360px;
-            text-align: center;
+            text-align: center; margin: auto 0; flex-shrink: 0;
+        }
+        @media (max-height: 540px) {
+            #login-overlay { justify-content: flex-start; padding-top: max(12px, env(safe-area-inset-top, 12px)); }
+            #login-overlay > img { height: 56px !important; width: auto !important; margin-bottom: 10px !important; }
+            .login-box { padding: 18px 20px; }
+            .login-box p { margin-bottom: 14px !important; }
+            .login-box input { padding: 11px 12px; margin-bottom: 10px; }
         }
         .login-box input {
             width: 100%; padding: 14px; margin-bottom: 16px;
@@ -210,23 +219,44 @@
             top: 0; left: 0; right: 0; bottom: 0;
             z-index: 1;
         }
+        /* Keep Leaflet zoom controls below #navbar and attribution above #bottom-sheet */
+        #map .leaflet-top {
+            top: calc(max(env(safe-area-inset-top, 10px), 10px) + 64px) !important;
+        }
+        #map .leaflet-left {
+            left: max(env(safe-area-inset-left, 8px), 8px) !important;
+        }
+        #map .leaflet-bottom {
+            bottom: calc(var(--driver-sheet-visible, 0px) + 4px) !important;
+            transition: bottom 0.25s ease;
+        }
+        #map .leaflet-control-attribution {
+            font-size: 9px !important;
+            max-width: 65vw;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            background: rgba(255,255,255,0.78) !important;
+            border-radius: 6px 0 0 0;
+        }
 
         /* Glassmorphism Navbar */
         #navbar {
             position: absolute;
-            top: max(env(safe-area-inset-top, 16px), 16px);
-            left: 16px;
-            right: 16px;
+            top: max(env(safe-area-inset-top, 10px), 10px);
+            left: max(env(safe-area-inset-left, 12px), 12px);
+            right: max(env(safe-area-inset-right, 12px), 12px);
             z-index: 1000;
-            background: rgba(255, 255, 255, 0.7);
+            background: rgba(255, 255, 255, 0.78);
             backdrop-filter: blur(12px);
             -webkit-backdrop-filter: blur(12px);
             border: 1px solid rgba(255,255,255,0.5);
             border-radius: 16px;
-            padding: 12px 20px;
+            padding: 10px 14px;
             display: flex;
             justify-content: space-between;
             align-items: center;
+            gap: 8px;
             box-shadow: var(--shadow);
         }
         
@@ -234,22 +264,37 @@
             #navbar { background: rgba(255, 255, 255, 0.95); }
         }
 
-        .navbar-title { font-weight: 800; font-size: 18px; display: flex; align-items: center; gap: 8px; }
+        .navbar-title {
+            font-weight: 800; font-size: 16px; display: flex; align-items: center; gap: 8px;
+            min-width: 0; flex: 1 1 auto; overflow: hidden;
+        }
+        #truck-title {
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        }
+        .navbar-actions {
+            display: flex; gap: 6px; align-items: center; flex-shrink: 0;
+        }
+        @media (max-width: 390px) {
+            #navbar { padding: 8px 10px; border-radius: 14px; }
+            .navbar-title { font-size: 14.5px; gap: 6px; }
+            .navbar-actions { gap: 4px; }
+            #driver-chat-btn { padding: 5px 8px !important; font-size: 12px !important; }
+        }
         
         /* Floating Action Button */
         #fab {
             position: absolute;
             bottom: max(env(safe-area-inset-bottom, 16px), 16px); /* Dynamic adjustment via JS */
-            right: 16px;
-            width: 56px;
-            height: 56px;
-            border-radius: 28px;
+            right: max(env(safe-area-inset-right, 16px), 16px);
+            width: 52px;
+            height: 52px;
+            border-radius: 26px;
             background: var(--primary);
             color: white;
             display: flex;
             align-items: center;
             justify-content: center;
-            font-size: 20px;
+            font-size: 19px;
             box-shadow: 0 4px 15px rgba(47, 95, 255, 0.4);
             border: none;
             z-index: 1000;
@@ -271,7 +316,37 @@
             transform: translateY(100%); /* Hidden initially */
             will-change: transform;
             /* Height is tall enough to cover screen, but peeked */
-            height: 90vh; 
+            height: 90dvh;
+            padding-bottom: env(safe-area-inset-bottom, 0px);
+        }
+
+        /* Landscape Split Mode: keeps full-height live map unobscured alongside scrollable stop panel */
+        @media (orientation: landscape) and (max-height: 540px) {
+            #map {
+                right: min(400px, 44vw);
+            }
+            #map .leaflet-bottom {
+                bottom: env(safe-area-inset-bottom, 4px) !important;
+            }
+            #bottom-sheet {
+                left: auto;
+                right: 0;
+                width: min(400px, 44vw);
+                top: calc(max(env(safe-area-inset-top, 10px), 10px) + 58px);
+                bottom: 0;
+                height: auto;
+                border-radius: 20px 0 0 0;
+                transform: none !important;
+            }
+            .sheet-handle-area { display: none; }
+            .sheet-content {
+                padding: 14px 14px calc(14px + env(safe-area-inset-bottom, 0px)) !important;
+                overflow-y: auto !important;
+            }
+            #fab {
+                right: calc(min(400px, 44vw) + 14px) !important;
+                bottom: max(24px, calc(env(safe-area-inset-bottom, 8px) + 18px)) !important;
+            }
         }
 
         .sheet-handle-area {
@@ -340,12 +415,12 @@
 
         /* Driver Chat UI */
         .quick-chip {
-            padding: 6px 12px;
+            padding: 5px 9px;
             background: #f1f5f9;
             color: #334155;
             border: 1px solid #cbd5e1;
-            border-radius: 18px;
-            font-size: 12px;
+            border-radius: 16px;
+            font-size: 11.5px;
             font-weight: 600;
             white-space: nowrap;
             cursor: pointer;
@@ -447,8 +522,8 @@
     </div>
 
     <!-- Admin Control Panel Container -->
-    <div id="admin-view-wrapper" style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; z-index:9000; background:#f8fafc; padding-top:env(safe-area-inset-top, 0px);">
-        <div id="admin-frame-loader" style="position:absolute; top:0; left:0; right:0; bottom:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:#f8fafc; z-index:10; gap:12px; color:#64748b; font-size:14px; font-weight:600;">
+    <div id="admin-view-wrapper" style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; z-index:9000; background:var(--bg); padding:env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);">
+        <div id="admin-frame-loader" style="position:absolute; top:0; left:0; right:0; bottom:0; display:flex; flex-direction:column; align-items:center; justify-content:center; background:var(--bg); z-index:10; gap:12px; color:var(--text-muted); font-size:14px; font-weight:600;">
             <i class="fa-solid fa-circle-notch fa-spin" style="font-size:32px; color:#2F5FFF;"></i>
             <span>Loading Admin Control Panel...</span>
         </div>
@@ -456,7 +531,7 @@
     </div>
 
     <!-- Admin Driver Preview Sticky Banner -->
-    <div id="admin-preview-banner" style="display:none; position:fixed; top:calc(max(env(safe-area-inset-top, 0px), 8px) + 6px); left:12px; right:12px; z-index:99999; background:linear-gradient(135deg, #1e293b, #0f172a); color:white; padding:8px 14px; border-radius:12px; box-shadow:0 6px 20px rgba(0,0,0,0.35); align-items:center; justify-content:space-between; font-size:12px; font-weight:700;">
+    <div id="admin-preview-banner" style="display:none; position:fixed; top:calc(max(env(safe-area-inset-top, 0px), 8px) + 6px); left:max(12px, env(safe-area-inset-left, 12px)); right:max(12px, env(safe-area-inset-right, 12px)); z-index:99999; background:linear-gradient(135deg, #1e293b, #0f172a); color:white; padding:8px 14px; border-radius:12px; box-shadow:0 6px 20px rgba(0,0,0,0.35); align-items:center; justify-content:space-between; font-size:12px; font-weight:700;">
         <span style="display:flex; align-items:center; gap:8px;">
             <i class="fa-solid fa-eye" style="color:#60a5fa; font-size:14px;"></i>
             <span>Previewing as Driver</span>
@@ -472,8 +547,8 @@
 
     <!-- Navbar -->
     <div id="navbar">
-        <div class="navbar-title"><i class="fa-solid fa-truck"></i> <span id="truck-title">Loading...</span></div>
-        <div style="display:flex; gap:10px; align-items:center;">
+        <div class="navbar-title"><i class="fa-solid fa-truck" style="flex-shrink:0;"></i> <span id="truck-title">Loading...</span></div>
+        <div class="navbar-actions">
             <button id="driver-chat-btn" onclick="openDriverChat()" style="position:relative; background:#2563eb; color:white; border:none; border-radius:8px; padding:6px 12px; font-size:13px; font-weight:700; cursor:pointer; display:flex; align-items:center; gap:6px; box-shadow:0 2px 8px rgba(37,99,235,0.3);" title="Message Dispatch / Admin">
                 <i class="fa-solid fa-comment-dots"></i>
                 <span>Admin</span>
@@ -482,8 +557,8 @@
             <button type="button" class="theme-toggle-btn" onclick="window.toggleTheme()" aria-label="Toggle theme" title="Toggle theme" style="background:none; border:none; color:var(--text-muted); font-size:15px; cursor:pointer; padding:4px 6px; display:inline-flex; align-items:center;">
                 <i class="fa-solid fa-moon"></i>
             </button>
-            <button onclick="refreshRouteData()" style="background:none; border:none; color:var(--text-muted); font-size:14px; font-weight:600; cursor:pointer;" title="Refresh"><i class="fa-solid fa-rotate-right"></i></button>
-            <button onclick="driverLogout()" style="background:var(--red); color:white; border:none; border-radius:8px; padding:6px 12px; font-size:14px; font-weight:700; cursor:pointer;" title="Logout"><i class="fa-solid fa-power-off"></i></button>
+            <button onclick="refreshRouteData()" style="background:none; border:none; color:var(--text-muted); font-size:14px; font-weight:600; cursor:pointer; padding:4px 6px;" title="Refresh"><i class="fa-solid fa-rotate-right"></i></button>
+            <button onclick="driverLogout()" style="background:var(--red); color:white; border:none; border-radius:8px; padding:6px 11px; font-size:14px; font-weight:700; cursor:pointer;" title="Logout"><i class="fa-solid fa-power-off"></i></button>
         </div>
     </div>
 
@@ -552,31 +627,31 @@
     </div>
 
     <!-- Driver Chat Modal (Full-featured mobile sheet) -->
-    <div id="driver-chat-modal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; z-index:10002; background:rgba(15,23,42,0.65); backdrop-filter:blur(4px); -webkit-backdrop-filter:blur(4px); flex-direction:column; justify-content:flex-end;">
-        <div style="background:white; width:100%; height:85vh; max-height:85vh; border-radius:24px 24px 0 0; display:flex; flex-direction:column; box-shadow:0 -10px 35px rgba(0,0,0,0.25); overflow:hidden; animation:slideUpSheet 0.3s cubic-bezier(0.16, 1, 0.3, 1);">
+    <div id="driver-chat-modal" style="display:none; position:fixed; top:0; left:0; width:100%; height:100%; height:100dvh; z-index:10002; background:rgba(15,23,42,0.65); backdrop-filter:blur(4px); -webkit-backdrop-filter:blur(4px); flex-direction:column; justify-content:flex-end;">
+        <div style="background:var(--card-bg, white); color:var(--text-main, #0f172a); width:100%; height:min(85dvh, calc(100dvh - max(16px, env(safe-area-inset-top, 16px)))); max-height:100dvh; border-radius:24px 24px 0 0; display:flex; flex-direction:column; box-shadow:0 -10px 35px rgba(0,0,0,0.25); overflow:hidden; animation:slideUpSheet 0.3s cubic-bezier(0.16, 1, 0.3, 1);">
             <!-- Chat Header -->
-            <div style="padding:16px 20px; background:#f8fafc; border-bottom:1px solid #e2e8f0; display:flex; justify-content:space-between; align-items:center;">
+            <div style="padding:14px 18px; background:var(--bg, #f8fafc); border-bottom:1px solid var(--border, #e2e8f0); display:flex; justify-content:space-between; align-items:center; flex-shrink:0;">
                 <div style="display:flex; align-items:center; gap:10px;">
                     <div style="width:38px; height:38px; border-radius:50%; background:#2563eb; color:white; display:flex; align-items:center; justify-content:center; font-size:16px;">
                         <i class="fa-solid fa-headset"></i>
                     </div>
                     <div>
-                        <h3 style="margin:0; font-size:16px; font-weight:800; color:#0f172a;">Dispatch / Admin</h3>
+                        <h3 style="margin:0; font-size:16px; font-weight:800; color:var(--text-main, #0f172a);">Dispatch / Admin</h3>
                         <span style="font-size:11px; color:#10b981; font-weight:700;"><i class="fa-solid fa-circle" style="font-size:8px;"></i> Live Support</span>
                     </div>
                 </div>
-                <button onclick="closeDriverChat()" style="background:#e2e8f0; border:none; border-radius:50%; width:34px; height:34px; display:flex; align-items:center; justify-content:center; color:#475569; font-size:15px; cursor:pointer;">
+                <button onclick="closeDriverChat()" style="background:var(--border, #e2e8f0); border:none; border-radius:50%; width:34px; height:34px; display:flex; align-items:center; justify-content:center; color:var(--text-muted, #475569); font-size:15px; cursor:pointer;">
                     <i class="fa-solid fa-xmark"></i>
                 </button>
             </div>
             
             <!-- Messages List -->
-            <div id="driver-chat-messages" style="flex:1; overflow-y:auto; padding:16px 20px; display:flex; flex-direction:column; gap:12px; background:#f1f5f9;">
+            <div id="driver-chat-messages" style="flex:1; min-height:0; overflow-y:auto; padding:14px 16px; display:flex; flex-direction:column; gap:12px; background:var(--bg, #f1f5f9);">
                 <!-- Rendered dynamically -->
             </div>
 
             <!-- Quick Reply Chips -->
-            <div style="padding:8px 16px; background:white; border-top:1px solid #f1f5f9; display:flex; gap:8px; overflow-x:auto; scrollbar-width:none;">
+            <div style="padding:8px 12px; background:var(--card-bg, white); border-top:1px solid var(--border, #f1f5f9); display:flex; flex-wrap:wrap; gap:6px; flex-shrink:0;">
                 <button onclick="sendQuickReply('👍 On my way')" class="quick-chip">👍 On my way</button>
                 <button onclick="sendQuickReply('📍 Arrived at stop')" class="quick-chip">📍 Arrived at stop</button>
                 <button onclick="sendQuickReply('🚗 Stuck in traffic')" class="quick-chip">🚗 Stuck in traffic</button>
@@ -586,8 +661,8 @@
             </div>
 
             <!-- Input Box -->
-            <div style="padding:12px 16px calc(12px + env(safe-area-inset-bottom, 0px)); background:white; border-top:1px solid #e2e8f0; display:flex; gap:8px; align-items:center;">
-                <input type="text" id="driver-chat-input" placeholder="Type a message to Admin..." style="flex:1; padding:12px 16px; border:1px solid #cbd5e1; border-radius:24px; font-size:15px; outline:none; background:#f8fafc;" onkeydown="if(event.key==='Enter') sendDriverChat();">
+            <div style="padding:10px 14px calc(12px + env(safe-area-inset-bottom, 0px)); background:var(--card-bg, white); border-top:1px solid var(--border, #e2e8f0); display:flex; gap:8px; align-items:center; flex-shrink:0;">
+                <input type="text" id="driver-chat-input" placeholder="Type a message to Admin..." style="flex:1; min-width:0; padding:11px 15px; border:1px solid var(--border, #cbd5e1); border-radius:24px; font-size:15px; outline:none; background:var(--bg, #f8fafc); color:var(--text-main, #0f172a);" onkeydown="if(event.key==='Enter') sendDriverChat();">
                 <button onclick="sendDriverChat()" style="width:44px; height:44px; border-radius:50%; background:#2563eb; color:white; border:none; display:flex; align-items:center; justify-content:center; font-size:16px; cursor:pointer; flex-shrink:0; box-shadow:0 3px 10px rgba(37,99,235,0.4);">
                     <i class="fa-solid fa-paper-plane"></i>
                 </button>
@@ -641,9 +716,14 @@
                 if(res.ok && data.success) {
                     if (data.firebase_custom_token && typeof firebase !== 'undefined' && firebase.auth) {
                         try {
-                            let cred = await firebase.auth().signInWithCustomToken(data.firebase_custom_token);
-                            window.currentToken = await cred.user.getIdToken();
-                            console.log("[FIREBASE] Signed in with custom token from login");
+                            let cred = await Promise.race([
+                                firebase.auth().signInWithCustomToken(data.firebase_custom_token),
+                                new Promise((_, rej) => setTimeout(() => rej(new Error('Firebase auth timeout')), 2500))
+                            ]);
+                            if (cred && cred.user) {
+                                window.currentToken = await cred.user.getIdToken();
+                                console.log("[FIREBASE] Signed in with custom token from login");
+                            }
                         } catch(fbAuthErr) {
                             console.warn("[FIREBASE] Login custom token auth warning:", fbAuthErr);
                         }
@@ -651,11 +731,13 @@
                     if (data.role === 'ADMIN') {
                         window._adminHandoffRecoveryCount = 0;
                         if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
-                            await window.Capacitor.Plugins.Preferences.remove({ key: 'driver_token' });
-                            await window.Capacitor.Plugins.Preferences.set({ key: 'admin_token', value: data.token });
+                            await window.Capacitor.Plugins.Preferences.remove({ key: 'driver_token' }).catch(()=>{});
+                            await window.Capacitor.Plugins.Preferences.set({ key: 'admin_token', value: data.token }).catch(()=>{});
                         } else {
-                            localStorage.removeItem('driver_token');
-                            localStorage.setItem('admin_token', data.token);
+                            try {
+                                localStorage.removeItem('driver_token');
+                                localStorage.setItem('admin_token', data.token);
+                            } catch(se){}
                         }
                         btn.innerText = 'Sign In';
                         const loginEl = document.getElementById('login-overlay');
@@ -663,15 +745,17 @@
                         await showAdminView(data.token, '/dashboard');
                     } else {
                         if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
-                            await window.Capacitor.Plugins.Preferences.remove({ key: 'admin_token' });
-                            await window.Capacitor.Plugins.Preferences.set({ key: 'driver_token', value: data.token });
-                        } else {
+                            await window.Capacitor.Plugins.Preferences.remove({ key: 'admin_token' }).catch(()=>{});
+                            await window.Capacitor.Plugins.Preferences.set({ key: 'driver_token', value: data.token }).catch(()=>{});
+                        }
+                        try {
                             localStorage.removeItem('admin_token');
                             localStorage.setItem('driver_token', data.token);
-                        }
+                        } catch(se){}
+                        btn.innerText = 'Sign In';
                         const loginEl = document.getElementById('login-overlay');
                         if (loginEl) loginEl.style.display = 'none';
-                        initApp();
+                        await initApp({ fromLogin: true, loginData: data });
                     }
                 } else {
                     err.innerText = data.error || 'Invalid credentials';
@@ -790,6 +874,7 @@
         let currentRenderId = 0;
 
         // Setup Leaflet
+        // Setup Leaflet safely (must never block or blank the Driver UI if offline)
         function initMap() {
             const mapContainer = document.getElementById('map');
             if (mapContainer && mapContainer._leaflet_id) {
@@ -799,22 +884,69 @@
                 try { map.remove(); } catch(e){}
                 map = null;
             }
+            if (typeof L === 'undefined' || !L.map) {
+                console.warn("Leaflet SDK not loaded; rendering offline map standby backdrop.");
+                if (mapContainer) {
+                    mapContainer.innerHTML = `<div style="height:100%; display:flex; flex-direction:column; align-items:center; justify-content:flex-start; padding-top:110px; color:var(--text-muted); font-size:13px; gap:6px;"><i class="fa-solid fa-map-location-dot" style="font-size:28px; opacity:0.55;"></i><span>Map tiles unavailable offline — stops ready below</span></div>`;
+                }
+                return;
+            }
             try {
+                if (mapContainer) mapContainer.innerHTML = '';
                 map = L.map("map", { zoomControl: false }).setView([23.0225, 72.5714], 12);
+                L.control.zoom({ position: 'topleft' }).addTo(map);
                 L.tileLayer("https://{s}.google.com/vt/lyrs=m&hl=en&x={x}&y={y}&z={z}", {
                     maxZoom: 20, 
                     subdomains:["mt0","mt1","mt2","mt3"],
                     attribution: 'Map data &copy; Google'
                 }).addTo(map);
-                setTimeout(() => { if (map) map.invalidateSize(); }, 100);
+                setTimeout(() => { try { if (map) map.invalidateSize(); } catch(e){} }, 120);
             } catch(e) {
                 console.warn("initMap warning:", e);
+            }
+        }
+
+        function ensureDriverContainersVisible() {
+            const adminWrapper = document.getElementById('admin-view-wrapper');
+            if (adminWrapper) adminWrapper.style.display = 'none';
+            const previewBanner = document.getElementById('admin-preview-banner');
+            if (previewBanner) previewBanner.style.display = 'none';
+            const mapEl = document.getElementById('map');
+            if (mapEl) mapEl.style.display = 'block';
+            const navEl = document.getElementById('navbar');
+            if (navEl) navEl.style.display = 'flex';
+            const fabEl = document.getElementById('fab');
+            if (fabEl) fabEl.style.display = 'flex';
+            const sheetEl = document.getElementById('bottom-sheet');
+            if (sheetEl) sheetEl.style.display = 'flex';
+        }
+
+        function showDriverLoadingCard(message) {
+            ensureDriverContainersVisible();
+            const container = document.getElementById('current-stop-container');
+            if (container) {
+                container.innerHTML = `
+                    <div style="text-align:center; padding:26px 16px;">
+                        <i class="fa-solid fa-circle-notch fa-spin" style="font-size:28px; color:var(--primary); margin-bottom:12px;"></i>
+                        <h3 style="margin:0 0 6px 0; font-size:17px; font-weight:800; color:var(--text-main);">Loading Driver Dashboard</h3>
+                        <p style="color:var(--text-muted); margin:0; font-size:13px;">${message || 'Syncing truck and route details...'}</p>
+                    </div>
+                `;
+            }
+            const listEl = document.getElementById('stop-list-container');
+            if (listEl && !listEl.innerHTML.trim()) {
+                listEl.innerHTML = '<div style="text-align:center; padding:16px; color:var(--text-muted); font-size:13px;">Loading stops...</div>';
+            }
+            if (typeof calculateSnapPoints === 'function') {
+                calculateSnapPoints();
+                setTimeout(calculateSnapPoints, 50);
             }
         }
 
         window.showNoRouteAssigned = function() {
             stops = [];
             currentIndex = 0;
+            ensureDriverContainersVisible();
             
             // 1. Clear Map Route, Cluster, and Markers safely
             if (routeLine && map) { 
@@ -829,18 +961,17 @@
                 routeMarkers = [];
             }
             
-            // 2. Hide Sheet / Show Clean Standby UI
+            // 2. Render Clean Standby UI inside Bottom Sheet
             let container = document.getElementById('current-stop-container');
             if (container) {
-                let displayTarget = truckId ? `Truck ${truckId}` : (window.currentDriverName || 'your account');
                 let displayDetail = truckId ? `Dispatch has not assigned an active route to <b>Truck ${truckId}</b> yet.` : `Dispatch has not assigned a truck or route to your account yet.`;
                 container.innerHTML = `
-                    <div style="text-align:center; padding:32px 20px;">
-                        <div style="width:64px; height:64px; border-radius:50%; background:#f1f5f9; display:inline-flex; align-items:center; justify-content:center; margin-bottom:16px;">
-                            <i class="fa-solid fa-route" style="font-size:28px; color:var(--text-muted);"></i>
+                    <div style="text-align:center; padding:24px 16px;">
+                        <div style="width:56px; height:56px; border-radius:50%; background:#f1f5f9; display:inline-flex; align-items:center; justify-content:center; margin-bottom:12px;">
+                            <i class="fa-solid fa-route" style="font-size:24px; color:var(--text-muted);"></i>
                         </div>
-                        <h3 style="margin:0 0 8px 0; font-size:18px; font-weight:800; color:var(--text-main);">No Route Assigned</h3>
-                        <p style="color:var(--text-muted); margin:0 0 16px 0; font-size:14px; line-height:1.5;">
+                        <h3 style="margin:0 0 6px 0; font-size:18px; font-weight:800; color:var(--text-main);">No Route Assigned</h3>
+                        <p style="color:var(--text-muted); margin:0 0 14px 0; font-size:14px; line-height:1.5;">
                             ${displayDetail}
                         </p>
                         <div style="display:inline-flex; align-items:center; gap:8px; padding:6px 14px; background:#eff6ff; color:#2563eb; border-radius:20px; font-size:13px; font-weight:600;">
@@ -850,12 +981,15 @@
                 `;
             }
             
-            let listEl = document.getElementById('stops-list');
+            let listEl = document.getElementById('stop-list-container');
             if (listEl) {
                 listEl.innerHTML = '<div style="text-align:center; padding:20px; color:var(--text-muted);">No stops to display.</div>';
             }
             
-            snapSheet(snapPoints.peek);
+            if (typeof calculateSnapPoints === 'function') {
+                calculateSnapPoints();
+                setTimeout(calculateSnapPoints, 60);
+            }
         };
 
         window.refreshRouteData = async function() {
@@ -884,105 +1018,189 @@
             }
         };
 
+        function applyRouteStopsObject(data) {
+            if (data && Object.keys(data).length > 0 && window.hasAssignedRoute !== false) {
+                let allStops = [];
+                for (let key in data) {
+                    if (data[key] && typeof data[key] === 'object' && data[key].name) {
+                        allStops.push({ id: key, ...data[key] });
+                    }
+                }
+                allStops.sort((a, b) => (a.sequence || 999) - (b.sequence || 999));
+
+                // Assign original route Sr. No. BEFORE hiding cancelled-only stops so Sr. No. always matches Admin
+                let dynamicSr = 1;
+                allStops.forEach(s => {
+                    let isDepot = s.id < 0 || s.name === 'End Location / Depot';
+                    if (!isDepot) {
+                        s.dynamicSr = dynamicSr++;
+                    }
+                });
+
+                stops = allStops.filter(s => !isStopSkippedByCancel(s));
+                if (stops.length === 0) {
+                    showNoRouteAssigned();
+                    return;
+                }
+
+                // --- BEGIN CLUSTERING LOGIC ---
+                let groupedStops = [];
+                let currentGroup = null;
+
+                function getDistance(lat1, lon1, lat2, lon2) {
+                    const R = 6371e3;
+                    const p1 = lat1 * Math.PI/180;
+                    const p2 = lat2 * Math.PI/180;
+                    const dp = (lat2-lat1) * Math.PI/180;
+                    const dl = (lon2-lon1) * Math.PI/180;
+                    const a = Math.sin(dp/2) * Math.sin(dp/2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dl/2) * Math.sin(dl/2);
+                    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+                }
+
+                stops.forEach(s => {
+                    if (s.id < 0 || s.name === 'End Location / Depot') {
+                        if (currentGroup) { groupedStops.push(currentGroup); currentGroup = null; }
+                        groupedStops.push(s);
+                        return;
+                    }
+
+                    if (!currentGroup) {
+                        currentGroup = { ...s, subStops: [s] };
+                    } else {
+                        if (getDistance(currentGroup.lat, currentGroup.lng, s.lat, s.lng) < 50) {
+                            currentGroup.subStops.push(s);
+                            let names = currentGroup.subStops.map(x => x.name);
+                            if (names.length > 2) {
+                                currentGroup.name = `${names[0]} & ${names.length - 1} others`;
+                            } else {
+                                currentGroup.name = names.join(" & ");
+                            }
+                            if (s.status === 'PENDING') currentGroup.status = 'PENDING';
+                        } else {
+                            groupedStops.push(currentGroup);
+                            currentGroup = { ...s, subStops: [s] };
+                        }
+                    }
+                });
+                if (currentGroup) groupedStops.push(currentGroup);
+                stops = groupedStops;
+                // --- END CLUSTERING LOGIC ---
+
+                currentIndex = 0;
+                for (let i = 0; i < stops.length; i++) {
+                    let isActionable = false;
+                    if (stops[i].subStops) {
+                        isActionable = stops[i].subStops.some(ss => ss.status === 'PENDING' && !isStopSkippedByCancel(ss));
+                    } else {
+                        isActionable = stops[i].status === 'PENDING' && !isStopSkippedByCancel(stops[i]);
+                    }
+
+                    if (isActionable) {
+                        currentIndex = i;
+                        break;
+                    }
+                    if (i === stops.length - 1) {
+                        currentIndex = stops.length;
+                    }
+                }
+                if (currentIndex < stops.length) {
+                    window.isAlreadyAutoOffline = false;
+                }
+                render();
+            } else {
+                showNoRouteAssigned();
+            }
+        }
+
+        async function loadDriverRouteFromBackendFallback() {
+            const drvToken = window.currentDriverToken;
+            if (!drvToken) {
+                showNoRouteAssigned();
+                return;
+            }
+            try {
+                const backendUrl = getBackendUrl();
+                const res = await fetch(backendUrl + '/api/data', {
+                    headers: {
+                        'X-Driver-Token': drvToken,
+                        'Authorization': 'Bearer ' + drvToken
+                    }
+                });
+                if (!res.ok) {
+                    if (window.hasAssignedRoute === false) {
+                        showNoRouteAssigned();
+                    }
+                    return;
+                }
+                const sqlData = await res.json();
+                const customers = (sqlData && Array.isArray(sqlData.customers)) ? sqlData.customers : [];
+                if (customers.length === 0) {
+                    showNoRouteAssigned();
+                    return;
+                }
+                const mapObj = {};
+                customers.forEach(c => {
+                    if (!c || c.id === undefined || c.id === null) return;
+                    mapObj[String(c.id)] = {
+                        name: c.name,
+                        phone: c.phone,
+                        address: c.address,
+                        lat: c.lat,
+                        lng: c.lng,
+                        status: c.status || 'PENDING',
+                        sequence: c.stop_number,
+                        confirmation: c.confirmation,
+                        deliver_bag: c.deliver_bag,
+                        customer_status: c.customer_status
+                    };
+                });
+                applyRouteStopsObject(mapObj);
+            } catch (fallbackErr) {
+                console.warn("[ROUTE FALLBACK] Could not load SQL route stops:", fallbackErr);
+                if (window.hasAssignedRoute === false) {
+                    showNoRouteAssigned();
+                } else {
+                    showDriverLoadingCard("Waiting for connection to load your route...");
+                }
+            }
+        }
+
         function init() {
             startGpsPolling();
 
-            // Firebase Listener
-            const routeRef = db.ref(`routes/route_${truckId}/stops`);
-            routeRef.on('value', snapshot => {
-                const data = snapshot.val();
-                if (data && Object.keys(data).length > 0 && window.hasAssignedRoute !== false) {
-                    let allStops = [];
-                    for (let key in data) {
-                        if (data[key] && typeof data[key] === 'object' && data[key].name) {
-                            allStops.push({ id: key, ...data[key] });
-                        }
-                    }
-                    allStops.sort((a, b) => (a.sequence || 999) - (b.sequence || 999));
-                
-                    // Assign original route Sr. No. BEFORE hiding cancelled-only stops so Sr. No. always matches Admin
-                    let dynamicSr = 1;
-                    allStops.forEach(s => {
-                        let isDepot = s.id < 0 || s.name === 'End Location / Depot';
-                        if (!isDepot) {
-                            s.dynamicSr = dynamicSr++;
-                        }
-                    });
-
-                    stops = allStops.filter(s => !isStopSkippedByCancel(s));
-                    if (stops.length === 0) {
-                        showNoRouteAssigned();
-                        return;
-                    }
-                    
-                    // --- BEGIN CLUSTERING LOGIC ---
-                    let groupedStops = [];
-                    let currentGroup = null;
-                    
-                    function getDistance(lat1, lon1, lat2, lon2) {
-                        const R = 6371e3;
-                        const p1 = lat1 * Math.PI/180;
-                        const p2 = lat2 * Math.PI/180;
-                        const dp = (lat2-lat1) * Math.PI/180;
-                        const dl = (lon2-lon1) * Math.PI/180;
-                        const a = Math.sin(dp/2) * Math.sin(dp/2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dl/2) * Math.sin(dl/2);
-                        return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-                    }
-                    
-                    stops.forEach(s => {
-                        if (s.id < 0 || s.name === 'End Location / Depot') {
-                            if (currentGroup) { groupedStops.push(currentGroup); currentGroup = null; }
-                            groupedStops.push(s);
-                            return;
-                        }
-                        
-                        if (!currentGroup) {
-                            currentGroup = { ...s, subStops: [s] };
-                        } else {
-                            if (getDistance(currentGroup.lat, currentGroup.lng, s.lat, s.lng) < 50) {
-                                currentGroup.subStops.push(s);
-                                let names = currentGroup.subStops.map(x => x.name);
-                                if (names.length > 2) {
-                                    currentGroup.name = `${names[0]} & ${names.length - 1} others`;
-                                } else {
-                                    currentGroup.name = names.join(" & ");
-                                }
-                                if (s.status === 'PENDING') currentGroup.status = 'PENDING';
-                            } else {
-                                groupedStops.push(currentGroup);
-                                currentGroup = { ...s, subStops: [s] };
-                            }
-                        }
-                    });
-                    if (currentGroup) groupedStops.push(currentGroup);
-                    stops = groupedStops;
-                    // --- END CLUSTERING LOGIC ---
-                    
-                    currentIndex = 0;
-                    for (let i = 0; i < stops.length; i++) {
-                        let isActionable = false;
-                        if (stops[i].subStops) {
-                            isActionable = stops[i].subStops.some(ss => ss.status === 'PENDING' && !isStopSkippedByCancel(ss));
-                        } else {
-                            isActionable = stops[i].status === 'PENDING' && !isStopSkippedByCancel(stops[i]);
-                        }
-                        
-                        if (isActionable) {
-                            currentIndex = i;
-                            break;
-                        }
-                        if (i === stops.length - 1) {
-                            currentIndex = stops.length;
-                        }
-                    }
-                    if (currentIndex < stops.length) {
-                        window.isAlreadyAutoOffline = false;
-                    }
-                    render();
-                } else {
-                    showNoRouteAssigned();
+            let firebaseDelivered = false;
+            const fallbackTimer = setTimeout(() => {
+                if (!firebaseDelivered) {
+                    console.warn("[FIREBASE] Route listener delayed; loading SQL route fallback.");
+                    loadDriverRouteFromBackendFallback();
                 }
-            });
+            }, 1500);
+
+            // Firebase Listener with explicit error callback and SQL fallback
+            if (typeof db !== 'undefined' && db) {
+                const routeRef = db.ref(`routes/route_${truckId}/stops`);
+                routeRef.on('value', snapshot => {
+                    firebaseDelivered = true;
+                    clearTimeout(fallbackTimer);
+                    const data = snapshot.val();
+                    if (data && Object.keys(data).length > 0 && window.hasAssignedRoute !== false) {
+                        applyRouteStopsObject(data);
+                    } else if (window.hasAssignedRoute) {
+                        loadDriverRouteFromBackendFallback();
+                    } else {
+                        showNoRouteAssigned();
+                    }
+                }, fbErr => {
+                    firebaseDelivered = true;
+                    clearTimeout(fallbackTimer);
+                    console.warn("[FIREBASE] Route listener error; falling back to SQL route API:", fbErr);
+                    loadDriverRouteFromBackendFallback();
+                });
+            } else {
+                firebaseDelivered = true;
+                clearTimeout(fallbackTimer);
+                loadDriverRouteFromBackendFallback();
+            }
         }
 
         function isStopSkippedByCancel(item) {
@@ -1089,150 +1307,168 @@
             currentRenderId++;
             let thisRenderId = currentRenderId;
 
-            // 1. Draw Map Route
-            if (routeLine) map.removeLayer(routeLine);
-            if (markerCluster) map.removeLayer(markerCluster);
-            routeMarkers.forEach(m => map.removeLayer(m));
-            routeMarkers = [];
-
-            markerCluster = L.markerClusterGroup({
-                maxClusterRadius: 25,
-                showCoverageOnHover: false,
-                iconCreateFunction: function(cluster) {
-                    return L.divIcon({ 
-                        html: `<div style="background:#0f172a; width:26px; height:26px; border-radius:50%; border:2px solid white; box-shadow:0 2px 4px rgba(0,0,0,0.3); color:white; display:flex; align-items:center; justify-content:center; font-size:11px; font-weight:bold;">${cluster.getChildCount()}</div>`, 
-                        className: 'custom-div-icon', 
-                        iconSize: [26, 26], 
-                        iconAnchor: [13,13] 
-                    });
-                }
-            });
-
+            // 1. Draw Map Route safely (never abort UI rendering if Leaflet/offline)
             let latlngs = [];
-            stops.forEach((s, idx) => {
+            stops.forEach((s) => {
                 if (s.lat && s.lng) {
-                    let isCanc = false;
-                    if (s.subStops) isCanc = s.subStops.every(ss => isStopSkippedByCancel(ss));
-                    else isCanc = isStopSkippedByCancel(s);
-                    
-                    let isCompleted = s.status !== 'PENDING';
-                    let isCurrent = idx === currentIndex;
-                    
-                    let stopItems = s.subStops ? s.subStops : [s];
-                    let hasConfBag = stopItems.some(x => x.confirmation === 'CONFIRMED' && x.deliver_bag);
-                    let hasCancBag = stopItems.some(x => x.confirmation === 'CANCELLED' && x.deliver_bag);
-                    let hasNotBag = stopItems.some(x => x.confirmation !== 'CONFIRMED' && x.confirmation !== 'CANCELLED' && x.deliver_bag);
-                    let hasAnyBag = hasConfBag || hasCancBag || hasNotBag;
-
-                    let color = isCurrent ? '#2F5FFF' : (isCompleted ? '#10b981' : (isCanc ? '#fca5a5' : '#64748b'));
-                    let extraShadow = '0 2px 4px rgba(0,0,0,0.3)';
-                    if (!isCompleted && !isCanc && hasAnyBag) {
-                        if (hasConfBag) color = 'linear-gradient(90deg, #10b981 50%, #f97316 50%)';
-                        else if (hasCancBag && !hasNotBag) color = '#f97316';
-                        else color = 'linear-gradient(90deg, #2F5FFF 50%, #f97316 50%)';
-                        if (isCurrent) extraShadow = '0 0 0 3px #2F5FFF, 0 2px 6px rgba(0,0,0,0.4)';
-                    }
-                    
+                    let isCanc = s.subStops ? s.subStops.every(ss => isStopSkippedByCancel(ss)) : isStopSkippedByCancel(s);
                     if (s.status !== 'SKIPPED' && !isCanc) latlngs.push([s.lat, s.lng]);
-                    
-                    let isDepot = s.id < 0 || s.name === 'End Location / Depot';
-                    let hasSeq = (s.sequence !== undefined && s.sequence !== null);
-                    if (!hasSeq) console.warn("Stop missing sequence, falling back to index:", s);
-                    let displaySeq = s.dynamicSr || (hasSeq ? s.sequence : '?');
-
-                    let markerHtml = '';
-                    if (isDepot) {
-                        markerHtml = `<div style="background-color:#f59e0b; width:16px; height:16px; border-radius:50%; border:2px solid white; box-shadow:0 0 4px rgba(0,0,0,0.5);"></div>`;
-                    } else {
-                        markerHtml = `<div style="background:${color}; width:24px; height:24px; border-radius:50%; border:3px solid white; box-shadow:${extraShadow}; color:white; display:flex; align-items:center; justify-content:center; font-size:10px; font-weight:bold;">${displaySeq}</div>`;
-                    }
-                    
-                    let iconSize = isDepot ? [20, 20] : [24, 24];
-                    let iconAnchor = isDepot ? [10, 10] : [12, 12];
-                    
-                    let icon = L.divIcon({ html: markerHtml, className: 'custom-div-icon', iconSize: iconSize, iconAnchor: iconAnchor });
-                    let m = L.marker([s.lat, s.lng], {icon: icon});
-                    markerCluster.addLayer(m);
-                    routeMarkers.push(m);
                 }
             });
-            map.addLayer(markerCluster);
-            if (latlngs.length > 0) {
-                // Deduplicate consecutive identical/near-identical waypoints (< 15m)
-                function haversineDistM(c1, c2) {
-                    if (!c1 || !c2) return Infinity;
-                    const R = 6371000;
-                    const toRad = d => (d * Math.PI) / 180;
-                    const dLat = toRad(c2[0] - c1[0]);
-                    const dLng = toRad(c2[1] - c1[1]);
-                    const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-                              Math.cos(toRad(c1[0])) * Math.cos(toRad(c2[0])) *
-                              Math.sin(dLng / 2) * Math.sin(dLng / 2);
-                    return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-                }
 
-                let routingWaypoints = [];
-                for (let pt of latlngs) {
-                    if (routingWaypoints.length === 0) {
-                        routingWaypoints.push(pt);
-                    } else {
-                        let prev = routingWaypoints[routingWaypoints.length - 1];
-                        if (haversineDistM(prev, pt) > 15) {
-                            routingWaypoints.push(pt);
-                        }
-                    }
-                }
+            if (typeof L !== 'undefined' && map) {
+                try {
+                    if (routeLine) map.removeLayer(routeLine);
+                    if (markerCluster) map.removeLayer(markerCluster);
+                    routeMarkers.forEach(m => map.removeLayer(m));
+                    routeMarkers = [];
 
-                const chunkSize = 25;
-                const chunks = [];
-                for (let i = 0; i < routingWaypoints.length - 1; i += (chunkSize - 1)) {
-                    let slice = routingWaypoints.slice(i, i + chunkSize);
-                    if (slice.length >= 2) chunks.push(slice);
-                    if (i + chunkSize >= routingWaypoints.length) break;
-                }
-
-                if (chunks.length === 0) {
-                    routeLine = L.polyline(routingWaypoints.length > 0 ? routingWaypoints : latlngs, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.6}).addTo(map);
-                } else {
-                    Promise.all(chunks.map(chunk => {
-                        let coordsString = chunk.map(ll => `${ll[1]},${ll[0]}`).join(';');
-                        let url = `https://router.project-osrm.org/route/v1/driving/${coordsString}?overview=full&geometries=geojson`;
-                        return fetch(url).then(r => r.json()).catch(() => null);
-                    })).then(results => {
-                        if (thisRenderId !== currentRenderId) return;
-                        let mergedCoords = [];
-                        let allOk = true;
-                        results.forEach((res, idx) => {
-                            if (res && res.routes && res.routes[0] && res.routes[0].geometry) {
-                                let coords = res.routes[0].geometry.coordinates;
-                                if (idx === 0 || mergedCoords.length === 0) {
-                                    mergedCoords.push(...coords);
-                                } else {
-                                    mergedCoords.push(...coords.slice(1));
-                                }
-                            } else {
-                                allOk = false;
+                    if (typeof L.markerClusterGroup === 'function') {
+                        markerCluster = L.markerClusterGroup({
+                            maxClusterRadius: 25,
+                            showCoverageOnHover: false,
+                            iconCreateFunction: function(cluster) {
+                                return L.divIcon({ 
+                                    html: `<div style="background:#0f172a; width:26px; height:26px; border-radius:50%; border:2px solid white; box-shadow:0 2px 4px rgba(0,0,0,0.3); color:white; display:flex; align-items:center; justify-content:center; font-size:11px; font-weight:bold;">${cluster.getChildCount()}</div>`, 
+                                    className: 'custom-div-icon', 
+                                    iconSize: [26, 26], 
+                                    iconAnchor: [13,13] 
+                                });
                             }
                         });
-                        if (allOk && mergedCoords.length > 0) {
-                            routeLine = L.geoJSON({ type: 'LineString', coordinates: mergedCoords }, { style: { color: '#2F5FFF', weight: 5, opacity: 0.85 } }).addTo(map);
-                        } else {
-                            routeLine = L.polyline(routingWaypoints, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.6}).addTo(map);
+                    }
+
+                    stops.forEach((s, idx) => {
+                        if (s.lat && s.lng) {
+                            let isCanc = false;
+                            if (s.subStops) isCanc = s.subStops.every(ss => isStopSkippedByCancel(ss));
+                            else isCanc = isStopSkippedByCancel(s);
+                            
+                            let isCompleted = s.status !== 'PENDING';
+                            let isCurrent = idx === currentIndex;
+                            
+                            let stopItems = s.subStops ? s.subStops : [s];
+                            let hasConfBag = stopItems.some(x => x.confirmation === 'CONFIRMED' && x.deliver_bag);
+                            let hasCancBag = stopItems.some(x => x.confirmation === 'CANCELLED' && x.deliver_bag);
+                            let hasNotBag = stopItems.some(x => x.confirmation !== 'CONFIRMED' && x.confirmation !== 'CANCELLED' && x.deliver_bag);
+                            let hasAnyBag = hasConfBag || hasCancBag || hasNotBag;
+
+                            let color = isCurrent ? '#2F5FFF' : (isCompleted ? '#10b981' : (isCanc ? '#fca5a5' : '#64748b'));
+                            let extraShadow = '0 2px 4px rgba(0,0,0,0.3)';
+                            if (!isCompleted && !isCanc && hasAnyBag) {
+                                if (hasConfBag) color = 'linear-gradient(90deg, #10b981 50%, #f97316 50%)';
+                                else if (hasCancBag && !hasNotBag) color = '#f97316';
+                                else color = 'linear-gradient(90deg, #2F5FFF 50%, #f97316 50%)';
+                                if (isCurrent) extraShadow = '0 0 0 3px #2F5FFF, 0 2px 6px rgba(0,0,0,0.4)';
+                            }
+                            
+                            let isDepot = s.id < 0 || s.name === 'End Location / Depot';
+                            let hasSeq = (s.sequence !== undefined && s.sequence !== null);
+                            if (!hasSeq) console.warn("Stop missing sequence, falling back to index:", s);
+                            let displaySeq = s.dynamicSr || (hasSeq ? s.sequence : '?');
+
+                            let markerHtml = '';
+                            if (isDepot) {
+                                markerHtml = `<div style="background-color:#f59e0b; width:16px; height:16px; border-radius:50%; border:2px solid white; box-shadow:0 0 4px rgba(0,0,0,0.5);"></div>`;
+                            } else {
+                                markerHtml = `<div style="background:${color}; width:24px; height:24px; border-radius:50%; border:3px solid white; box-shadow:${extraShadow}; color:white; display:flex; align-items:center; justify-content:center; font-size:10px; font-weight:bold;">${displaySeq}</div>`;
+                            }
+                            
+                            let iconSize = isDepot ? [20, 20] : [24, 24];
+                            let iconAnchor = isDepot ? [10, 10] : [12, 12];
+                            
+                            let icon = L.divIcon({ html: markerHtml, className: 'custom-div-icon', iconSize: iconSize, iconAnchor: iconAnchor });
+                            let m = L.marker([s.lat, s.lng], {icon: icon});
+                            if (markerCluster) {
+                                markerCluster.addLayer(m);
+                            } else {
+                                m.addTo(map);
+                            }
+                            routeMarkers.push(m);
                         }
-                    }).catch(e => {
-                        if (thisRenderId !== currentRenderId) return;
-                        console.error('OSRM fetch error:', e);
-                        routeLine = L.polyline(routingWaypoints, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.6}).addTo(map);
                     });
-                }
-                
-                // Center Map on Current Stop smoothly
-                if (currentIndex < stops.length) {
-                    const currentStop = stops[currentIndex];
-                    // Offset the center slightly down so the bottom sheet doesn't cover it
-                    map.flyTo([currentStop.lat, currentStop.lng], 14, {animate: true, duration: 1});
-                } else {
-                    map.fitBounds(routeLine.getBounds(), {padding: [50, 50]});
+                    if (markerCluster) map.addLayer(markerCluster);
+                    if (latlngs.length > 0) {
+                        // Deduplicate consecutive identical/near-identical waypoints (< 15m)
+                        function haversineDistM(c1, c2) {
+                            if (!c1 || !c2) return Infinity;
+                            const R = 6371000;
+                            const toRad = d => (d * Math.PI) / 180;
+                            const dLat = toRad(c2[0] - c1[0]);
+                            const dLng = toRad(c2[1] - c1[1]);
+                            const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                                      Math.cos(toRad(c1[0])) * Math.cos(toRad(c2[0])) *
+                                      Math.sin(dLng / 2) * Math.sin(dLng / 2);
+                            return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+                        }
+
+                        let routingWaypoints = [];
+                        for (let pt of latlngs) {
+                            if (routingWaypoints.length === 0) {
+                                routingWaypoints.push(pt);
+                            } else {
+                                let prev = routingWaypoints[routingWaypoints.length - 1];
+                                if (haversineDistM(prev, pt) > 15) {
+                                    routingWaypoints.push(pt);
+                                }
+                            }
+                        }
+
+                        const chunkSize = 25;
+                        const chunks = [];
+                        for (let i = 0; i < routingWaypoints.length - 1; i += (chunkSize - 1)) {
+                            let slice = routingWaypoints.slice(i, i + chunkSize);
+                            if (slice.length >= 2) chunks.push(slice);
+                            if (i + chunkSize >= routingWaypoints.length) break;
+                        }
+
+                        if (chunks.length === 0) {
+                            routeLine = L.polyline(routingWaypoints.length > 0 ? routingWaypoints : latlngs, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.6}).addTo(map);
+                        } else {
+                            Promise.all(chunks.map(chunk => {
+                                let coordsString = chunk.map(ll => `${ll[1]},${ll[0]}`).join(';');
+                                let url = `https://router.project-osrm.org/route/v1/driving/${coordsString}?overview=full&geometries=geojson`;
+                                return fetch(url).then(r => r.json()).catch(() => null);
+                            })).then(results => {
+                                if (thisRenderId !== currentRenderId || !map) return;
+                                let mergedCoords = [];
+                                let allOk = true;
+                                results.forEach((res, idx) => {
+                                    if (res && res.routes && res.routes[0] && res.routes[0].geometry) {
+                                        let coords = res.routes[0].geometry.coordinates;
+                                        if (idx === 0 || mergedCoords.length === 0) {
+                                            mergedCoords.push(...coords);
+                                        } else {
+                                            mergedCoords.push(...coords.slice(1));
+                                        }
+                                    } else {
+                                        allOk = false;
+                                    }
+                                });
+                                if (allOk && mergedCoords.length > 0) {
+                                    routeLine = L.geoJSON({ type: 'LineString', coordinates: mergedCoords }, { style: { color: '#2F5FFF', weight: 5, opacity: 0.85 } }).addTo(map);
+                                } else {
+                                    routeLine = L.polyline(routingWaypoints, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.6}).addTo(map);
+                                }
+                            }).catch(e => {
+                                if (thisRenderId !== currentRenderId || !map) return;
+                                console.warn('OSRM fetch error:', e);
+                                try {
+                                    routeLine = L.polyline(routingWaypoints, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.6}).addTo(map);
+                                } catch(pe){}
+                            });
+                        }
+                        
+                        // Center Map on Current Stop smoothly
+                        if (currentIndex < stops.length) {
+                            const currentStop = stops[currentIndex];
+                            map.flyTo([currentStop.lat, currentStop.lng], 14, {animate: true, duration: 1});
+                        } else if (routeLine && typeof routeLine.getBounds === 'function') {
+                            map.fitBounds(routeLine.getBounds(), {padding: [50, 50]});
+                        }
+                    }
+                } catch(mapRenderErr) {
+                    console.warn("[RENDER] Map layer warning (UI unaffected):", mapRenderErr);
                 }
             }
 
@@ -1954,11 +2190,29 @@
         let lastTime = 0;
         let velocity = 0;
 
+        function isLandscapeCompactMode() {
+            return window.innerWidth > window.innerHeight && window.innerHeight <= 540;
+        }
+
         function calculateSnapPoints() {
-            const wHeight = window.innerHeight;
+            const wHeight = window.innerHeight || 800;
             const handleHeight = 29;
             
             sheetHeight = wHeight * 0.9;
+
+            if (isLandscapeCompactMode()) {
+                snapPoints.full = 0;
+                snapPoints.half = 0;
+                snapPoints.peek = 0;
+                sheet.style.transform = '';
+                document.documentElement.style.setProperty('--driver-sheet-visible', '0px');
+                fab.style.bottom = '';
+                if (stopList) stopList.style.overflowY = 'auto';
+                if (map && typeof map.invalidateSize === 'function') {
+                    setTimeout(() => { try { map.invalidateSize(); } catch(e){} }, 120);
+                }
+                return;
+            }
             
             const headerEl = document.getElementById('group-card-header');
             const listEl = document.getElementById('group-customer-list');
@@ -1971,10 +2225,12 @@
                 const headerH = (progressEl ? progressEl.offsetHeight : 0) + headerEl.offsetHeight + 16;
                 const listH = listEl.offsetHeight;
                 const buttonsH = actionEl ? actionEl.offsetHeight + 8 : 64;
-                peekContentHeight = handleHeight + headerH + listH + buttonsH + 32;
+                peekContentHeight = handleHeight + headerH + listH + buttonsH + 18;
             } else {
                 const currentCard = document.getElementById('current-stop-container');
-                peekContentHeight = (currentCard ? currentCard.offsetHeight : 120) + handleHeight;
+                const measuredH = currentCard ? currentCard.offsetHeight : 0;
+                const maxPortraitPeek = wHeight <= 540 ? Math.min(220, wHeight * 0.50) : wHeight * 0.65;
+                peekContentHeight = Math.min(Math.max(measuredH, 200) + handleHeight + 6, maxPortraitPeek);
             }
             
             // Cap at 85% of viewport
@@ -1992,15 +2248,28 @@
         }
 
         function updateFabPosition(translateY) {
-            const sheetTopDistanceFromBottom = sheetHeight - translateY;
+            if (isLandscapeCompactMode()) {
+                document.documentElement.style.setProperty('--driver-sheet-visible', '0px');
+                fab.style.bottom = '';
+                return;
+            }
+            const sheetTopDistanceFromBottom = Math.max(0, sheetHeight - translateY);
+            document.documentElement.style.setProperty('--driver-sheet-visible', sheetTopDistanceFromBottom + 'px');
             const navbarEl = document.getElementById('navbar');
             const navbarBottom = navbarEl ? (navbarEl.getBoundingClientRect().bottom + 12) : 80;
-            const desiredBottom = sheetTopDistanceFromBottom + 16;
-            const maxBottom = window.innerHeight - navbarBottom - 56 - 12;
-            fab.style.bottom = Math.min(desiredBottom, maxBottom) + 'px';
+            const desiredBottom = sheetTopDistanceFromBottom + 26;
+            const maxBottom = window.innerHeight - navbarBottom - 56 - 10;
+            fab.style.bottom = Math.max(24, Math.min(desiredBottom, maxBottom)) + 'px';
         }
 
         function snapSheet(y, animate = true) {
+            if (isLandscapeCompactMode()) {
+                sheet.style.transform = '';
+                updateFabPosition(0);
+                if (stopList) stopList.style.overflowY = 'auto';
+                if (map && map.dragging) map.dragging.enable();
+                return;
+            }
             if (y > snapPoints.peek) y = snapPoints.peek;
             if (y < snapPoints.full) y = snapPoints.full;
             
@@ -2019,6 +2288,9 @@
             } else {
                 if (map && map.dragging) map.dragging.enable();
                 stopList.style.overflowY = 'hidden';
+            }
+            if (map && typeof map.invalidateSize === 'function') {
+                setTimeout(() => { try { map.invalidateSize(); } catch(e){} }, 120);
             }
         }
 
@@ -2119,13 +2391,18 @@
         window.addEventListener('resize', () => setTimeout(calculateSnapPoints, 100));
         window.addEventListener('orientationchange', () => setTimeout(calculateSnapPoints, 200));
 
-        async function initApp() {
+        async function initApp(options) {
+            options = options || {};
             const urlParams = new URLSearchParams(window.location.search);
             let adminToken = urlParams.get('admin_token');
             if (!adminToken) {
                 if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
-                    const savedAdmin = await window.Capacitor.Plugins.Preferences.get({ key: 'admin_token' });
-                    adminToken = savedAdmin ? savedAdmin.value : null;
+                    try {
+                        const savedAdmin = await window.Capacitor.Plugins.Preferences.get({ key: 'admin_token' });
+                        adminToken = savedAdmin ? savedAdmin.value : null;
+                    } catch(e) {
+                        adminToken = localStorage.getItem('admin_token');
+                    }
                 } else {
                     adminToken = localStorage.getItem('admin_token');
                 }
@@ -2141,8 +2418,12 @@
             if (!token) {
                 // Try recovery from storage
                 if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
-                    const saved = await window.Capacitor.Plugins.Preferences.get({ key: 'driver_token' });
-                    token = (saved && saved.value) ? saved.value : null;
+                    try {
+                        const saved = await window.Capacitor.Plugins.Preferences.get({ key: 'driver_token' });
+                        token = (saved && saved.value) ? saved.value : null;
+                    } catch(e) {
+                        token = localStorage.getItem('driver_token');
+                    }
                 } else {
                     token = localStorage.getItem('driver_token');
                 }
@@ -2153,16 +2434,20 @@
                 return;
             }
 
+            // Show immediate non-blank loading state while resolving driver session
+            showDriverLoadingCard("Loading driver profile & route...");
+
             try {
                 let backendUrl = getBackendUrl();
-                let res = await fetch(backendUrl + '/api/resolve_token?token=' + encodeURIComponent(token));
+                let res = await fetch(backendUrl + '/api/resolve_token?token=' + encodeURIComponent(token), {
+                    headers: { 'X-Driver-Token': token }
+                });
                 if (!res.ok) {
                     if (res.status === 401 || res.status === 403 || res.status === 404) {
                         if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
                             await window.Capacitor.Plugins.Preferences.remove({ key: 'driver_token' }).catch(e=>{});
-                        } else {
-                            localStorage.removeItem('driver_token');
                         }
+                        try { localStorage.removeItem('driver_token'); } catch(e){}
                         document.getElementById('login-overlay').style.display = 'flex';
                         let loginErr = document.getElementById('login-error');
                         if (loginErr) {
@@ -2171,20 +2456,20 @@
                         }
                         return;
                     }
-                    throw new Error("Token resolution failed with status " + res.status);
+                    throw new Error("Unable to load driver session (HTTP " + res.status + "). Please try again.");
                 }
                 let data = await res.json();
                 if (data.error) throw new Error(data.error);
 
                 if (data.is_admin || data.role === 'ADMIN') {
                     if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
-                        await window.Capacitor.Plugins.Preferences.set({ key: 'admin_token', value: token });
+                        await window.Capacitor.Plugins.Preferences.set({ key: 'admin_token', value: token }).catch(()=>{});
                         await window.Capacitor.Plugins.Preferences.remove({ key: 'driver_token' }).catch(e=>{});
                     } else {
                         localStorage.setItem('admin_token', token);
                         localStorage.removeItem('driver_token');
                     }
-                    showAdminView(token);
+                    await showAdminView(token, '/dashboard');
                     return;
                 }
                 
@@ -2192,7 +2477,7 @@
                 if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
                     window.Capacitor.Plugins.Preferences.set({ key: 'driver_token', value: token }).catch(e=>{});
                 } else {
-                    localStorage.setItem('driver_token', token);
+                    try { localStorage.setItem('driver_token', token); } catch(e){}
                 }
                 
                 truckId = data.truck_id ? String(data.truck_id) : '';
@@ -2204,61 +2489,79 @@
                 window.hasAssignedRoute = Boolean(data.has_assigned_route);
                 document.getElementById('login-overlay').style.display = 'none';
                 document.getElementById('truck-title').innerText = truckId ? ("Truck " + truckId) : "Driver Dashboard";
+                ensureDriverContainersVisible();
 
-                // Secure Firebase Custom Token authentication
-                if (data.firebase_custom_token) {
+                // Initialize map & UI immediately without blocking on Firebase Auth CDN/network
+                try { initMap(); } catch(e) { console.warn("initMap error:", e); }
+
+                if (data.firebase_custom_token && typeof firebase !== 'undefined' && firebase.auth) {
                     try {
-                        let cred = await firebase.auth().signInWithCustomToken(data.firebase_custom_token);
-                        window.currentToken = await cred.user.getIdToken();
-                        console.log("[FIREBASE] Authenticated with verified server-side claims for Truck " + truckId);
+                        let cred = await Promise.race([
+                            firebase.auth().signInWithCustomToken(data.firebase_custom_token),
+                            new Promise((_, rej) => setTimeout(() => rej(new Error('Firebase auth timeout')), 2500))
+                        ]);
+                        if (cred && cred.user) {
+                            window.currentToken = await cred.user.getIdToken();
+                            console.log("[FIREBASE] Authenticated with verified server-side claims for Truck " + truckId);
+                        }
                     } catch(fbAuthErr) {
-                        console.warn("[FIREBASE] Custom token auth warning:", fbAuthErr);
+                        console.warn("[FIREBASE] Custom token auth warning (continuing with SQL route sync):", fbAuthErr);
                     }
                 }
                 
                 // If backend confirms no route assigned, immediately show clean standby state
                 if (!truckId || !data.has_assigned_route) {
                     showNoRouteAssigned();
+                } else {
+                    showDriverLoadingCard("Loading stops for Truck " + truckId + "...");
                 }
                 
                 // Periodically check if route or token status changed (every 12s)
-                setInterval(async () => {
-                    try {
-                        let backendUrl = getBackendUrl();
-                        let res = await fetch(backendUrl + '/api/resolve_token?token=' + encodeURIComponent(token));
-                        if (res.status === 401 || res.status === 403) {
-                            console.warn("Token became invalid. Forcing logout.");
-                            window.driverLogout();
-                            return;
-                        }
-                        if (res.ok) {
-                            let fresh = await res.json();
-                            let prevAssigned = window.hasAssignedRoute;
-                            window.hasAssignedRoute = Boolean(fresh.has_assigned_route);
-                            if (!fresh.has_assigned_route) {
-                                showNoRouteAssigned();
-                            } else if (!prevAssigned && fresh.has_assigned_route) {
-                                // Route was just assigned by dispatch! Refresh
-                                window.location.reload();
+                if (!window._driverPollInterval) {
+                    window._driverPollInterval = setInterval(async () => {
+                        try {
+                            let backendUrl = getBackendUrl();
+                            let res = await fetch(backendUrl + '/api/resolve_token?token=' + encodeURIComponent(token), {
+                                headers: { 'X-Driver-Token': token }
+                            });
+                            if (res.status === 401 || res.status === 403) {
+                                console.warn("Token became invalid. Forcing logout.");
+                                window.driverLogout();
+                                return;
                             }
+                            if (res.ok) {
+                                let fresh = await res.json();
+                                let prevAssigned = window.hasAssignedRoute;
+                                window.hasAssignedRoute = Boolean(fresh.has_assigned_route);
+                                if (!fresh.has_assigned_route) {
+                                    showNoRouteAssigned();
+                                } else if (!prevAssigned && fresh.has_assigned_route) {
+                                    loadDriverRouteFromBackendFallback();
+                                }
+                            }
+                        } catch(e) {
+                            // ignore network errors
                         }
-                    } catch(e) {
-                        // ignore network errors
-                    }
-                }, 12000);
+                    }, 12000);
+                }
 
                 // Start normal app logic safely isolated
-                try { initMap(); } catch(e) { console.warn("initMap error:", e); }
+                if (truckId && data.has_assigned_route) {
+                    try { init(); } catch(e) { console.warn("init error:", e); loadDriverRouteFromBackendFallback(); }
+                } else if (truckId) {
+                    try { startGpsPolling(); } catch(e) { console.warn("startGpsPolling error:", e); }
+                }
                 if (truckId) {
-                    try { init(); } catch(e) { console.warn("init error:", e); }
                     try { initDriverMessaging(truckId); } catch(e) { console.warn("initDriverMessaging error:", e); }
                 }
                 try { checkAndPromptOverlayPermission(); } catch(e) { console.warn("checkAndPromptOverlayPermission error:", e); }
             } catch (err) {
                 console.error("initApp error:", err);
+                const loginEl = document.getElementById('login-overlay');
+                if (loginEl) loginEl.style.display = 'flex';
                 let loginErr = document.getElementById('login-error');
                 if (loginErr) {
-                    loginErr.innerText = err.message || "Connection issue. Standing by...";
+                    loginErr.innerText = err.message || "Unable to load driver dashboard. Please check your connection and try again.";
                     loginErr.style.display = 'block';
                 }
             }
@@ -2628,32 +2931,46 @@
                 }
                 window.isTrackingActive = false;
 
-                // 2. Stop native Android background service if present
+                // 2. Stop native Android background service & poll timers if present
+                if (window._driverPollInterval) {
+                    clearInterval(window._driverPollInterval);
+                    window._driverPollInterval = null;
+                }
                 if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BackgroundLocation) {
-                    await window.Capacitor.Plugins.BackgroundLocation.stop().catch(e=>{});
+                    await Promise.race([
+                        window.Capacitor.Plugins.BackgroundLocation.stop().catch(e=>{}),
+                        new Promise(resolve => setTimeout(resolve, 1000))
+                    ]);
                 }
 
-                // 3. Mark offline in Firebase immediately and clear live coordinates
-                let effectiveTruckId = (window.currentTruckId || truckId || '').toString();
-                let effectiveDriverId = (window.currentDriverId || driverId || effectiveTruckId || '').toString();
+                // 3. Mark offline in Firebase immediately (bounded so offline networks never hang logout)
+                if (typeof db !== 'undefined' && db && typeof firebase !== 'undefined' && firebase.database) {
+                    let effectiveTruckId = (window.currentTruckId || truckId || '').toString();
+                    let effectiveDriverId = (window.currentDriverId || driverId || effectiveTruckId || '').toString();
 
-                const offlinePayload = {
-                    status: 'offline',
-                    currentLat: null,
-                    currentLng: null,
-                    speed: 0,
-                    heading: 0,
-                    lastUpdated: firebase.database.ServerValue.TIMESTAMP
-                };
+                    const offlinePayload = {
+                        status: 'offline',
+                        currentLat: null,
+                        currentLng: null,
+                        speed: 0,
+                        heading: 0,
+                        lastUpdated: firebase.database.ServerValue.TIMESTAMP
+                    };
 
-                let promises = [];
-                if (effectiveTruckId) {
-                    promises.push(db.ref(`trucks/${effectiveTruckId}`).update(offlinePayload).catch(e=>{}));
+                    let promises = [];
+                    if (effectiveTruckId) {
+                        promises.push(db.ref(`trucks/${effectiveTruckId}`).update(offlinePayload).catch(e=>{}));
+                    }
+                    if (effectiveDriverId) {
+                        promises.push(db.ref(`driver_locations/${effectiveDriverId}`).update(offlinePayload).catch(e=>{}));
+                    }
+                    if (promises.length > 0) {
+                        await Promise.race([
+                            Promise.all(promises),
+                            new Promise(resolve => setTimeout(resolve, 1500))
+                        ]);
+                    }
                 }
-                if (effectiveDriverId) {
-                    promises.push(db.ref(`driver_locations/${effectiveDriverId}`).update(offlinePayload).catch(e=>{}));
-                }
-                await Promise.all(promises);
             } catch(e) {
                 console.warn("[LOGOUT] Cleanup error:", e);
             }
