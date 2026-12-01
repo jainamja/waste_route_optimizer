@@ -199,7 +199,12 @@
     <script>
         if (window.self !== window.top) {
             try {
-                window.parent.postMessage({ type: 'ADMIN_LOGOUT' }, '*');
+                var params = new URLSearchParams(window.location.search);
+                if (params.get('logged_out') === '1' || params.get('logout') === '1') {
+                    window.parent.postMessage({ type: 'ADMIN_LOGOUT', explicit: true }, '*');
+                } else {
+                    window.parent.postMessage({ type: 'ADMIN_AUTH_REQUIRED' }, '*');
+                }
             } catch(e) {}
         }
 

@@ -192,10 +192,11 @@ else:
     else:
         app.logger.info("Generated ephemeral cryptographic SECRET_KEY for environment.")
 
+_is_secure_cookie_env = bool(os.environ.get('RENDER') or os.environ.get('DATABASE_URL'))
 app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
-    SESSION_COOKIE_SECURE=bool(os.environ.get('RENDER') or os.environ.get('DATABASE_URL')),
-    SESSION_COOKIE_SAMESITE='Lax'
+    SESSION_COOKIE_SECURE=_is_secure_cookie_env,
+    SESSION_COOKIE_SAMESITE='None' if _is_secure_cookie_env else 'Lax'
 )
 
 def get_csrf_token():
@@ -245,7 +246,7 @@ def add_security_headers(response):
     response.headers['X-XSS-Protection'] = '1; mode=block'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
     response.headers['Content-Security-Policy'] = (
-        "frame-ancestors 'self' capacitor://localhost http://localhost https://waste-route-optimizer-190z.onrender.com;"
+        "frame-ancestors 'self' https://localhost capacitor://localhost http://localhost https://waste-route-optimizer-190z.onrender.com;"
     )
     if request.path in ('/', '/admin', '/dashboard', '/routes', '/live', '/generate', '/driver', '/master-customers', '/saved-templates') or request.path.startswith('/api/'):
         response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
@@ -258,8 +259,8 @@ def add_security_headers(response):
             'XSRF-TOKEN',
             _sess['csrf_token'],
             httponly=False,
-            secure=bool(os.environ.get('RENDER') or os.environ.get('DATABASE_URL')),
-            samesite='Lax',
+            secure=_is_secure_cookie_env,
+            samesite='None' if _is_secure_cookie_env else 'Lax',
             path='/'
         )
     return response
@@ -1675,7 +1676,8 @@ def generate_auth_token(user):
         'user_id': user.id,
         'username': user.username,
         'role': user.role,
-        'fp': get_token_fingerprint(user)
+        'fp': get_token_fingerprint(user),
+        'av': getattr(user, 'auth_version', 1)
     })
 
 def verify_auth_token(token_str, max_age=86400):
@@ -1707,17 +1709,77 @@ def verify_auth_token(token_str, max_age=86400):
         
         # Fresh query from database - never rely on stale token payload
         user = db.session.get(User, int(uid))
-        if not user:
+        if not user or not getattr(user, 'is_active', True):
             return None
 
-        # Check session fingerprint: if password changed, token is revoked
+        # Check session fingerprint and auth_version: password change or Force Logout revokes tokens
         if data.get('fp') != get_token_fingerprint(user):
+            return None
+        if data.get('av') is not None and data.get('av') != getattr(user, 'auth_version', 1):
             return None
 
         # Verify current server-side role matches token claim
         if user.role != data.get('role'):
             return None
 
+        return user
+    except (BadSignature, SignatureExpired):
+        return None
+    except Exception:
+        return None
+
+import threading as _threading
+import time as _time
+
+_USED_HANDOFF_NONCES = {}
+_HANDOFF_LOCK = _threading.Lock()
+
+def generate_handoff_code(user):
+    """
+    Generate a short-lived, single-use signed handoff code (90s TTL) for transitioning
+    authenticated mobile admin identity into the embedded dashboard without placing
+    long-lived tokens in URL query parameters.
+    """
+    s = URLSafeTimedSerializer(app.secret_key, salt='tt-iframe-handoff-v1')
+    return s.dumps({
+        'user_id': user.id,
+        'role': user.role,
+        'fp': get_token_fingerprint(user),
+        'av': getattr(user, 'auth_version', 1),
+        'jti': _secrets.token_hex(16)
+    })
+
+def verify_handoff_code(code_str, max_age=90, consume=True):
+    """Verify a short-lived, single-use iframe handoff code against live user state."""
+    if not code_str:
+        return None
+    code_str = str(code_str).strip()
+    if code_str.isdigit():
+        return None
+    s = URLSafeTimedSerializer(app.secret_key, salt='tt-iframe-handoff-v1')
+    try:
+        data = s.loads(code_str, max_age=max_age)
+        uid = data.get('user_id')
+        jti = data.get('jti')
+        if not uid or not jti:
+            return None
+        user = db.session.get(User, int(uid))
+        if not user or user.role != 'ADMIN' or not getattr(user, 'is_active', True):
+            return None
+        if data.get('fp') != get_token_fingerprint(user):
+            return None
+        if data.get('av') != getattr(user, 'auth_version', 1):
+            return None
+        if consume:
+            now = _time.time()
+            with _HANDOFF_LOCK:
+                # Prune expired nonces so memory stays bounded
+                expired_keys = [k for k, exp in _USED_HANDOFF_NONCES.items() if exp <= now]
+                for k in expired_keys:
+                    _USED_HANDOFF_NONCES.pop(k, None)
+                if jti in _USED_HANDOFF_NONCES:
+                    return None
+                _USED_HANDOFF_NONCES[jti] = now + max_age + 30
         return user
     except (BadSignature, SignatureExpired):
         return None
@@ -3016,9 +3078,26 @@ def get_authenticated_identity():
         token = auth_header[7:].strip()
     token = token or request.headers.get('X-Admin-Token') or request.headers.get('X-Driver-Token')
     
+    # Accept query parameter token only for designated mobile iframe page routes, strictly rejecting it on API endpoints and file downloads
+    IFRAME_PAGE_ROUTES = {
+        '/', '/admin', '/dashboard', '/routes', '/live_dashboard', '/live', '/driver',
+        '/generate', '/select-start-point', '/select_start_point',
+        '/master-customers', '/admin/customers', '/saved-templates', '/admin/templates'
+    }
+    if request.path in IFRAME_PAGE_ROUTES:
+        token = token or request.args.get('admin_token') or request.args.get('token')
+    
     if token:
         u = verify_auth_token(token)
         if u and getattr(u, 'is_active', True):
+            try:
+                if session.get('user_id') != u.id:
+                    session['user_id'] = u.id
+                    session['auth_version'] = getattr(u, 'auth_version', 1)
+                    if 'csrf_token' not in session:
+                        session['csrf_token'] = _secrets.token_hex(32)
+            except Exception:
+                pass
             return u
         return None
         
@@ -3847,6 +3926,12 @@ def driver_login():
     
     from werkzeug.security import check_password_hash
     user = User.query.filter(db.func.lower(User.username) == raw_username.lower()).first()
+    if not user and '@' in raw_username:
+        user = User.query.filter(
+            User.email.isnot(None),
+            User.email != '',
+            db.func.lower(User.email) == raw_username.lower()
+        ).first()
     if not user:
         user = User.query.filter_by(username=raw_username).first()
         
@@ -3863,6 +3948,12 @@ def driver_login():
         return jsonify({'error': 'Account has been deactivated. Please contact administrator.'}), 403
 
     clear_login_attempts(ip, identity=raw_username)
+    try:
+        import datetime as _dt
+        user.last_login = _dt.datetime.now(_dt.timezone.utc)
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
 
     auth_token = generate_auth_token(user)
     fb_custom_token = None
@@ -3937,21 +4028,45 @@ def admin_reset_password():
     db.session.commit()
     return jsonify({'success': True, 'username': user.username, 'message': 'Admin password updated successfully'})
 
+@app.route('/api/admin/handoff', methods=['POST'])
+@admin_required
+def api_admin_handoff():
+    """Exchange a verified admin auth header/session for a short-lived (90s), single-use iframe handoff code."""
+    admin_user = get_current_user()
+    if not admin_user or admin_user.role != 'ADMIN' or not getattr(admin_user, 'is_active', True):
+        return jsonify({'error': 'Unauthorized'}), 401
+    data = request.get_json(silent=True) or {}
+    next_url = str(data.get('next') or '/dashboard').strip()
+    if not next_url or not next_url.startswith('/') or next_url.startswith('//') or '\\' in next_url:
+        next_url = '/dashboard'
+    from urllib.parse import quote as _url_quote
+    handoff_code = generate_handoff_code(admin_user)
+    return jsonify({
+        'success': True,
+        'code': handoff_code,
+        'expires_in': 90,
+        'handoff_url': f"/api/admin_token_auth?code={_url_quote(handoff_code, safe='')}&next={_url_quote(next_url, safe='/')}"
+    })
+
 @app.route('/api/admin_token_auth')
 def admin_token_auth():
-    token = request.args.get('token')
+    handoff_code = request.args.get('code')
+    token = request.args.get('token') or request.args.get('admin_token')
     next_url = request.args.get('next', '/dashboard')
     if not next_url or not next_url.startswith('/') or next_url.startswith('//') or '\\' in next_url:
         next_url = '/dashboard'
-    if token:
+    admin_user = None
+    if handoff_code:
+        admin_user = verify_handoff_code(handoff_code, max_age=90, consume=True)
+    elif token:
         admin_user = verify_auth_token(token)
-        if admin_user and admin_user.role == 'ADMIN' and getattr(admin_user, 'is_active', True):
-            session.clear()
-            session['user_id'] = admin_user.id
-            session['auth_version'] = getattr(admin_user, 'auth_version', 1)
-            session['csrf_token'] = _secrets.token_hex(32)
-            return redirect(next_url)
-    return redirect(url_for('login'))
+    if admin_user and admin_user.role == 'ADMIN' and getattr(admin_user, 'is_active', True):
+        session.clear()
+        session['user_id'] = admin_user.id
+        session['auth_version'] = getattr(admin_user, 'auth_version', 1)
+        session['csrf_token'] = _secrets.token_hex(32)
+        return redirect(next_url)
+    return redirect(url_for('login', reason='session_expired'))
 
 @app.route('/api/app_user_info')
 def app_user_info():
@@ -5506,6 +5621,11 @@ def mark_completed(customer_id):
 @app.route('/api/resolve_token')
 def resolve_token():
     token = request.args.get('token')
+    if not token:
+        auth_header = request.headers.get('Authorization', '')
+        if auth_header.startswith('Bearer '):
+            token = auth_header[7:].strip()
+        token = token or request.headers.get('X-Driver-Token') or request.headers.get('X-Admin-Token')
     if not token:
         return jsonify({'error': 'Missing token'}), 400
         

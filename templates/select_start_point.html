@@ -398,14 +398,30 @@
 <script>
 (function() {
     try {
-        sessionStorage.removeItem('admin_token');
-        sessionStorage.removeItem('driver_token');
-        localStorage.removeItem('admin_token');
-        if (window.location.search && window.location.search.includes('admin_token=')) {
-            const cleanParams = new URLSearchParams(window.location.search);
-            cleanParams.delete('admin_token');
-            const newSearch = cleanParams.toString() ? ('?' + cleanParams.toString()) : '';
-            window.history.replaceState({}, document.title, window.location.pathname + newSearch + window.location.hash);
+        const p = new URLSearchParams(window.location.search);
+        let t = p.get('admin_token');
+        try { sessionStorage.removeItem('admin_token'); } catch(e){}
+        if (t) {
+            try {
+                p.delete('admin_token');
+                const cleanQ = p.toString() ? ('?' + p.toString()) : '';
+                window.history.replaceState({}, document.title, window.location.pathname + cleanQ + window.location.hash);
+            } catch(e){}
+        }
+        window.currentAdminToken = t || null;
+
+        if (window.self !== window.top) {
+            window.addEventListener('message', function(event) {
+                try {
+                    const allowedOrigins = ['https://localhost', 'http://localhost', 'capacitor://localhost', window.location.origin];
+                    if (!allowedOrigins.includes(event.origin)) return;
+                    if (event.data && event.data.type === 'ADMIN_TOKEN_SYNC' && event.data.token) {
+                        t = event.data.token;
+                        window.currentAdminToken = t;
+                    }
+                } catch(e) {}
+            });
+            try { window.parent.postMessage({ type: 'ADMIN_REQUEST_TOKEN' }, '*'); } catch(e){}
         }
 
         function getCookie(name) {
@@ -449,6 +465,17 @@
         const origFetch = window.fetch;
         window.fetch = async function(url, opts) {
             opts = opts || {};
+            opts.headers = opts.headers || {};
+            const activeAdminToken = window.currentAdminToken || t;
+            if (activeAdminToken && typeof url === 'string' && (url.startsWith('/') || url.includes(window.location.origin))) {
+                if (opts.headers instanceof Headers) {
+                    if (!opts.headers.has('X-Admin-Token')) opts.headers.append('X-Admin-Token', activeAdminToken);
+                } else if (Array.isArray(opts.headers)) {
+                    opts.headers.push(['X-Admin-Token', activeAdminToken]);
+                } else {
+                    opts.headers['X-Admin-Token'] = activeAdminToken;
+                }
+            }
             const method = (opts.method || 'GET').toUpperCase();
             if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(method)) {
                 opts.headers = opts.headers || {};
@@ -496,6 +523,10 @@
                 } catch(e) {}
             }
 
+            if (response.status === 401 && window.self !== window.top && typeof url === 'string' && !url.includes('/login')) {
+                try { window.parent.postMessage({ type: 'ADMIN_AUTH_REQUIRED' }, '*'); } catch(e) {}
+            }
+
             return response;
         };
     } catch(e) {}
@@ -538,6 +569,7 @@
             </button>
         </div>
         <form id="setupForm" action="/upload" method="post" enctype="multipart/form-data" style="display: flex; flex-direction: column; height: 100%;">
+            <input type="hidden" name="csrf_token" id="setup-csrf-token" value="{{ csrf_token() }}">
             
             <div class="progress-rail">
                 <div class="rail-step active" id="rail-1">
@@ -946,6 +978,11 @@
             
             document.getElementById("start_coords_json").value = JSON.stringify(startCoords);
             document.getElementById("end_coords_json").value = JSON.stringify(endCoords);
+            var csrfEl = document.getElementById("setup-csrf-token");
+            if (csrfEl && typeof window.getCsrfToken === 'function') {
+                var tok = window.getCsrfToken();
+                if (tok) csrfEl.value = tok;
+            }
             
             btnSubmit.innerHTML = "Optimizing routes... <i class='fa-solid fa-circle-notch fa-spin'></i>";
             btnSubmit.disabled = true;

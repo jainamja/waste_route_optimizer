@@ -20,6 +20,21 @@
     <script src="https://www.gstatic.com/firebasejs/10.9.0/firebase-database-compat.js"></script>
     
     <script>
+        // Defensive Firebase shim to protect all driver & telemetry functions if CDN is slow or offline
+        if (typeof window.firebase === 'undefined') {
+            window.firebase = {
+                database: Object.assign(function() { return (typeof db !== 'undefined' ? db : null); }, {
+                    ServerValue: { TIMESTAMP: { '.sv': 'timestamp' } }
+                }),
+                auth: function() {
+                    return {
+                        currentUser: null,
+                        signInWithCustomToken: function() { return Promise.resolve({ user: { getIdToken: () => Promise.resolve('mock-token') } }); },
+                        onIdTokenChanged: function(cb) {}
+                    };
+                }
+            };
+        }
     (function () {
         'use strict';
         function getSavedTheme() {
@@ -71,6 +86,7 @@
             background: #ffffff; z-index: 99999; display: flex;
             justify-content: center; align-items: center;
             transition: opacity 0.4s ease-out;
+            pointer-events: none;
         }
         .splash-logo {
             width: 140px; height: 140px; object-fit: contain;
@@ -395,6 +411,27 @@
     <div id="splash-screen">
         <img src="/static/logo.jpg" class="splash-logo" alt="TrashTrekyx">
     </div>
+    <script>
+    (function() {
+        function dismissSplash() {
+            var s = document.getElementById('splash-screen');
+            if (s) {
+                s.style.pointerEvents = 'none';
+                s.style.opacity = '0';
+                setTimeout(function() {
+                    try { if (s && s.parentNode) s.parentNode.removeChild(s); } catch(e){}
+                }, 400);
+            }
+        }
+        if (document.readyState === 'complete' || document.readyState === 'interactive') {
+            setTimeout(dismissSplash, 600);
+        } else {
+            window.addEventListener('DOMContentLoaded', function() { setTimeout(dismissSplash, 600); });
+            window.addEventListener('load', function() { setTimeout(dismissSplash, 600); });
+        }
+        setTimeout(dismissSplash, 1200);
+    })();
+    </script>
 
     <!-- Login Overlay -->
     <div id="login-overlay">
@@ -405,7 +442,7 @@
             <input type="text" id="username" placeholder="Mobile Number or Admin Username" autocomplete="username" inputmode="text" autocapitalize="none" autocorrect="off" spellcheck="false">
             <input type="password" id="password" placeholder="Password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false">
             <div id="login-error" style="color:var(--red);font-size:13px;margin-bottom:12px;text-align:center;display:none;font-weight:600;"></div>
-            <button id="login-btn" onclick="handleDriverLogin()">Sign In</button>
+            <button id="login-btn" type="button" style="cursor:pointer; pointer-events:auto; position:relative; z-index:10001;">Sign In</button>
         </div>
     </div>
 
@@ -559,6 +596,127 @@
     </div>
 
     <script>
+        function getBackendUrl() {
+            if (window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()) {
+                return 'https://waste-route-optimizer-190z.onrender.com';
+            }
+            const h = window.location.hostname || '';
+            const o = window.location.origin || '';
+            const p = window.location.protocol || '';
+            if (h === 'localhost' || h === '127.0.0.1' || o.includes('capacitor://') || o.includes('localhost') || p === 'file:' || o === 'null' || !o) {
+                return 'https://waste-route-optimizer-190z.onrender.com';
+            }
+            return o;
+        }
+
+        window._loginInFlight = false;
+        window.handleDriverLogin = async function() {
+            if (window._loginInFlight) return;
+            const u = (document.getElementById('username').value || '').trim();
+            const p = document.getElementById('password').value;
+            const btn = document.getElementById('login-btn');
+            const err = document.getElementById('login-error');
+            
+            if(!u || !p) { err.innerText = "Please enter both username/mobile and password"; err.style.display = "block"; return; }
+            window._loginInFlight = true;
+            btn.disabled = true;
+            btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin"></i>';
+            err.style.display = 'none';
+            
+            try {
+                let backendUrl = getBackendUrl();
+                let res = await fetch(backendUrl + '/api/driver_login', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({username: u, password: p})
+                });
+                let rawText = await res.text();
+                let data = {};
+                try {
+                    data = rawText ? JSON.parse(rawText) : {};
+                } catch (parseErr) {
+                    throw new Error(res.ok ? 'Invalid server response' : ('Server returned HTTP ' + res.status));
+                }
+                
+                if(res.ok && data.success) {
+                    if (data.firebase_custom_token && typeof firebase !== 'undefined' && firebase.auth) {
+                        try {
+                            let cred = await firebase.auth().signInWithCustomToken(data.firebase_custom_token);
+                            window.currentToken = await cred.user.getIdToken();
+                            console.log("[FIREBASE] Signed in with custom token from login");
+                        } catch(fbAuthErr) {
+                            console.warn("[FIREBASE] Login custom token auth warning:", fbAuthErr);
+                        }
+                    }
+                    if (data.role === 'ADMIN') {
+                        window._adminHandoffRecoveryCount = 0;
+                        if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
+                            await window.Capacitor.Plugins.Preferences.remove({ key: 'driver_token' });
+                            await window.Capacitor.Plugins.Preferences.set({ key: 'admin_token', value: data.token });
+                        } else {
+                            localStorage.removeItem('driver_token');
+                            localStorage.setItem('admin_token', data.token);
+                        }
+                        btn.innerText = 'Sign In';
+                        const loginEl = document.getElementById('login-overlay');
+                        if (loginEl) loginEl.style.display = 'none';
+                        await showAdminView(data.token, '/dashboard');
+                    } else {
+                        if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
+                            await window.Capacitor.Plugins.Preferences.remove({ key: 'admin_token' });
+                            await window.Capacitor.Plugins.Preferences.set({ key: 'driver_token', value: data.token });
+                        } else {
+                            localStorage.removeItem('admin_token');
+                            localStorage.setItem('driver_token', data.token);
+                        }
+                        const loginEl = document.getElementById('login-overlay');
+                        if (loginEl) loginEl.style.display = 'none';
+                        initApp();
+                    }
+                } else {
+                    err.innerText = data.error || 'Invalid credentials';
+                    err.style.display = 'block';
+                    btn.innerText = 'Sign In';
+                }
+            } catch (e) {
+                err.innerText = 'Network Error: ' + (e.message || 'Please check connection');
+                err.style.display = 'block';
+                btn.innerText = 'Sign In';
+            } finally {
+                window._loginInFlight = false;
+                if (btn) btn.disabled = false;
+            }
+        };
+
+        function setupLoginListeners() {
+            const btn = document.getElementById('login-btn');
+            if (btn && !btn._bound) {
+                btn._bound = true;
+                btn.addEventListener('click', function(e) {
+                    e.preventDefault();
+                    window.handleDriverLogin();
+                });
+            }
+            const uInput = document.getElementById('username');
+            const pInput = document.getElementById('password');
+            [uInput, pInput].forEach(function(inp) {
+                if (inp && !inp._bound) {
+                    inp._bound = true;
+                    inp.addEventListener('keydown', function(e) {
+                        if (e.key === 'Enter') {
+                            e.preventDefault();
+                            window.handleDriverLogin();
+                        }
+                    });
+                }
+            });
+        }
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', setupLoginListeners);
+        } else {
+            setupLoginListeners();
+        }
+
         const firebaseConfig = {
             apiKey: "AIzaSyAhLnjh0gRa2pf29G90zr-6AMcjLjbQpPg",
             authDomain: "wasteroutelive.firebaseapp.com",
@@ -569,8 +727,31 @@
             appId: "1:141692937729:web:66398f74c16562c5d58200",
             measurementId: "G-VGBBVXB6PW"
         };
-        firebase.initializeApp(firebaseConfig);
-        const db = firebase.database();
+        let db = null;
+        try {
+            if (typeof firebase !== 'undefined' && firebase.initializeApp) {
+                firebase.initializeApp(firebaseConfig);
+                db = firebase.database();
+            } else {
+                console.warn("[FIREBASE] SDK not yet loaded or offline.");
+            }
+        } catch(fbErr) {
+            console.warn("[FIREBASE] Init warning:", fbErr);
+        }
+        if (!db) {
+            const noopRef = {
+                set: () => Promise.resolve(),
+                update: () => Promise.resolve(),
+                push: () => Promise.resolve(),
+                on: () => {},
+                off: () => {},
+                once: () => Promise.resolve({ val: () => null }),
+                child: function() { return this; },
+                onDisconnect: function() { return this; },
+                cancel: () => Promise.resolve()
+            };
+            db = { ref: () => noopRef };
+        }
 
         // Capacitor Native App Link Interceptor
         if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App) {
@@ -587,15 +768,17 @@
             });
         }
         
-        // Web fallback Deep Link Banner
+        // Web fallback Deep Link Banner (safe non-intrusive notification)
         if (!window.Capacitor && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
-            window.location.replace("wasteroute://driver" + window.location.search);
             setTimeout(() => {
-                let banner = document.createElement('div');
-                banner.style.cssText = 'position:fixed; top:0; left:0; right:0; background:var(--primary); color:white; padding:12px; text-align:center; z-index:9999; font-weight:bold;';
-                banner.innerHTML = `<a href="wasteroute://driver${window.location.search}" style="color:white; text-decoration:none;">📱 Open in App</a>`;
-                document.body.appendChild(banner);
-            }, 500);
+                if (!document.getElementById('web-app-banner')) {
+                    let banner = document.createElement('div');
+                    banner.id = 'web-app-banner';
+                    banner.style.cssText = 'position:fixed; top:0; left:0; right:0; background:var(--primary); color:white; padding:12px; text-align:center; z-index:9999; font-weight:bold;';
+                    banner.innerHTML = `<a href="wasteroute://driver${window.location.search}" style="color:white; text-decoration:none;">📱 Open in App</a>`;
+                    document.body.appendChild(banner);
+                }
+            }, 1000);
         }
 
         let truckId = null;
@@ -608,32 +791,40 @@
 
         // Setup Leaflet
         function initMap() {
+            const mapContainer = document.getElementById('map');
+            if (mapContainer && mapContainer._leaflet_id) {
+                mapContainer._leaflet_id = null;
+            }
             if (map) {
-                map.remove();
+                try { map.remove(); } catch(e){}
                 map = null;
             }
-            map = L.map("map", { zoomControl: false }).setView([23.0225, 72.5714], 12);
-            L.tileLayer("https://{s}.google.com/vt/lyrs=m&hl=en&x={x}&y={y}&z={z}", {
-                maxZoom: 20, 
-                subdomains:["mt0","mt1","mt2","mt3"],
-                attribution: 'Map data &copy; Google'
-            }).addTo(map);
-            setTimeout(() => { if (map) map.invalidateSize(); }, 100);
+            try {
+                map = L.map("map", { zoomControl: false }).setView([23.0225, 72.5714], 12);
+                L.tileLayer("https://{s}.google.com/vt/lyrs=m&hl=en&x={x}&y={y}&z={z}", {
+                    maxZoom: 20, 
+                    subdomains:["mt0","mt1","mt2","mt3"],
+                    attribution: 'Map data &copy; Google'
+                }).addTo(map);
+                setTimeout(() => { if (map) map.invalidateSize(); }, 100);
+            } catch(e) {
+                console.warn("initMap warning:", e);
+            }
         }
 
         window.showNoRouteAssigned = function() {
             stops = [];
             currentIndex = 0;
             
-            // 1. Clear Map Route, Cluster, and Markers
-            if (routeLine) { 
+            // 1. Clear Map Route, Cluster, and Markers safely
+            if (routeLine && map) { 
                 try { map.removeLayer(routeLine); } catch(e){}
                 routeLine = null; 
             }
             if (markerCluster) { 
                 try { markerCluster.clearLayers(); } catch(e){}
             }
-            if (routeMarkers && routeMarkers.length > 0) {
+            if (routeMarkers && routeMarkers.length > 0 && map) {
                 routeMarkers.forEach(m => { try { map.removeLayer(m); } catch(e){} });
                 routeMarkers = [];
             }
@@ -641,6 +832,8 @@
             // 2. Hide Sheet / Show Clean Standby UI
             let container = document.getElementById('current-stop-container');
             if (container) {
+                let displayTarget = truckId ? `Truck ${truckId}` : (window.currentDriverName || 'your account');
+                let displayDetail = truckId ? `Dispatch has not assigned an active route to <b>Truck ${truckId}</b> yet.` : `Dispatch has not assigned a truck or route to your account yet.`;
                 container.innerHTML = `
                     <div style="text-align:center; padding:32px 20px;">
                         <div style="width:64px; height:64px; border-radius:50%; background:#f1f5f9; display:inline-flex; align-items:center; justify-content:center; margin-bottom:16px;">
@@ -648,7 +841,7 @@
                         </div>
                         <h3 style="margin:0 0 8px 0; font-size:18px; font-weight:800; color:var(--text-main);">No Route Assigned</h3>
                         <p style="color:var(--text-muted); margin:0 0 16px 0; font-size:14px; line-height:1.5;">
-                            Dispatch has not assigned an active route to <b>Truck ${truckId || ''}</b> yet.
+                            ${displayDetail}
                         </p>
                         <div style="display:inline-flex; align-items:center; gap:8px; padding:6px 14px; background:#eff6ff; color:#2563eb; border-radius:20px; font-size:13px; font-weight:600;">
                             <i class="fa-solid fa-arrows-rotate fa-spin"></i> Standing by for Dispatch...
@@ -674,7 +867,7 @@
                     window.location.reload();
                     return;
                 }
-                let backendUrl = window.location.origin.includes('localhost') || window.location.origin.includes('capacitor://') ? 'https://waste-route-optimizer-190z.onrender.com' : window.location.origin;
+                let backendUrl = getBackendUrl();
                 let res = await fetch(backendUrl + '/api/resolve_token?token=' + encodeURIComponent(token));
                 if (!res.ok) { window.location.reload(); return; }
                 let data = await res.json();
@@ -1277,7 +1470,7 @@
 
             // 5. Notify backend to clear assigned template
             try {
-                let backendUrl = window.location.origin.includes('localhost') || window.location.origin.includes('capacitor://') ? 'https://waste-route-optimizer-190z.onrender.com' : window.location.origin;
+                let backendUrl = getBackendUrl();
                 fetch(backendUrl + '/api/driver_finish_route', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
@@ -1313,9 +1506,7 @@
 
             // 4. Secondary Direct Path: REST POST directly to server backend with keepalive
             try {
-                let backendUrl = (window.location.origin.includes('localhost') || window.location.origin.includes('capacitor://'))
-                    ? 'https://waste-route-optimizer-190z.onrender.com'
-                    : window.location.origin;
+                let backendUrl = getBackendUrl();
                 fetch(backendUrl + '/api/mark_stop_status', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -1448,16 +1639,34 @@
         window.startBackgroundTracking = async function() {
             if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BackgroundLocation) {
                 try {
+                    let effectiveDriverId = (driverId || truckId || '').toString().trim();
+                    let effectiveTruckId = (truckId || driverId || '').toString().trim();
+                    if (!effectiveDriverId && !effectiveTruckId) {
+                        console.warn("[BACKGROUND] Skipping background tracking start: driver/truck not assigned");
+                        return;
+                    }
                     if (window.Capacitor.Plugins.Geolocation) {
-                        await window.Capacitor.Plugins.Geolocation.requestPermissions().catch(e=>{});
+                        try {
+                            let perm = await window.Capacitor.Plugins.Geolocation.checkPermissions();
+                            let granted = perm && (perm.location === 'granted' || perm.coarseLocation === 'granted');
+                            if (!granted) {
+                                await window.Capacitor.Plugins.Geolocation.requestPermissions({ permissions: ['location'] }).catch(e=>{});
+                            }
+                        } catch(permErr) {
+                            await window.Capacitor.Plugins.Geolocation.requestPermissions().catch(e=>{});
+                        }
                     }
                     let token = window.currentToken || '';
-                    if (!token && firebase.auth().currentUser) {
+                    if (!token && firebase.auth && firebase.auth().currentUser) {
                         try { token = await firebase.auth().currentUser.getIdToken(); } catch(e){}
                     }
-                    let effectiveDriverId = (driverId || truckId || '').toString();
-                    let effectiveTruckId = (truckId || driverId || '').toString();
                     let effectiveFlaskToken = (window.currentDriverToken || localStorage.getItem('driver_token') || '').toString();
+                    if (!effectiveFlaskToken && window.Capacitor.Plugins.Preferences) {
+                        try {
+                            const saved = await window.Capacitor.Plugins.Preferences.get({ key: 'driver_token' });
+                            if (saved && saved.value) effectiveFlaskToken = saved.value;
+                        } catch(e){}
+                    }
                     await window.Capacitor.Plugins.BackgroundLocation.start({
                         driverId: effectiveDriverId,
                         truckId: effectiveTruckId,
@@ -1527,7 +1736,7 @@
             
             // Notify backend that route is finished
             try {
-                let backendUrl = window.location.origin.includes('localhost') || window.location.origin.includes('capacitor://') ? 'https://waste-route-optimizer-190z.onrender.com' : window.location.origin;
+                let backendUrl = getBackendUrl();
                 fetch(backendUrl + '/api/driver_finish_route', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
@@ -1923,7 +2132,7 @@
             }
 
             if (adminToken) {
-                showAdminView(adminToken);
+                await showAdminView(adminToken, '/dashboard');
                 return;
             }
 
@@ -1933,7 +2142,7 @@
                 // Try recovery from storage
                 if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
                     const saved = await window.Capacitor.Plugins.Preferences.get({ key: 'driver_token' });
-                    token = saved.value;
+                    token = (saved && saved.value) ? saved.value : null;
                 } else {
                     token = localStorage.getItem('driver_token');
                 }
@@ -1945,11 +2154,39 @@
             }
 
             try {
-                let backendUrl = window.location.origin.includes('localhost') || window.location.origin.includes('capacitor://') ? 'https://waste-route-optimizer-190z.onrender.com' : window.location.origin;
+                let backendUrl = getBackendUrl();
                 let res = await fetch(backendUrl + '/api/resolve_token?token=' + encodeURIComponent(token));
-                if (!res.ok) throw new Error("Token resolution failed");
+                if (!res.ok) {
+                    if (res.status === 401 || res.status === 403 || res.status === 404) {
+                        if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
+                            await window.Capacitor.Plugins.Preferences.remove({ key: 'driver_token' }).catch(e=>{});
+                        } else {
+                            localStorage.removeItem('driver_token');
+                        }
+                        document.getElementById('login-overlay').style.display = 'flex';
+                        let loginErr = document.getElementById('login-error');
+                        if (loginErr) {
+                            loginErr.innerText = "Session expired. Please sign in again.";
+                            loginErr.style.display = 'block';
+                        }
+                        return;
+                    }
+                    throw new Error("Token resolution failed with status " + res.status);
+                }
                 let data = await res.json();
-                if (data.error || !data.truck_id) throw new Error(data.error || "Route not found");
+                if (data.error) throw new Error(data.error);
+
+                if (data.is_admin || data.role === 'ADMIN') {
+                    if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
+                        await window.Capacitor.Plugins.Preferences.set({ key: 'admin_token', value: token });
+                        await window.Capacitor.Plugins.Preferences.remove({ key: 'driver_token' }).catch(e=>{});
+                    } else {
+                        localStorage.setItem('admin_token', token);
+                        localStorage.removeItem('driver_token');
+                    }
+                    showAdminView(token);
+                    return;
+                }
                 
                 // Save it persistently for future cold launches
                 if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
@@ -1958,15 +2195,15 @@
                     localStorage.setItem('driver_token', token);
                 }
                 
-                truckId = data.truck_id;
+                truckId = data.truck_id ? String(data.truck_id) : '';
                 driverId = (data.driver_id !== undefined && data.driver_id !== null) ? String(data.driver_id) : (token || '');
                 window.currentTruckId = truckId;
                 window.currentDriverId = driverId;
                 window.currentDriverToken = token;
-                window.currentDriverName = data.driver_name || ('Driver ' + driverId);
+                window.currentDriverName = data.driver_name || (truckId ? ('Truck ' + truckId) : 'Driver');
                 window.hasAssignedRoute = Boolean(data.has_assigned_route);
                 document.getElementById('login-overlay').style.display = 'none';
-                document.getElementById('truck-title').innerText = "Truck " + truckId;
+                document.getElementById('truck-title').innerText = truckId ? ("Truck " + truckId) : "Driver Dashboard";
 
                 // Secure Firebase Custom Token authentication
                 if (data.firebase_custom_token) {
@@ -1980,53 +2217,50 @@
                 }
                 
                 // If backend confirms no route assigned, immediately show clean standby state
-                if (!data.has_assigned_route) {
+                if (!truckId || !data.has_assigned_route) {
                     showNoRouteAssigned();
                 }
                 
                 // Periodically check if route or token status changed (every 12s)
                 setInterval(async () => {
                     try {
-                        let backendUrl = window.location.origin.includes('localhost') || window.location.origin.includes('capacitor://') ? 'https://waste-route-optimizer-190z.onrender.com' : window.location.origin;
+                        let backendUrl = getBackendUrl();
                         let res = await fetch(backendUrl + '/api/resolve_token?token=' + encodeURIComponent(token));
-                        if (res.status === 404 || res.status === 401) {
+                        if (res.status === 401 || res.status === 403) {
                             console.warn("Token became invalid. Forcing logout.");
                             window.driverLogout();
                             return;
                         }
-                        let fresh = await res.json();
-                        let prevAssigned = window.hasAssignedRoute;
-                        window.hasAssignedRoute = Boolean(fresh.has_assigned_route);
-                        if (!fresh.has_assigned_route) {
-                            showNoRouteAssigned();
-                        } else if (!prevAssigned && fresh.has_assigned_route) {
-                            // Route was just assigned by dispatch! Refresh
-                            window.location.reload();
+                        if (res.ok) {
+                            let fresh = await res.json();
+                            let prevAssigned = window.hasAssignedRoute;
+                            window.hasAssignedRoute = Boolean(fresh.has_assigned_route);
+                            if (!fresh.has_assigned_route) {
+                                showNoRouteAssigned();
+                            } else if (!prevAssigned && fresh.has_assigned_route) {
+                                // Route was just assigned by dispatch! Refresh
+                                window.location.reload();
+                            }
                         }
                     } catch(e) {
                         // ignore network errors
                     }
                 }, 12000);
 
-                // Start normal app logic
-                initMap();
-                init();
-                initDriverMessaging(truckId);
-                checkAndPromptOverlayPermission();
-            } catch (err) {
-                console.error(err);
-                
-                // Clear the dead token so we don't try it again
-                if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
-                    window.Capacitor.Plugins.Preferences.remove({ key: 'driver_token' }).catch(e=>{});
-                } else {
-                    localStorage.removeItem('driver_token');
+                // Start normal app logic safely isolated
+                try { initMap(); } catch(e) { console.warn("initMap error:", e); }
+                if (truckId) {
+                    try { init(); } catch(e) { console.warn("init error:", e); }
+                    try { initDriverMessaging(truckId); } catch(e) { console.warn("initDriverMessaging error:", e); }
                 }
-                
-                document.getElementById('login-overlay').style.display = 'flex';
+                try { checkAndPromptOverlayPermission(); } catch(e) { console.warn("checkAndPromptOverlayPermission error:", e); }
+            } catch (err) {
+                console.error("initApp error:", err);
                 let loginErr = document.getElementById('login-error');
-                loginErr.innerText = "No route assigned yet. Please check back later.";
-                loginErr.style.display = 'block';
+                if (loginErr) {
+                    loginErr.innerText = err.message || "Connection issue. Standing by...";
+                    loginErr.style.display = 'block';
+                }
             }
         }
 
@@ -2491,8 +2725,64 @@
         window.currentAdminToken = null;
         window.isAdminViewActive = false;
         window.currentAdminPath = '/dashboard';
+        window._adminHandoffRecoveryCount = 0;
 
-        window.showAdminView = function(token, authUrl) {
+        function sanitizeAdminNextPath(rawPath) {
+            if (!rawPath || typeof rawPath !== 'string') return '/dashboard';
+            let cleaned = rawPath.trim();
+            if (cleaned.startsWith('/api/admin_token_auth')) return '/dashboard';
+            if (!cleaned.startsWith('/') || cleaned.startsWith('//') || cleaned.includes('\\')) return '/dashboard';
+            try {
+                const u = new URL(cleaned, 'https://local.invalid');
+                u.searchParams.delete('admin_token');
+                u.searchParams.delete('token');
+                const q = u.searchParams.toString();
+                return u.pathname + (q ? ('?' + q) : '');
+            } catch (e) {
+                return '/dashboard';
+            }
+        }
+
+        async function requestAdminHandoff(token, nextPath) {
+            const backendUrl = getBackendUrl();
+            const safeNext = sanitizeAdminNextPath(nextPath);
+            const res = await fetch(backendUrl + '/api/admin/handoff', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Admin-Token': token
+                },
+                body: JSON.stringify({ next: safeNext })
+            });
+            if (res.status === 401 || res.status === 403) {
+                return { unauthorized: true, status: res.status };
+            }
+            if (res.status === 404) {
+                const checkRes = await fetch(backendUrl + '/api/resolve_token', {
+                    headers: { 'X-Admin-Token': token }
+                });
+                if (checkRes.status === 401 || checkRes.status === 403) {
+                    return { unauthorized: true, status: checkRes.status };
+                }
+                if (checkRes.ok) {
+                    return { handoffUrl: '/api/admin_token_auth?token=' + encodeURIComponent(token) + '&next=' + encodeURIComponent(safeNext) };
+                }
+            }
+            if (!res.ok) {
+                throw new Error('Handoff failed with HTTP ' + res.status);
+            }
+            const data = await res.json();
+            if (!data || !data.success || !data.handoff_url) {
+                return { unauthorized: true, status: 401 };
+            }
+            return { handoffUrl: data.handoff_url, code: data.code };
+        }
+
+        window.showAdminView = async function(token, authUrl) {
+            if (!token) {
+                await window.adminLogout('Session expired. Please sign in again.');
+                return;
+            }
             window.currentAdminToken = token;
             window.isAdminViewActive = true;
 
@@ -2532,16 +2822,35 @@
             const loader = document.getElementById('admin-frame-loader');
             if (loader) loader.style.display = 'flex';
 
-            if (frame) {
-                frame.onload = function() {
-                    if (loader) loader.style.display = 'none';
-                };
+            const safeNext = sanitizeAdminNextPath(authUrl || '/dashboard');
+            const backendUrl = getBackendUrl();
 
-                let backendUrl = window.location.origin.includes('localhost') || window.location.origin.includes('capacitor://') ? 'https://waste-route-optimizer-190z.onrender.com' : window.location.origin;
-                let targetUrl = authUrl ? (backendUrl + authUrl) : (backendUrl + '/api/admin_token_auth?token=' + encodeURIComponent(token) + '&next=' + encodeURIComponent('/dashboard?admin_token=' + token));
-                frame.src = targetUrl;
+            try {
+                const handoff = await requestAdminHandoff(token, safeNext);
+                if (handoff.unauthorized) {
+                    await window.adminLogout('Session expired or revoked. Please sign in again.');
+                    return;
+                }
+                if (frame) {
+                    frame.onload = function() {
+                        if (loader) loader.style.display = 'none';
+                        try {
+                            if (window.isAdminViewActive && window.currentAdminToken && frame.contentWindow) {
+                                frame.contentWindow.postMessage(
+                                    { type: 'ADMIN_TOKEN_SYNC', token: window.currentAdminToken },
+                                    backendUrl
+                                );
+                            }
+                        } catch (e) {}
+                    };
+                    frame.src = backendUrl + handoff.handoffUrl;
+                }
+            } catch (e) {
+                if (loader) loader.style.display = 'none';
+                await window.adminLogout('Unable to initialize admin session: ' + (e.message || 'Network error'), true);
+                return;
             }
-            updateAdminTabActive('/dashboard');
+            updateAdminTabActive(safeNext);
         };
 
         window.updateAdminTabActive = function(path) {
@@ -2563,19 +2872,12 @@
             });
         };
 
-        window.navAdminFrame = function(path) {
+        window.navAdminFrame = async function(path) {
             if (!window.currentAdminToken) return;
-            const frame = document.getElementById('admin-frame');
-            const loader = document.getElementById('admin-frame-loader');
-            if (loader) loader.style.display = 'flex';
-
-            let backendUrl = window.location.origin.includes('localhost') || window.location.origin.includes('capacitor://') ? 'https://waste-route-optimizer-190z.onrender.com' : window.location.origin;
-            let sep = path.includes('?') ? '&' : '?';
-            if (frame) frame.src = backendUrl + path + sep + 'admin_token=' + encodeURIComponent(window.currentAdminToken);
-            updateAdminTabActive(path);
+            await window.showAdminView(window.currentAdminToken, path);
         };
 
-        window.reloadAdminFrame = function() {
+        window.reloadAdminFrame = async function() {
             const frame = document.getElementById('admin-frame');
             const loader = document.getElementById('admin-frame-loader');
             if (loader) loader.style.display = 'flex';
@@ -2583,7 +2885,11 @@
                 try {
                     frame.contentWindow.location.reload();
                 } catch(e) {
-                    frame.src = frame.src;
+                    if (window.currentAdminToken) {
+                        await window.showAdminView(window.currentAdminToken, window.currentAdminPath || '/dashboard');
+                    } else {
+                        frame.src = frame.src;
+                    }
                 }
             }
         };
@@ -2631,14 +2937,17 @@
             if (sheetEl) sheetEl.style.display = 'none';
         };
 
-        window.adminLogout = async function() {
-            if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
-                await window.Capacitor.Plugins.Preferences.remove({ key: 'admin_token' });
-            } else {
-                localStorage.removeItem('admin_token');
+        window.adminLogout = async function(reasonMessage, preserveToken) {
+            if (!preserveToken) {
+                if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
+                    await window.Capacitor.Plugins.Preferences.remove({ key: 'admin_token' });
+                } else {
+                    localStorage.removeItem('admin_token');
+                }
             }
             window.currentAdminToken = null;
             window.isAdminViewActive = false;
+            window._adminHandoffRecoveryCount = 0;
 
             const banner = document.getElementById('admin-preview-banner');
             if (banner) banner.style.display = 'none';
@@ -2652,17 +2961,63 @@
             const loginEl = document.getElementById('login-overlay');
             if (loginEl) loginEl.style.display = 'flex';
             const uInput = document.getElementById('username');
-            if (uInput) uInput.value = '';
+            if (uInput && !preserveToken) uInput.value = '';
             const pInput = document.getElementById('password');
             if (pInput) pInput.value = '';
             const btn = document.getElementById('login-btn');
             if (btn) btn.innerText = 'Sign In';
+            const errEl = document.getElementById('login-error');
+            if (errEl) {
+                if (reasonMessage) {
+                    errEl.innerText = reasonMessage;
+                    errEl.style.display = 'block';
+                } else {
+                    errEl.style.display = 'none';
+                }
+            }
         };
 
-        // Listen for logout messages from embedded iframe
-        window.addEventListener('message', (event) => {
-            if (event.data && event.data.type === 'ADMIN_LOGOUT') {
-                window.adminLogout();
+        // Listen for auth & logout messages from embedded iframe
+        window.addEventListener('message', async (event) => {
+            if (!event.data || !event.data.type) return;
+            const backendUrl = getBackendUrl();
+            if (event.data.type === 'ADMIN_REQUEST_TOKEN') {
+                if (event.origin === backendUrl && window.isAdminViewActive && window.currentAdminToken) {
+                    const frame = document.getElementById('admin-frame');
+                    if (frame && frame.contentWindow) {
+                        frame.contentWindow.postMessage(
+                            { type: 'ADMIN_TOKEN_SYNC', token: window.currentAdminToken },
+                            backendUrl
+                        );
+                    }
+                }
+                return;
+            }
+            if (event.data.type === 'ADMIN_LOGOUT' || event.data.type === 'MOBILE_ADMIN_SIGNOUT') {
+                if (window.isAdminViewActive && event.data.explicit) {
+                    await window.adminLogout();
+                }
+                return;
+            }
+            if (event.data.type === 'ADMIN_AUTH_REQUIRED' && window.isAdminViewActive) {
+                if (!window.currentAdminToken || window._adminHandoffRecoveryCount >= 1) {
+                    await window.adminLogout('Session expired or revoked. Please sign in again.');
+                    return;
+                }
+                window._adminHandoffRecoveryCount += 1;
+                try {
+                    const handoff = await requestAdminHandoff(window.currentAdminToken, window.currentAdminPath || '/dashboard');
+                    if (handoff.unauthorized) {
+                        await window.adminLogout('Session expired or revoked. Please sign in again.');
+                        return;
+                    }
+                    const frame = document.getElementById('admin-frame');
+                    if (frame && handoff.handoffUrl) {
+                        frame.src = backendUrl + handoff.handoffUrl;
+                    }
+                } catch (e) {
+                    await window.adminLogout('Session verification failed. Please sign in again.', true);
+                }
             }
         });
 
@@ -2686,94 +3041,34 @@
             });
         }
 
-        window.handleDriverLogin = async function() {
-            const u = (document.getElementById('username').value || '').trim();
-            const p = document.getElementById('password').value;
-            const btn = document.getElementById('login-btn');
-            const err = document.getElementById('login-error');
-            
-            if(!u || !p) { err.innerText = "Please enter both username/mobile and password"; err.style.display = "block"; return; }
-            btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin"></i>';
-            err.style.display = 'none';
-            
+        // 2. Wrap app startup in Firebase Auth to guarantee permissions (safe when offline)
+        if (typeof firebase !== 'undefined' && firebase.auth) {
             try {
-                let backendUrl = window.location.origin.includes('localhost') || window.location.origin.includes('capacitor://') ? 'https://waste-route-optimizer-190z.onrender.com' : window.location.origin;
-                let res = await fetch(backendUrl + '/api/driver_login', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({username: u, password: p})
-                });
-                let data = await res.json();
-                
-                if(data.success) {
-                    if (data.firebase_custom_token) {
+                firebase.auth().onIdTokenChanged(async (user) => {
+                    if (user) {
                         try {
-                            let cred = await firebase.auth().signInWithCustomToken(data.firebase_custom_token);
-                            window.currentToken = await cred.user.getIdToken();
-                            console.log("[FIREBASE] Signed in with custom token from login");
-                        } catch(fbAuthErr) {
-                            console.warn("[FIREBASE] Login custom token auth warning:", fbAuthErr);
-                        }
+                            window.currentToken = await user.getIdToken();
+                            if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BackgroundLocation) {
+                                window.Capacitor.Plugins.BackgroundLocation.updateToken({ idToken: window.currentToken }).catch(e=>{});
+                            }
+                        } catch(e) {}
                     }
-                    if (data.role === 'ADMIN') {
-                        if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
-                            await window.Capacitor.Plugins.Preferences.remove({ key: 'driver_token' });
-                            await window.Capacitor.Plugins.Preferences.set({ key: 'admin_token', value: data.token });
-                        } else {
-                            localStorage.removeItem('driver_token');
-                            localStorage.setItem('admin_token', data.token);
-                        }
-                        const loginEl = document.getElementById('login-overlay');
-                        if (loginEl) loginEl.style.display = 'none';
-                        showAdminView(data.token, data.auth_url || `/dashboard?admin_token=${data.token}`);
-                    } else {
-                        if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Preferences) {
-                            await window.Capacitor.Plugins.Preferences.remove({ key: 'admin_token' });
-                            await window.Capacitor.Plugins.Preferences.set({ key: 'driver_token', value: data.token });
-                        } else {
-                            localStorage.removeItem('admin_token');
-                            localStorage.setItem('driver_token', data.token);
-                        }
-                        const loginEl = document.getElementById('login-overlay');
-                        if (loginEl) loginEl.style.display = 'none';
-                        initApp();
-                    }
-                } else {
-                    err.innerText = data.error || 'Invalid credentials';
-                    err.style.display = 'block';
-                    btn.innerText = 'Sign In';
-                }
-            } catch (e) {
-                err.innerText = 'Network Error: ' + (e.message || 'Please check connection');
-                err.style.display = 'block';
-                btn.innerText = 'Sign In';
-            }
-        };
-
-        // 2. Wrap app startup in Firebase Auth to guarantee permissions
-        firebase.auth().onIdTokenChanged(async (user) => {
-            if (user) {
-                try {
-                    window.currentToken = await user.getIdToken();
-                    if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BackgroundLocation) {
-                        window.Capacitor.Plugins.BackgroundLocation.updateToken({ idToken: window.currentToken }).catch(e=>{});
-                    }
-                } catch(e) {}
-            }
-        });
+                });
+            } catch(e) {}
+        }
 
         // Initialize application flow
         initApp();
 
-    
-        // Hide splash screen after animation completes (run immediately on script load)
+        // Final splash dismissal fallback
         setTimeout(() => {
             let splash = document.getElementById('splash-screen');
             if (splash) {
+                splash.style.pointerEvents = 'none';
                 splash.style.opacity = '0';
-                setTimeout(() => splash.remove(), 400);
+                setTimeout(() => { try { splash.remove(); } catch(e){} }, 400);
             }
-        }, 2500);
+        }, 800);
 </script>
 </body>
 </html>

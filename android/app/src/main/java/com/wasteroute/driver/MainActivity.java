@@ -24,8 +24,9 @@ public class MainActivity extends BridgeActivity {
             cookieManager.setAcceptCookie(true);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && this.bridge != null && this.bridge.getWebView() != null) {
                 cookieManager.setAcceptThirdPartyCookies(this.bridge.getWebView(), true);
+                cookieManager.flush();
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
 
         applyStatusBarStyling();
         handleIntent(getIntent());
@@ -68,7 +69,7 @@ public class MainActivity extends BridgeActivity {
                 flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
                 decor.setSystemUiVisibility(flags);
             }
-        } catch (Exception ignored) {}
+        } catch (Throwable ignored) {}
     }
 
     @Override
@@ -103,6 +104,9 @@ public class MainActivity extends BridgeActivity {
         try {
             if (this.bridge != null && this.bridge.getWebView() != null) {
                 this.bridge.getWebView().resumeTimers();
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                CookieManager.getInstance().flush();
             }
         } catch (Exception ignored) {}
     }
