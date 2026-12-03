@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="color-scheme" content="light">
+    <meta name="supported-color-schemes" content="light">
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>Waste Route Optimizer - Live Dashboard</title>
     
@@ -721,9 +723,6 @@
             <a href="/download_excel" class="btn btn-outline" id="export-btn" style="display:none; text-decoration:none;">
                 <i class="fa-solid fa-file-excel"></i> Export Report
             </a>
-            <button type="button" class="theme-toggle-btn" onclick="window.toggleTheme()" aria-label="Toggle light/dark theme" title="Toggle theme">
-                <i class="fa-solid fa-moon"></i>
-            </button>
             <a href="/" id="btn-nav-control-panel" class="btn" style="background:var(--primary); color:white; border:none; margin-left:8px; text-decoration:none;"><i class="fa-solid fa-house"></i> Control Panel</a>
             <a href="/logout" onclick="if (window.self !== window.top) { window.currentAdminToken = null; try { sessionStorage.removeItem('admin_token'); } catch(e){} try { fetch('/logout', { method: 'GET', keepalive: true }).catch(()=>{}); } catch(e){} try { window.parent.postMessage({ type: 'MOBILE_ADMIN_SIGNOUT', explicit: true }, '*'); } catch(e){} return false; }" class="btn" style="background:var(--border); color:var(--text-main); text-decoration:none; margin-left:8px;"><i class="fa-solid fa-arrow-right-from-bracket"></i> Logout</a>
         </div>
@@ -1034,30 +1033,34 @@
         }
 
         function updateHeaderStats() {
-            let numTrucks = data.routes.length;
+            let hasGroups = Array.isArray(data.route_groups) && data.route_groups.length > 0;
+            let numRoutes = data.routes.length;
+            let numAssignedTrucks = (data.assigned_count != null)
+                ? data.assigned_count
+                : (hasGroups ? data.route_groups.filter(g => g.is_assigned && g.truck_id != null).length : numRoutes);
             let numStops = data.customers.filter(c => c.id > 0 || !String(c.id).startsWith('-')).length;
-            
+
             let totalDist = 0;
-            if(data.route_distances) {
-                totalDist = data.route_distances.reduce((a,b) => a+b, 0) / 1000;
+            if (data.route_distances) {
+                totalDist = data.route_distances.reduce((a, b) => a + b, 0) / 1000;
             }
-            
+
             let avgTime = 0;
-            if(data.route_times && data.route_times.length >= numTrucks && data.route_times.length > 0) {
-                let totalSecs = data.route_times.reduce((a,b) => a+b, 0);
+            if (data.route_times && data.route_times.length >= numRoutes && data.route_times.length > 0) {
+                let totalSecs = data.route_times.reduce((a, b) => a + b, 0);
                 avgTime = totalSecs / data.route_times.length;
             }
-            
-            document.getElementById('stat-trucks').innerText = numTrucks;
+
+            document.getElementById('stat-trucks').innerText = numAssignedTrucks;
             document.getElementById('stat-stops').innerText = numStops;
-            
-            if(data.route_distances && data.route_distances.length >= numTrucks && totalDist > 0) {
+
+            if (data.route_distances && data.route_distances.length >= numRoutes && totalDist > 0) {
                 document.getElementById('stat-dist').innerText = totalDist.toFixed(1) + " km";
             } else {
                 document.getElementById('stat-dist').innerText = "-";
             }
-            
-            if(data.route_times && data.route_times.length >= numTrucks && avgTime > 0) {
+
+            if (data.route_times && data.route_times.length >= numRoutes && avgTime > 0) {
                 let h = Math.floor(avgTime / 3600);
                 let m = Math.floor((avgTime % 3600) / 60);
                 document.getElementById('stat-time').innerText = h > 0 ? `${h}h ${m}m` : `${m}m`;
@@ -1139,30 +1142,48 @@
 
             data.routes.forEach((truckRoute, i) => {
                 let latlngs = [];
-                
-                // Find the actual truck ID for this route to correctly match its depot
-                let actualTruckId = 1;
-                for (let cid of truckRoute) {
-                    if (cid > 0) {
-                        let c = data.customers.find(x => x.id === cid);
-                        if (c && c.truck) { actualTruckId = c.truck; break; }
+                let grp = (data.route_groups && data.route_groups[i]) || null;
+
+                let actualTruckId = grp ? grp.truck_id : null;
+                if (actualTruckId == null && !grp) {
+                    for (let cid of truckRoute) {
+                        if (cid > 0) {
+                            let c = data.customers.find(x => x.id === cid);
+                            if (c && c.truck != null) { actualTruckId = c.truck; break; }
+                        }
                     }
                 }
-                
-                let color = colors[(actualTruckId - 1) % colors.length];
-                let startCoord = (start_coords && (start_coords[actualTruckId - 1] || start_coords[0])) || defaultCoord;
-                let endCoord = (end_coords && (end_coords[actualTruckId - 1] || end_coords[0])) || defaultCoord;
-                
+                let isAssignedRoute = grp ? (!!grp.is_assigned && grp.truck_id != null) : (actualTruckId != null);
+                let routeLabel = isAssignedRoute
+                    ? `Truck ${actualTruckId}`
+                    : `${(grp && grp.template_name) ? grp.template_name : 'Unassigned Route'} (Unassigned)`;
+
+                let colorIdx = isAssignedRoute ? (parseInt(actualTruckId, 10) - 1) : i;
+                let color = colors[Math.max(0, colorIdx) % colors.length];
+                const parsePairStr = (str) => {
+                    if (!str || typeof str !== 'string' || !str.includes(',')) return null;
+                    const p = str.split(',');
+                    const la = parseFloat(p[0]);
+                    const ln = parseFloat(p[1]);
+                    return (!isNaN(la) && !isNaN(ln)) ? [la, ln] : null;
+                };
+                let startCoord = (grp && parsePairStr(grp.start_coord))
+                    || (start_coords && (isAssignedRoute ? (start_coords[actualTruckId - 1] || start_coords[0]) : start_coords[0]))
+                    || defaultCoord;
+                let endCoord = (grp && parsePairStr(grp.end_coord))
+                    || (end_coords && (isAssignedRoute ? (end_coords[actualTruckId - 1] || end_coords[0]) : end_coords[0]))
+                    || defaultCoord;
+
                 allLats.push(startCoord[0], endCoord[0]);
                 allLngs.push(startCoord[1], endCoord[1]);
-                
+
                 latlngs.push(startCoord);
-                
+
                 let startIcon = L.divIcon({className: 'custom-div-icon', html: `<div style='background-color:var(--green); width:16px; height:16px; border-radius:50%; border:3px solid white; box-shadow:0 2px 4px rgba(0,0,0,0.3);'></div>`});
                 let endIcon = L.divIcon({className: 'custom-div-icon', html: `<div style='background-color:var(--amber); width:16px; height:16px; border-radius:50%; border:3px solid white; box-shadow:0 2px 4px rgba(0,0,0,0.3);'></div>`});
-                
-                L.marker(startCoord, {icon: startIcon}).bindPopup("<b>Start - Truck " + actualTruckId + "</b>").addTo(map);
-                L.marker(endCoord, {icon: endIcon}).bindPopup("<b>End - Truck " + actualTruckId + "</b>").addTo(map);
+
+                L.marker(startCoord, {icon: startIcon}).bindPopup(`<b>Start - ${escapeHtml(routeLabel)}</b>`).addTo(map);
+                L.marker(endCoord, {icon: endIcon}).bindPopup(`<b>End - ${escapeHtml(routeLabel)}</b>`).addTo(map);
 
                 let stopsMap = {};
                 truckRoute.forEach(customerId => {
@@ -1304,8 +1325,8 @@
 
         function renderSidebar() {
             let html = '';
-            let trucksInfo = {};
-            
+            let groupsInfo = {};
+
             let firstCust = (data.customers && data.customers.length > 0) ? data.customers.find(c => c.lat && c.lng) : null;
             let defaultCoord = firstCust ? [firstCust.lat, firstCust.lng] : [23.0225, 72.5714];
 
@@ -1315,20 +1336,45 @@
             let end_coords = (data.end_coords && data.end_coords.length > 0)
                 ? data.end_coords.map(c => [parseFloat(c.split(',')[0]), parseFloat(c.split(',')[1])])
                 : [defaultCoord];
-            
-            data.customers.forEach(c => {
-                let t = c.truck;
-                let isInactive = (c.customer_status || 'ACTIVE').toUpperCase() === 'INACTIVE';
-                if (!trucksInfo[t]) trucksInfo[t] = { total: 0, completed: 0, confirmed: 0, cancelled: 0, realCount: 0 };
-                if (!isInactive) {
-                    trucksInfo[t].total++;
-                    if (c.status === 'COMPLETED') trucksInfo[t].completed++;
-                    if (c.id > -1000 && c.name !== 'End Location / Depot') {
-                        trucksInfo[t].realCount++;
-                        if (c.confirmation === 'CONFIRMED') trucksInfo[t].confirmed++;
-                        if (c.confirmation === 'CANCELLED') trucksInfo[t].cancelled++;
+
+            let groups = [];
+            if (Array.isArray(data.route_groups) && data.route_groups.length === (data.routes || []).length) {
+                groups = data.route_groups;
+            } else {
+                (data.routes || []).forEach((rIds, idx) => {
+                    let firstStop = data.customers.find(c => rIds.includes(c.id));
+                    let tid = firstStop ? firstStop.truck : null;
+                    groups.push({
+                        route_key: (tid != null) ? `truck_${tid}` : `unassigned_${idx}`,
+                        is_assigned: tid != null,
+                        status: (tid != null) ? 'ASSIGNED' : 'UNASSIGNED',
+                        truck_id: tid,
+                        driver_id: null,
+                        driver_name: null,
+                        template_id: data.current_template_id,
+                        template_name: data.current_template_name || 'Route'
+                    });
+                });
+            }
+
+            groups.forEach((grp, idx) => {
+                let rIds = data.routes[idx] || [];
+                let stats = { total: 0, completed: 0, confirmed: 0, cancelled: 0, realCount: 0 };
+                rIds.forEach(cid => {
+                    let c = data.customers.find(x => x.id === cid);
+                    if (!c) return;
+                    let isInactive = (c.customer_status || 'ACTIVE').toUpperCase() === 'INACTIVE';
+                    if (!isInactive) {
+                        stats.total++;
+                        if (c.status === 'COMPLETED') stats.completed++;
+                        if (c.id > -1000 && c.name !== 'End Location / Depot') {
+                            stats.realCount++;
+                            if (c.confirmation === 'CONFIRMED') stats.confirmed++;
+                            if (c.confirmation === 'CANCELLED') stats.cancelled++;
+                        }
                     }
-                }
+                });
+                groupsInfo[grp.route_key] = stats;
             });
 
             const isSuper = currentUser && currentUser.is_superadmin;
@@ -1337,20 +1383,32 @@
             const canEditRoute = !currentUser || isSuper || perms.includes('routes.edit');
             const canAssignDriver = !currentUser || isSuper || perms.includes('routes.assign_driver');
 
-            Object.keys(trucksInfo).sort((a, b) => parseInt(a) - parseInt(b)).forEach((t, i) => {
-                let info = trucksInfo[t];
+            groups.forEach((grp, i) => {
+                let rKey = grp.route_key;
+                let isAssigned = !!grp.is_assigned && grp.truck_id != null;
+                let actualTruckId = isAssigned ? parseInt(grp.truck_id, 10) : null;
+                let info = groupsInfo[rKey] || { total: 0, completed: 0, confirmed: 0, cancelled: 0, realCount: 0 };
                 let pct = Math.round((info.completed / info.total) * 100) || 0;
-                let actualTruckId = parseInt(t);
-                let color = colors[(actualTruckId - 1) % colors.length];
-                
+                let color = isAssigned ? colors[(actualTruckId - 1) % colors.length] : colors[i % colors.length];
+
                 let truckRoute = data.routes[i];
-                let startCoord = (start_coords && (start_coords[actualTruckId - 1] || start_coords[0])) || defaultCoord;
-                let endCoord = (end_coords && (end_coords[actualTruckId - 1] || end_coords[0])) || defaultCoord;
-                
+                let parseCoordStr = (s) => {
+                    if (!s || typeof s !== 'string' || !s.includes(',')) return null;
+                    let p = s.split(',');
+                    let la = parseFloat(p[0]), ln = parseFloat(p[1]);
+                    return (!isNaN(la) && !isNaN(ln)) ? [la, ln] : null;
+                };
+                let startCoord = parseCoordStr(grp.start_coord)
+                    || (start_coords && (isAssigned ? (start_coords[actualTruckId - 1] || start_coords[0]) : start_coords[0]))
+                    || defaultCoord;
+                let endCoord = parseCoordStr(grp.end_coord)
+                    || (end_coords && (isAssigned ? (end_coords[actualTruckId - 1] || end_coords[0]) : end_coords[0]))
+                    || defaultCoord;
+
                 let dirUrl = `https://www.google.com/maps/dir/?api=1&origin=${startCoord[0]},${startCoord[1]}&destination=${endCoord[0]},${endCoord[1]}&waypoints=`;
                 let waypoints = [];
-                let stopsListHtml = `<div class="stop-list" id="stop-list-${t}">`;
-                
+                let stopsListHtml = `<div class="stop-list" id="stop-list-${rKey}" data-route-key="${escapeHtml(rKey)}">`;
+
                 if (truckRoute) {
                     let dynSr = 1;
                     truckRoute.forEach(customerId => {
@@ -1361,57 +1419,57 @@
                             let isDepot = customer.id < 0 || customer.name === 'End Location / Depot';
                             let currentSr = isDepot ? "-" : dynSr++;
                             let displayName = isDepot ? escapeHtml(customer.name) : `Stop ${currentSr}: ${escapeHtml(customer.name)}`;
-                            
+
                             let isConf = customer.confirmation === 'CONFIRMED';
                             let isCanc = customer.confirmation === 'CANCELLED';
                             let isSkip = customer.status === 'SKIPPED';
                             let isComp = customer.status === 'COMPLETED';
-                            
+
                             let badgeText = isComp ? 'COMPLETED' : (isSkip ? 'SKIPPED' : (isConf ? 'CONFIRMED' : (isCanc ? 'CANCELLED' : 'NOT CONFIRMED')));
-                            let badgeStyle = isComp ? 'background:#ecfdf5; color:#10b981; border:1px solid #10b981;' : 
-                                             (isSkip ? 'background:#fef2f2; color:#ef4444; border:1px solid #ef4444;' : 
-                                             (isConf ? 'background:#ecfdf5; color:#10b981; border:1px solid #10b981;' : 
-                                             (isCanc ? 'background:#fef2f2; color:#ef4444; border:1px solid #ef4444;' : 
+                            let badgeStyle = isComp ? 'background:#ecfdf5; color:#10b981; border:1px solid #10b981;' :
+                                             (isSkip ? 'background:#fef2f2; color:#ef4444; border:1px solid #ef4444;' :
+                                             (isConf ? 'background:#ecfdf5; color:#10b981; border:1px solid #10b981;' :
+                                             (isCanc ? 'background:#fef2f2; color:#ef4444; border:1px solid #ef4444;' :
                                              'background:#eff6ff; color:#2F5FFF; border:1px solid #2F5FFF;')));
-                                             
+
                             let hasBag = !!customer.deliver_bag;
                             let bagHtml = (!isDepot && hasBag) ? `<span style="font-size:10px; font-weight:700; padding:2px 6px; border-radius:8px; margin-left:6px; background:#fff7ed; color:#ea580c; border:1px solid #f97316;"><i class="fa-solid fa-bag-shopping"></i> BAG</span>` : '';
                             let confHtml = isDepot ? '' : `<span style="font-size:10px; font-weight:700; padding:2px 6px; border-radius:8px; margin-left:8px; ${badgeStyle}">${badgeText}</span>${bagHtml}`;
-                            
+
                             let isInactive = customer.customer_status === 'INACTIVE';
                             let itemStyle = isDepot ? '' : 'cursor: grab;';
                             if (isInactive) itemStyle += ' background: #fef2f2; border: 1px solid #fca5a5;';
                             let nameDec = isInactive ? 'color: #ef4444;' : '';
-                            
+
                             if (window.isEditAssigned) {
-                        let btn = document.querySelector('button[onclick="document.getElementById(\'save-template-modal\').style.display=\'flex\'"]');
-                        if (btn) {
-                            btn.innerHTML = '<i class="fa-solid fa-save"></i> Save Assigned Route';
-                            btn.onclick = function() {
-                                fetch('/api/save_template', {
-                                    method: 'POST',
-                                    headers: {'Content-Type': 'application/json'},
-                                    body: JSON.stringify({
-                                        id: window.editingAssignedRouteId,
-                                        name: window.currentTemplateName || 'Assigned Route',
-                                        is_edit_assigned: true
-                                    })
-                                }).then(r => r.json()).then(res => {
-                                    if(res.success) window.location.href = '/dashboard';
-                                    else alert('Error: ' + res.error);
-                                });
-                            };
-                        }
-                    }
-                    let toggleHtml = (isDepot || !window.isEditingTemplate) ? '' : `
-                            <div style="margin-top:8px;">
-                                <select onchange="updateCustomerStatus(${customer.id}, this.value)" style="font-size:11px; padding:4px 8px; border-radius:12px; font-weight:700; cursor:pointer; ${isInactive ? 'background:#ef4444; color:white; border:none;' : 'background:#ecfdf5; color:#10b981; border:1px solid #10b981;'}">
-                                    <option value="ACTIVE" ${!isInactive ? 'selected' : ''}>Active</option>
-                                    <option value="INACTIVE" ${isInactive ? 'selected' : ''}>Inactive</option>
-                                </select>
-                            </div>
+                                let btn = document.querySelector('button[onclick="document.getElementById(\'save-template-modal\').style.display=\'flex\'"]');
+                                if (btn) {
+                                    btn.innerHTML = '<i class="fa-solid fa-save"></i> Save Assigned Route';
+                                    btn.onclick = function() {
+                                        fetch('/api/save_template', {
+                                            method: 'POST',
+                                            headers: {'Content-Type': 'application/json'},
+                                            body: JSON.stringify({
+                                                id: window.editingAssignedRouteId,
+                                                name: window.currentTemplateName || 'Assigned Route',
+                                                is_edit_assigned: true
+                                            })
+                                        }).then(r => r.json()).then(res => {
+                                            if(res.success) window.location.href = '/dashboard';
+                                            else alert('Error: ' + res.error);
+                                        });
+                                    };
+                                }
+                            }
+                            let toggleHtml = (isDepot || !window.isEditingTemplate) ? '' : `
+                                <div style="margin-top:8px;">
+                                    <select onchange="updateCustomerStatus(${customer.id}, this.value)" style="font-size:11px; padding:4px 8px; border-radius:12px; font-weight:700; cursor:pointer; ${isInactive ? 'background:#ef4444; color:white; border:none;' : 'background:#ecfdf5; color:#10b981; border:1px solid #10b981;'}">
+                                        <option value="ACTIVE" ${!isInactive ? 'selected' : ''}>Active</option>
+                                        <option value="INACTIVE" ${isInactive ? 'selected' : ''}>Inactive</option>
+                                    </select>
+                                </div>
                             `;
-                            
+
                             stopsListHtml += `
                                 <div class="stop-item ${isDone ? 'completed' : ''}" data-id="${customer.id}" style="${itemStyle}">
                                     <div class="stop-status">
@@ -1422,8 +1480,8 @@
                                             <div class="stop-name" style="display:flex; align-items:center; ${nameDec}">${displayName}${confHtml}</div>
                                             ${!isDone && !isDepot ? `
                                                 <div style="display:flex; align-items:center; gap:2px; margin-left:8px;">
-                                                    ${canEditCust ? `<button onclick="openEditCustomerModal(${customer.id}, '${currentSr}', ${actualTruckId})" style="background:none; border:none; color:#4f46e5; cursor:pointer; padding:4px 6px; border-radius:6px; font-size:13px;" title="Edit Customer Details"><i class="fa-solid fa-pen-to-square"></i></button>` : ''}
-                                                    ${canEditRoute ? `<button onclick="removeStop(${customer.id}, ${customer.truck})" style="background:none; border:none; color:#ef4444; cursor:pointer; padding:4px 6px; border-radius:6px; font-size:13px;" title="Remove Stop"><i class="fa-solid fa-trash"></i></button>` : ''}
+                                                    ${canEditCust ? `<button onclick="openEditCustomerModal(${customer.id}, '${currentSr}', ${actualTruckId != null ? actualTruckId : 'null'}, '${escapeHtml(rKey)}')" style="background:none; border:none; color:#4f46e5; cursor:pointer; padding:4px 6px; border-radius:6px; font-size:13px;" title="Edit Customer Details"><i class="fa-solid fa-pen-to-square"></i></button>` : ''}
+                                                    ${canEditRoute ? `<button onclick="removeStop(${customer.id}, ${customer.truck != null ? customer.truck : 'null'}, '${escapeHtml(rKey)}')" style="background:none; border:none; color:#ef4444; cursor:pointer; padding:4px 6px; border-radius:6px; font-size:13px;" title="Remove Stop"><i class="fa-solid fa-trash"></i></button>` : ''}
                                                 </div>
                                             ` : ''}
                                         </div>
@@ -1439,24 +1497,45 @@
 
                 dirUrl += waypoints.join('|');
                 stopsListHtml += '</div>';
-                
+
+                let distVal = (grp.distance_m != null && grp.distance_m > 0)
+                    ? grp.distance_m
+                    : ((data.route_distances && data.route_distances.length > i) ? data.route_distances[i] : 0);
                 let distStr = `<span style="display:flex;align-items:center;gap:4px;"><i class="fa-solid fa-road" style="color:var(--text-muted);"></i> -</span>`;
-                if (data.route_distances && data.route_distances.length > i && data.route_distances[i] > 0) {
-                    let distanceKm = (data.route_distances[i] / 1000).toFixed(1);
+                if (distVal > 0) {
+                    let distanceKm = (distVal / 1000).toFixed(1);
                     distStr = `<span style="display:flex;align-items:center;gap:4px;"><i class="fa-solid fa-road" style="color:var(--text-muted);"></i> ${distanceKm} km</span>`;
                 }
 
-                // Check if an active driver is assigned to this truck
-                let assignedDriver = data.drivers ? data.drivers.find(d => String(d.truck_id) === String(t) && d.assigned_template_id) : null;
-                let assignBtnLabel = assignedDriver ? `<i class="fa-solid fa-user-check"></i> Assigned: ${escapeHtml(assignedDriver.name || assignedDriver.username)}` : `<i class="fa-solid fa-user-check"></i> Assign Driver`;
+                let assignedDriver = isAssigned
+                    ? (data.drivers ? data.drivers.find(d => String(d.truck_id) === String(actualTruckId) && d.assigned_template_id) : null)
+                    : null;
+                let driverDisplay = assignedDriver
+                    ? (assignedDriver.name || assignedDriver.username)
+                    : (grp.driver_name || null);
+                let assignBtnLabel = driverDisplay
+                    ? `<i class="fa-solid fa-user-check"></i> Assigned: ${escapeHtml(driverDisplay)}`
+                    : `<i class="fa-solid fa-user-check"></i> Assign Driver`;
+
+                let headerTitleHtml = isAssigned
+                    ? `<div>
+                           <div class="truck-title" style="color:${color};"><i class="fa-solid fa-truck"></i> Truck ${actualTruckId}</div>
+                           ${driverDisplay ? `<div style="font-size:12px; color:var(--text-muted); font-weight:600; margin-top:2px;">Driver: ${escapeHtml(driverDisplay)} &bull; Truck ${actualTruckId}</div>` : ''}
+                       </div>`
+                    : `<div class="unassigned-route-status">
+                           <div class="truck-title" style="color:#b45309; font-size:15px;"><i class="fa-solid fa-route"></i> Route Status: Unassigned</div>
+                           <div style="font-size:12px; color:var(--text-muted); font-weight:600; margin-top:3px; line-height:1.4;">
+                               ${grp.template_name ? `<span>${escapeHtml(grp.template_name)}</span><br>` : ''}Driver: Not Assigned<br>Truck: Not Assigned
+                           </div>
+                       </div>`;
 
                 html += `
-                    <div class="truck-card">
+                    <div class="truck-card" data-route-key="${escapeHtml(rKey)}" data-route-status="${isAssigned ? 'ASSIGNED' : 'UNASSIGNED'}">
                         <div class="truck-header">
-                            <div class="truck-title" style="color:${color};"><i class="fa-solid fa-truck"></i> Truck ${t}</div>
+                            ${headerTitleHtml}
                             <div style="font-size:13px; font-weight:600;">${info.completed}/${info.total} done</div>
                         </div>
-                        
+
                         <div class="truck-meta">
                             ${distStr}
                             <span style="font-size:12px; font-weight:600; padding:2px 8px; border-radius:12px; background:#f1f5f9; color:var(--text-main);">${info.confirmed} confirmed &middot; ${info.realCount - info.confirmed - info.cancelled} not &middot; ${info.cancelled} cancelled</span>
@@ -1465,12 +1544,12 @@
                         <div class="progress-bar-bg">
                             <div class="progress-bar" style="width: ${pct}%; background-color: ${color};"></div>
                         </div>
-                        
+
                         ${stopsListHtml}
 
                         ${canAssignDriver ? `
                         <div style="display:flex;gap:10px;margin-top:16px;">
-                            <button onclick="openAssignModal('${t}')" style="flex:1;display:flex;align-items:center;justify-content:center;gap:8px;padding:10px 0;border:none;border-radius:10px;background:${assignedDriver ? '#10b981' : 'var(--primary)'};color:white;font-size:13px;font-weight:600;cursor:pointer;font-family:Inter,sans-serif;">
+                            <button onclick="openAssignModal('${escapeHtml(rKey)}', ${actualTruckId != null ? actualTruckId : 'null'}, '${escapeHtml(grp.template_name || '')}')" style="flex:1;display:flex;align-items:center;justify-content:center;gap:8px;padding:10px 0;border:none;border-radius:10px;background:${driverDisplay ? '#10b981' : 'var(--primary)'};color:white;font-size:13px;font-weight:600;cursor:pointer;font-family:Inter,sans-serif;">
                                 ${assignBtnLabel}
                             </button>
                         </div>
@@ -1484,11 +1563,11 @@
                 `;
             });
 
-            
+
             document.getElementById('truck-stats').innerHTML = html;
-            
-            Object.keys(trucksInfo).sort((a, b) => parseInt(a) - parseInt(b)).forEach((t) => {
-                let listEl = document.getElementById(`stop-list-${t}`);
+
+            groups.forEach((grp) => {
+                let listEl = document.getElementById(`stop-list-${grp.route_key}`);
                 if (listEl) {
                     new Sortable(listEl, {
                         group: 'shared',
@@ -1501,20 +1580,21 @@
         }
 
 
-        
+
         window.handleManualReorder = function() {
             let newOrder = {};
             document.querySelectorAll('.stop-list').forEach(list => {
-                let truckId = list.id.replace('stop-list-', '');
-                newOrder[truckId] = [];
+                let rawKey = list.getAttribute('data-route-key') || list.id.replace('stop-list-', '');
+                let postKey = rawKey.startsWith('truck_') ? rawKey.replace('truck_', '') : rawKey;
+                newOrder[postKey] = [];
                 list.querySelectorAll('.stop-item').forEach(item => {
                     let cid = item.getAttribute('data-id');
-                    if (cid && !cid.startsWith('-') && cid !== '-1000') { 
-                        newOrder[truckId].push(parseInt(cid));
+                    if (cid && !cid.startsWith('-') && cid !== '-1000') {
+                        newOrder[postKey].push(parseInt(cid, 10));
                     }
                 });
             });
-            
+
             fetch('/api/update_route_manual', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
@@ -1529,53 +1609,68 @@
                 console.error(e);
             });
         };
-        
-        window.openAssignModal = function(truckId) {
 
+        window.openAssignModal = function(routeKey, truckId, templateName) {
             let modal = document.getElementById('assign-driver-modal');
             let select = document.getElementById('assign-driver-select');
             let title = document.getElementById('assign-modal-truck');
-            title.innerText = 'Truck ' + truckId;
+            let hasTruck = (truckId !== null && truckId !== undefined && String(truckId) !== 'null' && !String(routeKey).startsWith('unassigned'));
+            title.innerText = hasTruck ? ('Truck ' + truckId) : ((templateName ? templateName + ' ' : '') + '(Unassigned Route)');
             select.innerHTML = '<option value="">-- Select Driver --</option>';
             if (data.drivers) {
                 data.drivers.forEach(function(d) {
                     let opt = document.createElement('option');
                     opt.value = d.id;
-                    opt.text = d.name || d.username;
-                    if (String(d.truck_id) === String(truckId)) opt.selected = true;
+                    let truckTag = (d.truck_id != null) ? ` (Truck ${d.truck_id})` : '';
+                    opt.text = (d.name || d.username) + truckTag;
+                    if (hasTruck && String(d.truck_id) === String(truckId)) opt.selected = true;
                     select.appendChild(opt);
                 });
             }
-            modal.dataset.truckId = truckId;
+            modal.dataset.routeKey = String(routeKey || '');
+            modal.dataset.truckId = hasTruck ? String(truckId) : '';
             modal.style.display = 'flex';
         };
 
         let currentConfData = null;
         let currentConfTruck = null;
+        let currentConfRouteKey = null;
         let currentConfDriver = null;
         let currentConfIsEditOnly = false;
-        
-        window.openConfirmationsModal = function(editOnlyTruckId = null) {
+
+        window.openConfirmationsModal = function(editOnlyTruckId = null, editOnlyRouteKey = null) {
             let truckId = editOnlyTruckId;
+            let routeKey = editOnlyRouteKey;
             let driverId = null;
-            
-            if (!editOnlyTruckId) {
-                // Coming from assign driver Step 1
+
+            if (!editOnlyTruckId && !editOnlyRouteKey) {
                 let modal = document.getElementById('assign-driver-modal');
                 driverId = document.getElementById('assign-driver-select').value;
-                truckId = modal.dataset.truckId;
+                truckId = modal.dataset.truckId || null;
+                routeKey = modal.dataset.routeKey || null;
                 if (!driverId) { alert('Please select a driver'); return; }
                 modal.style.display = 'none';
             }
-            
-            let isSameSession = (currentConfData !== null && currentConfTruck === truckId && currentConfDriver === driverId && currentConfIsEditOnly === !!editOnlyTruckId);
+
+            let isSameSession = (
+                currentConfData !== null &&
+                currentConfTruck === truckId &&
+                currentConfRouteKey === routeKey &&
+                currentConfDriver === driverId &&
+                currentConfIsEditOnly === !!(editOnlyTruckId || editOnlyRouteKey)
+            );
 
             currentConfTruck = truckId;
+            currentConfRouteKey = routeKey;
             currentConfDriver = driverId;
-            currentConfIsEditOnly = !!editOnlyTruckId;
-            
-            document.getElementById('conf-modal-title').innerText = "Confirm customers for Truck " + truckId;
-            
+            currentConfIsEditOnly = !!(editOnlyTruckId || editOnlyRouteKey);
+
+            let selectedDriverObj = driverId && data.drivers ? data.drivers.find(d => String(d.id) === String(driverId)) : null;
+            let headerTarget = truckId
+                ? ('Truck ' + truckId)
+                : (selectedDriverObj && selectedDriverObj.truck_id != null ? ('Truck ' + selectedDriverObj.truck_id) : 'Unassigned Route');
+            document.getElementById('conf-modal-title').innerText = "Confirm customers for " + headerTarget;
+
             let saveBtn = document.getElementById('btn-conf-save');
             let backBtn = document.getElementById('btn-conf-back');
             if (currentConfIsEditOnly) {
@@ -1585,13 +1680,15 @@
                 saveBtn.innerText = "Assign & Save";
                 backBtn.style.display = 'block';
             }
-            
-            // Build customers array only if it's a new session
+
             if (!isSameSession) {
                 currentConfData = {};
                 data.customers.forEach(c => {
                     let isInactive = (c.customer_status || 'ACTIVE').toUpperCase() === 'INACTIVE';
-                    if (String(c.truck) === String(truckId) && c.id > -1000 && c.name !== 'End Location / Depot' && !isInactive) {
+                    let matchesGroup = truckId
+                        ? (String(c.truck) === String(truckId))
+                        : (routeKey ? (String(c.route_key) === String(routeKey)) : (c.truck == null));
+                    if (matchesGroup && c.id > -1000 && c.name !== 'End Location / Depot' && !isInactive) {
                         currentConfData[c.id] = {
                             id: c.id,
                             name: c.name,
@@ -1607,7 +1704,7 @@
                 document.getElementById('conf-search').value = '';
                 document.getElementById('conf-filter').value = 'all';
             }
-            
+
             document.getElementById('confirmations-modal').style.display = 'flex';
             renderConfList();
         };
@@ -1731,7 +1828,12 @@
                 if (driver) driverId = driver.id;
             }
             
-            let reqBody = { truck_id: parseInt(currentConfTruck), confirmations: payload, deliver_bags: deliverBagPayload };
+            let reqBody = { confirmations: payload, deliver_bags: deliverBagPayload };
+            if (currentConfTruck) {
+                reqBody.truck_id = parseInt(currentConfTruck);
+            } else if (currentConfRouteKey) {
+                reqBody.route_key = currentConfRouteKey;
+            }
             if (driverId) {
                 reqBody.driver_id = parseInt(driverId);
             }
@@ -1956,15 +2058,16 @@
             btn.disabled = false;
         };
 
-        window.removeStop = async function(customerId, truckId) {
-            if (!confirm("Are you sure you want to completely remove this stop from Truck " + truckId + "?")) {
+        window.removeStop = async function(customerId, truckId, routeKey) {
+            let targetLabel = (truckId !== null && truckId !== undefined && String(truckId) !== 'null') ? ("Truck " + truckId) : "this unassigned route";
+            if (!confirm("Are you sure you want to completely remove this stop from " + targetLabel + "?")) {
                 return;
             }
             try {
                 let res = await fetch('/api/remove_stop', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ customer_id: customerId, truck_id: truckId })
+                    body: JSON.stringify({ customer_id: customerId, truck_id: truckId, route_key: routeKey || null })
                 });
                 let resData = await res.json();
                 if (resData.success) {
@@ -1978,54 +2081,50 @@
             }
         };
 
-        
-        
-        window.openEditCustomerModal = function(id, stopSr, truckId) {
+
+
+        window.openEditCustomerModal = function(id, stopSr, truckId, routeKey) {
             if (!data || !data.customers) return;
             const c = data.customers.find(x => x.id === id || String(x.id) === String(id));
             if (!c) {
                 alert("Customer not found");
                 return;
             }
-            
-            // Find current truck and stop number
-            let currentTruck = truckId || c.truck || 1;
+
+            let currentTruck = (truckId !== null && truckId !== undefined && String(truckId) !== 'null') ? truckId : (c.truck != null ? c.truck : null);
+            let currentRouteKey = routeKey || c.route_key || 'unassigned_default';
             let currentStop = stopSr;
-            
-            if (!currentStop || currentStop === '-' || currentStop === 'undefined') {
-                if (data.routes) {
-                    for (let rIdx = 0; rIdx < data.routes.length; rIdx++) {
-                        let r = data.routes[rIdx];
-                        let srCount = 1;
-                        for (let cId of r) {
-                            let item = data.customers.find(x => x.id === cId);
-                            let isDep = cId < 0 || (item && item.name === 'End Location / Depot');
-                            let sr = isDep ? '-' : srCount++;
-                            if (cId === c.id || String(cId) === String(c.id)) {
-                                currentTruck = rIdx + 1;
-                                currentStop = sr;
-                                break;
-                            }
-                        }
-                        if (currentStop && currentStop !== '-') break;
-                    }
-                }
-            }
+
             if (!currentStop || currentStop === '-' || currentStop === 'undefined') {
                 currentStop = c.stop_number || 1;
             }
 
-            // Populate Assigned Truck select
+            // Populate Assigned Truck / Route select without inventing Truck 1 for unassigned routes
             const truckSelect = document.getElementById('edit-cust-truck');
             if (truckSelect) {
                 truckSelect.innerHTML = '';
-                let numTrucks = (data.routes && data.routes.length > 0) ? data.routes.length : 1;
-                for (let t = 1; t <= numTrucks; t++) {
+                if (currentTruck == null) {
                     let opt = document.createElement('option');
-                    opt.value = t;
-                    opt.innerText = `Truck ${t}`;
-                    if (parseInt(currentTruck) === t) opt.selected = true;
+                    opt.value = '';
+                    opt.innerText = 'Not Assigned (Unassigned Route)';
+                    opt.selected = true;
                     truckSelect.appendChild(opt);
+                    truckSelect.disabled = true;
+                } else {
+                    truckSelect.disabled = false;
+                    let assignedTrucks = (data.route_groups || [])
+                        .filter(g => g.is_assigned && g.truck_id != null)
+                        .map(g => parseInt(g.truck_id, 10));
+                    if (!assignedTrucks.includes(parseInt(currentTruck, 10))) {
+                        assignedTrucks.push(parseInt(currentTruck, 10));
+                    }
+                    assignedTrucks.sort((a, b) => a - b).forEach(t => {
+                        let opt = document.createElement('option');
+                        opt.value = t;
+                        opt.innerText = `Truck ${t}`;
+                        if (parseInt(currentTruck, 10) === t) opt.selected = true;
+                        truckSelect.appendChild(opt);
+                    });
                 }
             }
 
@@ -2037,18 +2136,19 @@
             document.getElementById('edit-cust-status').value = (c.customer_status || 'ACTIVE').toUpperCase() === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE';
             document.getElementById('edit-cust-conf').value = c.confirmation || 'NOT_CONFIRMED';
             document.getElementById('edit-cust-deliver-bag').checked = !!c.deliver_bag;
-            
-            let stopNumVal = parseInt(currentStop) || 1;
+
+            let stopNumVal = parseInt(currentStop, 10) || 1;
             document.getElementById('edit-cust-stop-number').value = stopNumVal;
-            
+
             const badge = document.getElementById('edit-cust-stop-badge');
             if (badge) {
-                badge.innerText = `Stop #${currentStop} (Truck ${currentTruck})`;
+                badge.innerText = (currentTruck != null) ? `Stop #${currentStop} (Truck ${currentTruck})` : `Stop #${currentStop} (Unassigned)`;
             }
 
-            window._origEditTruck = parseInt(currentTruck);
+            window._origEditTruck = (currentTruck != null) ? parseInt(currentTruck, 10) : null;
+            window._origEditRouteKey = currentRouteKey;
             window._origEditStopNumber = stopNumVal;
-            
+
             document.getElementById('edit-customer-modal').style.display = 'flex';
         };
 
@@ -2066,22 +2166,22 @@
             const confirmation = document.getElementById('edit-cust-conf').value;
             const deliver_bag = document.getElementById('edit-cust-deliver-bag').checked;
             const newStopNum = parseInt(document.getElementById('edit-cust-stop-number').value) || 1;
-            const newTruck = parseInt(document.getElementById('edit-cust-truck').value) || 1;
-            
+            const rawTruckVal = document.getElementById('edit-cust-truck').value;
+            const newTruck = (rawTruckVal && !isNaN(parseInt(rawTruckVal, 10))) ? parseInt(rawTruckVal, 10) : null;
+
             if (!name) {
                 alert("Customer name is required.");
                 return;
             }
-            
+
             const btn = document.getElementById('btn-save-cust-details');
             const originalText = btn.innerHTML;
             btn.disabled = true;
             btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin"></i> Saving...';
-            
+
             try {
                 let orderChanged = (window._origEditTruck !== newTruck) || (window._origEditStopNumber !== newStopNum);
 
-                // 1. Update basic customer details
                 let res = await fetch('/api/update_customer_details', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
@@ -2104,22 +2204,24 @@
                     return;
                 }
 
-                // 2. If stop number or assigned truck changed, reorder route sequences
+                // 2. If stop number or assigned truck changed, reorder route sequences preserving unassigned status
                 if (orderChanged && data && data.routes) {
                     let newOrder = {};
-                    let numTrucks = data.routes.length;
-                    for (let t = 1; t <= numTrucks; t++) {
-                        let rIdx = t - 1;
-                        let list = (data.routes[rIdx] || []).filter(cId => {
-                            let cust = data.customers.find(x => x.id === cId);
-                            return cId > 0 && !(cust && cust.name === 'End Location / Depot');
+                    let groups = data.route_groups || [];
+                    if (groups.length === data.routes.length) {
+                        groups.forEach((grp, idx) => {
+                            let postKey = (grp.is_assigned && grp.truck_id != null) ? String(grp.truck_id) : grp.route_key;
+                            let list = (data.routes[idx] || []).filter(cId => {
+                                let cust = data.customers.find(x => x.id === cId);
+                                return cId > 0 && !(cust && cust.name === 'End Location / Depot') && cId !== id;
+                            });
+                            newOrder[postKey] = list;
                         });
-                        list = list.filter(cId => cId !== id);
-                        newOrder[t] = list;
                     }
-                    if (!newOrder[newTruck]) newOrder[newTruck] = [];
-                    let targetIndex = Math.max(0, Math.min(newStopNum - 1, newOrder[newTruck].length));
-                    newOrder[newTruck].splice(targetIndex, 0, id);
+                    let targetPostKey = (newTruck != null) ? String(newTruck) : (window._origEditRouteKey || 'unassigned_default');
+                    if (!newOrder[targetPostKey]) newOrder[targetPostKey] = [];
+                    let targetIndex = Math.max(0, Math.min(newStopNum - 1, newOrder[targetPostKey].length));
+                    newOrder[targetPostKey].splice(targetIndex, 0, id);
 
                     let reorderRes = await fetch('/api/update_route_manual', {
                         method: 'POST',

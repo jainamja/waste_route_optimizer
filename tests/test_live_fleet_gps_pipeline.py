@@ -442,11 +442,19 @@ def test_12_live_tracking_template_status_and_marker_contracts():
     assert 'formatRelativeAge(' in html
     assert 'classifyRouteStops(' in html
     assert 'window.liveTruckMarkers = liveTruckMarkers;' in html
-    assert 'window.lastKnownMarkers = lastKnownMarkers;' in html
+    assert 'lastKnownMarkers' not in html
+    assert 'createLastKnownMarkerIcon' not in html
+    assert 'toggleTruckTrail' not in html
+    assert 'activeTrailLayers' not in html
+    assert 'btn-trail-toggle' not in html
+    assert '/api/truck_telemetry' not in html
     assert 'id="stat-denom"' in html
     assert 'map-layers-legend' in html
+    legend_html = html.split("div.id = 'map-layers-legend';")[1].split('return div;')[0]
+    assert 'Last Known' not in legend_html
+    assert 'Trail' not in legend_html
     # getTruckCoords must never fall back to Ahmedabad center defaults
-    coords_fn = html.split('function getTruckCoords(')[1].split('function getValidLastKnownCoords(')[0]
+    coords_fn = html.split('function getTruckCoords(')[1].split('\n        function ')[0]
     assert '23.0225' not in coords_fn
     assert '72.5714' not in coords_fn
 
@@ -587,3 +595,120 @@ def test_14_five_minute_stale_vs_23_hour_offline_and_offline_old_record(client):
         assert off_hb.status_code == 200
         assert off_hb.get_json()['state']['trackingState'] == 'offline'
         assert off_hb.get_json()['state']['currentLat'] is None
+
+
+def test_15_live_drivers_and_skip_fb_token_fast_paths(client):
+    admin_tok, d1_tok, d1_id, _, d2_id = _tokens()
+
+    # 1. /api/live_drivers requires auth, scopes DRIVER to own record only, and serves summary to ADMIN
+    r_unauth = client.get('/api/live_drivers')
+    assert r_unauth.status_code == 401
+
+    r_drv = client.get('/api/live_drivers', headers={'Authorization': f'Bearer {d1_tok}'})
+    assert r_drv.status_code == 200
+    drv_list = r_drv.get_json()['drivers']
+    assert len(drv_list) == 1
+    assert drv_list[0]['id'] == d1_id
+    assert all(d['id'] != d2_id for d in drv_list)
+
+    r_adm = client.get('/api/live_drivers', headers={'Authorization': f'Bearer {admin_tok}'})
+    assert r_adm.status_code == 200
+    payload = r_adm.get_json()
+    assert payload.get('success') is True
+    assert isinstance(payload.get('drivers'), list)
+    d1_entry = next((d for d in payload['drivers'] if d['id'] == d1_id), None)
+    assert d1_entry is not None
+    assert d1_entry['truck_id'] == 11
+    assert 'password_hash' not in d1_entry
+
+    # 2. /api/live_fleet_status includes server_time and drivers array for ADMIN
+    r_fs = client.get('/api/live_fleet_status', headers={'Authorization': f'Bearer {admin_tok}'})
+    assert r_fs.status_code == 200
+    fs_json = r_fs.get_json()
+    assert fs_json.get('server_time', 0) > 1_000_000_000_000
+    assert isinstance(fs_json.get('drivers'), list)
+    assert any(d['id'] == d1_id and d['truck_id'] == 11 for d in fs_json['drivers'])
+
+    # 3. /api/resolve_token?skip_fb_token=1 must resolve driver assignment without invoking Firebase token exchange
+    with patch('waste_route_optimizer.create_firebase_custom_token') as mock_fb_tok, \
+         patch('waste_route_optimizer.get_firebase_token', return_value=None):
+        r_res = client.get(
+            f'/api/resolve_token?skip_fb_token=1&token={d1_tok}',
+            headers={'X-Driver-Token': d1_tok}
+        )
+        assert r_res.status_code == 200
+        res_json = r_res.get_json()
+        assert res_json['driver_id'] == d1_id
+        assert str(res_json['truck_id']) == '11'
+        assert res_json.get('firebase_custom_token') is None
+        mock_fb_tok.assert_not_called()
+
+    # 4. sync_firebase_to_sql must not raise UnboundLocalError on 'json' when routes payload arrives
+    with app.app_context():
+        tpl = SavedTemplate.query.filter_by(name='Pipeline Route Template').first()
+        if not tpl:
+            tpl = SavedTemplate(
+                name='Pipeline Route Template',
+                is_assigned_instance=True,
+                customers_json='[]',
+                metadata_json='{}',
+            )
+            db.session.add(tpl)
+            db.session.commit()
+        tpl_id = tpl.id
+
+    with patch('waste_route_optimizer.get_firebase_token', return_value=None), \
+         patch('waste_route_optimizer._fb_http_get') as mock_fb_get:
+        mock_fb_get.return_value.status_code = 200
+        mock_fb_get.return_value.json.return_value = {
+            f'tpl_{tpl_id}': [{'id': 999001, 'status': 'COMPLETED', 'confirmation': 'CONFIRMED', 'deliver_bag': False}]
+        }
+        import waste_route_optimizer as wro
+        wro.sync_firebase_to_sql()
+
+    with app.app_context():
+        SavedTemplate.query.filter_by(name='Pipeline Route Template').delete(synchronize_session=False)
+        db.session.commit()
+
+
+def test_16_light_mode_only_and_no_dark_toggle_or_selectors():
+    import os
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+    html_files = [
+        os.path.join(root, 'src', 'index.html'),
+        os.path.join(root, 'android', 'app', 'src', 'main', 'assets', 'public', 'index.html'),
+        os.path.join(root, 'templates', 'admin_dashboard.html'),
+        os.path.join(root, 'templates', 'driver_view.html'),
+        os.path.join(root, 'templates', 'live_dashboard.html'),
+        os.path.join(root, 'templates', 'live_tracking.html'),
+        os.path.join(root, 'templates', 'login.html'),
+        os.path.join(root, 'templates', 'privacy_policy.html'),
+        os.path.join(root, 'templates', 'register.html'),
+        os.path.join(root, 'templates', 'select_start_point.html'),
+    ]
+    for path in html_files:
+        with open(path, 'r', encoding='utf-8') as f:
+            txt = f.read()
+        assert '<meta name="color-scheme" content="light">' in txt, path
+        for forbidden in ('theme-toggle-btn', 'toggleTheme', 'fa-moon', '[data-theme="dark"]', 'prefers-color-scheme: dark'):
+            assert forbidden not in txt, f"{forbidden} found in {path}"
+
+    for static_rel in ('static/theme.css', 'static/theme.js'):
+        path = os.path.join(root, static_rel)
+        with open(path, 'r', encoding='utf-8') as f:
+            txt = f.read()
+        for forbidden in ('theme-toggle-btn', 'toggleTheme', 'fa-moon', '[data-theme="dark"]', 'prefers-color-scheme: dark'):
+            assert forbidden not in txt, f"{forbidden} found in {path}"
+    assert 'color-scheme: light;' in open(os.path.join(root, 'static', 'theme.css'), 'r', encoding='utf-8').read()
+    theme_js = open(os.path.join(root, 'static', 'theme.js'), 'r', encoding='utf-8').read()
+    assert "setAttribute('data-theme', 'light')" in theme_js
+    assert "removeItem('trashtrekyx_theme')" in theme_js
+
+    styles_xml = open(os.path.join(root, 'android', 'app', 'src', 'main', 'res', 'values', 'styles.xml'), 'r', encoding='utf-8').read()
+    assert 'DayNight' not in styles_xml
+    assert 'Theme.AppCompat.Light.NoActionBar' in styles_xml
+    assert 'forceDarkAllowed' in styles_xml
+
+    main_act = open(os.path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wasteroute', 'driver', 'MainActivity.java'), 'r', encoding='utf-8').read()
+    assert 'MODE_NIGHT_NO' in main_act
+    assert 'enforceLightModeWebView' in main_act

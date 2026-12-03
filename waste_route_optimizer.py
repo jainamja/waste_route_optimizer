@@ -1,5 +1,7 @@
 import os
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -13,6 +15,7 @@ from werkzeug.exceptions import HTTPException
 from docx import Document
 from aco_vrp import ACO_VRP
 import requests
+from requests.adapters import HTTPAdapter
 from functools import lru_cache
 import time
 import datetime
@@ -22,76 +25,129 @@ from flask_cors import CORS
 
 
 _firebase_token_cache = {"token": None, "expires": 0}
-def get_firebase_token():
-    import time, requests
-    global _firebase_token_cache
-    if _firebase_token_cache["token"] and time.time() < _firebase_token_cache["expires"]:
-        return _firebase_token_cache["token"]
-        
-    # Attempt 1: Authenticate via Firebase Admin SDK
-    admin_app = get_firebase_admin_app()
-    if admin_app:
-        # Step 1a: Attempt to fetch native Google OAuth2 access token for the service account.
-        # This token has full administrative root access to all RTDB nodes (bypasses security rules).
-        try:
-            cred = admin_app.credential
-            if hasattr(cred, 'get_access_token'):
-                token_info = cred.get_access_token()
-                if token_info and token_info.access_token:
-                    _firebase_token_cache["token"] = token_info.access_token
-                    exp = getattr(token_info, 'expiry', None)
-                    if isinstance(exp, (int, float)):
-                        _firebase_token_cache["expires"] = exp
-                    elif hasattr(exp, 'timestamp'):
-                        _firebase_token_cache["expires"] = exp.timestamp()
-                    else:
-                        _firebase_token_cache["expires"] = time.time() + 3000
-                    return _firebase_token_cache["token"]
-        except Exception as e:
-            try:
-                app.logger.warning(f"Firebase Admin OAuth2 access token fetch failed: {e}")
-            except Exception:
-                pass
+_firebase_token_lock = threading.Lock()
+_firebase_admin_backoff_until = 0.0
+_firebase_session_lock = threading.Lock()
+_firebase_http_session = None
+_firebase_mirror_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="fb-mirror")
+_fb_sync_throttle_lock = threading.Lock()
+_last_fb_route_sync_ts = 0.0
 
-        # Step 1b: Fallback to custom token exchange via Identity Toolkit
-        try:
-            from firebase_admin import auth as fb_auth
-            token_bytes = fb_auth.create_custom_token(
-                "server_admin",
-                developer_claims={"role": "ADMIN", "admin_id": "0"},
-                app=admin_app
-            )
-            custom_token = token_bytes.decode('utf-8') if isinstance(token_bytes, bytes) else token_bytes
-            
-            API_KEY = os.environ.get('FIREBASE_API_KEY', 'AIzaSyAhLnjh0gRa2pf29G90zr-6AMcjLjbQpPg')
-            auth_url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key={API_KEY}"
-            auth_res = requests.post(auth_url, json={"token": custom_token, "returnSecureToken": True}, timeout=6)
-            if auth_res.status_code == 200:
-                _firebase_token_cache["token"] = auth_res.json().get('idToken')
-                _firebase_token_cache["expires"] = time.time() + 3000 # 50 minutes
-                return _firebase_token_cache["token"]
-            else:
+
+def _get_firebase_http_session():
+    global _firebase_http_session
+    if _firebase_http_session is None:
+        with _firebase_session_lock:
+            if _firebase_http_session is None:
+                sess = requests.Session()
+                adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+                sess.mount("https://", adapter)
+                sess.mount("http://", adapter)
+                sess.headers.update({"Connection": "keep-alive"})
+                _firebase_http_session = sess
+    return _firebase_http_session
+
+
+def _fb_http_get(url, **kwargs):
+    if app.config.get('TESTING'):
+        return requests.get(url, **kwargs)
+    return _get_firebase_http_session().get(url, **kwargs)
+
+
+def _fb_http_patch(url, **kwargs):
+    if app.config.get('TESTING'):
+        return requests.patch(url, **kwargs)
+    return _get_firebase_http_session().patch(url, **kwargs)
+
+
+def _fb_http_post(url, **kwargs):
+    if app.config.get('TESTING'):
+        return requests.post(url, **kwargs)
+    return _get_firebase_http_session().post(url, **kwargs)
+
+
+def _fb_http_delete(url, **kwargs):
+    if app.config.get('TESTING'):
+        return requests.delete(url, **kwargs)
+    return _get_firebase_http_session().delete(url, **kwargs)
+
+
+def get_firebase_token():
+    global _firebase_token_cache, _firebase_admin_backoff_until
+    now = time.time()
+    if _firebase_token_cache["token"] and now < _firebase_token_cache["expires"]:
+        return _firebase_token_cache["token"]
+
+    with _firebase_token_lock:
+        now = time.time()
+        if _firebase_token_cache["token"] and now < _firebase_token_cache["expires"]:
+            return _firebase_token_cache["token"]
+
+        # Attempt 1: Authenticate via Firebase Admin SDK (skip repeated failing OAuth/custom-token calls during backoff)
+        admin_app = get_firebase_admin_app()
+        if admin_app and now >= _firebase_admin_backoff_until:
+            # Step 1a: Native Google OAuth2 access token for the service account.
+            try:
+                cred = admin_app.credential
+                if hasattr(cred, 'get_access_token'):
+                    token_info = cred.get_access_token()
+                    if token_info and token_info.access_token:
+                        _firebase_token_cache["token"] = token_info.access_token
+                        exp = getattr(token_info, 'expiry', None)
+                        if isinstance(exp, (int, float)):
+                            _firebase_token_cache["expires"] = exp
+                        elif hasattr(exp, 'timestamp'):
+                            _firebase_token_cache["expires"] = exp.timestamp()
+                        else:
+                            _firebase_token_cache["expires"] = now + 3000
+                        return _firebase_token_cache["token"]
+            except Exception as e:
                 try:
-                    app.logger.warning(f"Failed to exchange admin custom token: {auth_res.status_code} {auth_res.text}")
+                    app.logger.warning(f"Firebase Admin OAuth2 access token fetch failed: {e}")
                 except Exception:
                     pass
-        except Exception as e:
-            try:
-                app.logger.warning(f"Firebase Admin token minting failed in get_firebase_token: {e}")
-            except Exception:
-                pass
 
-    # Attempt 2: Fallback to anonymous auth only if Admin SDK credentials are not yet configured
-    API_KEY = os.environ.get('FIREBASE_API_KEY', 'AIzaSyAhLnjh0gRa2pf29G90zr-6AMcjLjbQpPg')
-    auth_url = f"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={API_KEY}"
-    try:
-        auth_res = requests.post(auth_url, json={"returnSecureToken": True}, timeout=6)
-        if auth_res.status_code == 200:
-            _firebase_token_cache["token"] = auth_res.json().get('idToken')
-            _firebase_token_cache["expires"] = time.time() + 3000 # 50 minutes
-            return _firebase_token_cache["token"]
-    except Exception:
-        pass
+            # Step 1b: Fallback to custom token exchange via Identity Toolkit
+            try:
+                from firebase_admin import auth as fb_auth
+                token_bytes = fb_auth.create_custom_token(
+                    "server_admin",
+                    developer_claims={"role": "ADMIN", "admin_id": "0"},
+                    app=admin_app
+                )
+                custom_token = token_bytes.decode('utf-8') if isinstance(token_bytes, bytes) else token_bytes
+
+                API_KEY = os.environ.get('FIREBASE_API_KEY', 'AIzaSyAhLnjh0gRa2pf29G90zr-6AMcjLjbQpPg')
+                auth_url = f"https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key={API_KEY}"
+                auth_res = _fb_http_post(auth_url, json={"token": custom_token, "returnSecureToken": True}, timeout=4)
+                if auth_res.status_code == 200:
+                    _firebase_token_cache["token"] = auth_res.json().get('idToken')
+                    _firebase_token_cache["expires"] = time.time() + 3000
+                    return _firebase_token_cache["token"]
+                else:
+                    _firebase_admin_backoff_until = time.time() + 300
+                    try:
+                        app.logger.warning(f"Failed to exchange admin custom token: {auth_res.status_code} {auth_res.text}")
+                    except Exception:
+                        pass
+            except Exception as e:
+                _firebase_admin_backoff_until = time.time() + 300
+                try:
+                    app.logger.warning(f"Firebase Admin token minting failed in get_firebase_token: {e}")
+                except Exception:
+                    pass
+
+        # Attempt 2: Fallback to anonymous auth only if Admin SDK credentials are not yet configured
+        API_KEY = os.environ.get('FIREBASE_API_KEY', 'AIzaSyAhLnjh0gRa2pf29G90zr-6AMcjLjbQpPg')
+        auth_url = f"https://identitytoolkit.googleapis.com/v1/accounts:signUp?key={API_KEY}"
+        try:
+            auth_res = _fb_http_post(auth_url, json={"returnSecureToken": True}, timeout=4)
+            if auth_res.status_code == 200:
+                _firebase_token_cache["token"] = auth_res.json().get('idToken')
+                _firebase_token_cache["expires"] = time.time() + 3000
+                return _firebase_token_cache["token"]
+        except Exception:
+            pass
     return None
 
 def get_firebase_auth_param(token=None):
@@ -386,6 +442,7 @@ class Customer(db.Model):
     coord_source = db.Column(db.String(20), default='UNKNOWN')
     is_manually_corrected = db.Column(db.Boolean, default=False)
     master_customer_id = db.Column(db.Integer, nullable=True)
+    deployed_route_key = db.Column(db.String(64), nullable=True, index=True)
 
 class Metadata(db.Model):
     __tablename__ = 'metadata_store'
@@ -908,7 +965,14 @@ with app.app_context():
     
     from sqlalchemy import text
     try:
+        db.session.execute(text("ALTER TABLE customers ADD COLUMN deployed_route_key VARCHAR(64);"))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+
+    try:
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_customers_truck_id ON customers (truck_id);"))
+        db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_customers_deployed_route_key ON customers (deployed_route_key);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_customers_status ON customers (status);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_saved_templates_assigned ON saved_templates (is_assigned_instance);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_assignment_outbox_driver_id ON assignment_outbox (driver_id);"))
@@ -3674,153 +3738,168 @@ def allocate_customer_id(raw_id, is_depot, truck_id, existing_ids, max_id_tracke
         existing_ids.add(cid)
         return cid
 
+def _compute_metrics_for_stops(stops, start_coord_str, end_coord_str=None):
+    from geopy.distance import geodesic
+    if not stops:
+        return 0, 0
+    depots = [s for s in stops if (s.id <= -1000 or s.name == 'End Location / Depot') and s.lat is not None and s.lng is not None]
+    real_stops = [
+        s for s in stops
+        if s.id > -1000 and s.name != 'End Location / Depot'
+        and not (s.confirmation == 'CANCELLED' and not getattr(s, 'deliver_bag', False))
+        and s.lat is not None and s.lng is not None
+    ]
+    depot_stop = depots[-1] if depots and depots[-1].lat is not None and depots[-1].lng is not None else None
+    if len(real_stops) == 0:
+        return 0, 0
+
+    try:
+        slat, slng = map(float, str(start_coord_str).split(','))
+    except Exception:
+        slat, slng = real_stops[0].lat, real_stops[0].lng
+
+    waypoints = [(slat, slng)]
+    for s in real_stops:
+        waypoints.append((s.lat, s.lng))
+    if depot_stop:
+        waypoints.append((depot_stop.lat, depot_stop.lng))
+    elif end_coord_str:
+        try:
+            elat, elng = map(float, str(end_coord_str).split(','))
+            waypoints.append((elat, elng))
+        except Exception:
+            pass
+
+    truck_dist = 0
+    truck_time = 300 * len(real_stops)
+    gmaps_key = os.environ.get('GMAPS_API_KEY')
+    chunk_size = 90
+    for i in range(0, len(waypoints) - 1, chunk_size - 1):
+        chunk = waypoints[i:i + chunk_size]
+        if len(chunk) < 2:
+            break
+        success = False
+        if gmaps_key:
+            try:
+                for j in range(len(chunk) - 1):
+                    c1, c2 = chunk[j], chunk[j + 1]
+                    key = ((round(c1[0], 5), round(c1[1], 5)), (round(c2[0], 5), round(c2[1], 5)))
+                    if key in leg_cache:
+                        t, d = leg_cache[key]
+                    else:
+                        url = f"https://maps.googleapis.com/maps/api/distancematrix/json?origins={c1[0]},{c1[1]}&destinations={c2[0]},{c2[1]}&key={gmaps_key}"
+                        resp = requests.get(url, timeout=8).json()
+                        row = resp.get('rows', [{}])[0].get('elements', [{}])[0]
+                        if row.get('status') == 'OK':
+                            d = row['distance']['value']
+                            t = row['duration']['value']
+                            leg_cache[key] = (t, d)
+                        else:
+                            raise Exception("GMAPS fail")
+                    truck_dist += d
+                    truck_time += t
+                success = True
+            except Exception as e:
+                print(f"GMAPS Error in recompute: {e}")
+
+        if not success and not gmaps_key:
+            coords_str = ";".join([f"{lon},{lat}" for lat, lon in chunk])
+            osrm_url = f"https://router.project-osrm.org/route/v1/driving/{coords_str}?overview=false"
+            try:
+                resp = requests.get(osrm_url, timeout=8)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if data.get('code') == 'Ok' and data.get('routes'):
+                        legs = data['routes'][0].get('legs', [])
+                        if len(legs) == len(chunk) - 1:
+                            for leg in legs:
+                                truck_dist += leg['distance']
+                                truck_time += leg['duration']
+                            success = True
+            except Exception as e:
+                print(f"OSRM Error in recompute: {e}")
+
+        if not success:
+            for j in range(len(chunk) - 1):
+                c1, c2 = chunk[j], chunk[j + 1]
+                key = ((round(c1[0], 5), round(c1[1], 5)), (round(c2[0], 5), round(c2[1], 5)))
+                if key not in leg_cache:
+                    dist_m = geodesic(c1, c2).meters
+                    leg_cache[key] = (dist_m / 10.0, dist_m)
+                t, d = leg_cache[key]
+                truck_dist += d
+                truck_time += t
+    return int(truck_time), int(truck_dist)
+
+
 def recompute_route_metrics():
     import json
-    from geopy.distance import geodesic
     try:
         start_meta = Metadata.query.filter_by(key='start_coords').first()
-        if not start_meta or not start_meta.value:
-            return
-            
-        start_coords = json.loads(start_meta.value)
-        
+        start_coords = json.loads(start_meta.value) if (start_meta and start_meta.value) else ['23.0225, 72.5714']
+        if not start_coords:
+            start_coords = ['23.0225, 72.5714']
+
         ws_meta = Metadata.query.filter_by(key='workspace_truck_ids').first()
         ws_trucks = None
         if ws_meta and ws_meta.value:
             try:
                 ws_trucks = json.loads(ws_meta.value)
-            except:
+            except Exception:
                 ws_trucks = None
-                
-        q = Customer.query.filter(Customer.truck_id != None)
-        if ws_trucks:
-            q = q.filter(Customer.truck_id.in_(ws_trucks))
-        customers = q.order_by(Customer.truck_id, Customer.stop_number).all()
-        truck_map = {}
-        for c in customers:
-            if c.truck_id not in truck_map:
-                truck_map[c.truck_id] = []
-            truck_map[c.truck_id].append(c)
-            
-        if not truck_map:
-            return
-            
-        sorted_trucks = sorted(truck_map.keys())
+
         route_times = []
         route_distances = []
-        
-        gmaps_key = os.environ.get('GMAPS_API_KEY')
-        
-        for idx, truck_id in enumerate(sorted_trucks):
-            stops = truck_map[truck_id]
-            if not stops:
-                route_times.append(0)
-                route_distances.append(0)
-                continue
-                
-            depots = [s for s in stops if (s.id <= -1000 or s.name == 'End Location / Depot') and s.lat is not None and s.lng is not None]
-            real_stops = [s for s in stops if s.id > -1000 and s.name != 'End Location / Depot' and not (s.confirmation == 'CANCELLED' and not getattr(s, 'deliver_bag', False)) and s.lat is not None and s.lng is not None]
-            depot_stop = depots[-1] if depots and depots[-1].lat is not None and depots[-1].lng is not None else None
-            
-            start_idx = min(idx, len(start_coords) - 1)
-            slat, slng = map(float, start_coords[start_idx].split(','))
-            
-            waypoints = [(slat, slng)]
-            for s in real_stops:
-                waypoints.append((s.lat, s.lng))
-            if depot_stop:
-                waypoints.append((depot_stop.lat, depot_stop.lng))
-                
-            if len(real_stops) == 0:
-                route_times.append(0)
-                route_distances.append(0)
-                continue
-                
-            truck_dist = 0
-            truck_time = 300 * len(real_stops) # 300s per real stop
-            
-            chunk_size = 90
-            for i in range(0, len(waypoints) - 1, chunk_size - 1):
-                chunk = waypoints[i:i + chunk_size]
-                if len(chunk) < 2:
-                    break
-                    
-                success = False
-                if gmaps_key:
-                    try:
-                        for j in range(len(chunk) - 1):
-                            c1 = chunk[j]
-                            c2 = chunk[j+1]
-                            rounded1 = (round(c1[0], 5), round(c1[1], 5))
-                            rounded2 = (round(c2[0], 5), round(c2[1], 5))
-                            key = (rounded1, rounded2)
-                            if key in leg_cache:
-                                t, d = leg_cache[key]
-                                truck_dist += d
-                                truck_time += t
-                            else:
-                                url = f"https://maps.googleapis.com/maps/api/distancematrix/json?origins={c1[0]},{c1[1]}&destinations={c2[0]},{c2[1]}&key={gmaps_key}"
-                                resp = requests.get(url, timeout=8).json()
-                                row = resp.get('rows', [{}])[0].get('elements', [{}])[0]
-                                if row.get('status') == 'OK':
-                                    d = row['distance']['value']
-                                    t = row['duration']['value']
-                                    leg_cache[key] = (t, d)
-                                    truck_dist += d
-                                    truck_time += t
-                                else:
-                                    raise Exception("GMAPS fail")
-                        success = True
-                    except Exception as e:
-                        print(f"GMAPS Error in recompute: {e}")
-                
-                if not success and not gmaps_key:
-                    coords_str = ";".join([f"{lon},{lat}" for lat, lon in chunk])
-                    osrm_url = f"https://router.project-osrm.org/route/v1/driving/{coords_str}?overview=false"
-                    try:
-                        resp = requests.get(osrm_url, timeout=8)
-                        if resp.status_code == 200:
-                            data = resp.json()
-                            if data.get('code') == 'Ok' and data.get('routes'):
-                                legs = data['routes'][0].get('legs', [])
-                                if len(legs) == len(chunk) - 1:
-                                    for leg in legs:
-                                        truck_dist += leg['distance']
-                                        truck_time += leg['duration']
-                                    success = True
-                    except Exception as e:
-                        print(f"OSRM Error in recompute: {e}")
-                
-                if not success:
-                    for j in range(len(chunk) - 1):
-                        c1 = chunk[j]
-                        c2 = chunk[j+1]
-                        rounded1 = (round(c1[0], 5), round(c1[1], 5))
-                        rounded2 = (round(c2[0], 5), round(c2[1], 5))
-                        key = (rounded1, rounded2)
-                        if key not in leg_cache:
-                            dist_m = geodesic(c1, c2).meters
-                            time_s = dist_m / 10.0
-                            leg_cache[key] = (time_s, dist_m)
-                        t, d = leg_cache[key]
-                        truck_dist += d
-                        truck_time += t
 
-            route_times.append(int(truck_time))
-            route_distances.append(int(truck_dist))
-            
+        # 1. Assigned workspace trucks
+        if ws_trucks is None or len(ws_trucks) > 0:
+            q = Customer.query.filter(Customer.truck_id != None)
+            if ws_trucks:
+                q = q.filter(Customer.truck_id.in_(ws_trucks))
+            customers = q.order_by(Customer.truck_id, Customer.stop_number).all()
+            truck_map = {}
+            for c in customers:
+                truck_map.setdefault(c.truck_id, []).append(c)
+
+            for idx, truck_id in enumerate(sorted(truck_map.keys())):
+                start_idx = min(idx, len(start_coords) - 1)
+                t_s, d_m = _compute_metrics_for_stops(truck_map[truck_id], start_coords[start_idx])
+                route_times.append(t_s)
+                route_distances.append(d_m)
+
+        # 2. Unassigned deployed routes
+        unassigned_stops = Customer.query.filter(Customer.truck_id.is_(None)).order_by(Customer.stop_number.asc()).all()
+        if unassigned_stops:
+            unassigned_map = {}
+            for c in unassigned_stops:
+                rk = c.deployed_route_key or 'unassigned_default'
+                unassigned_map.setdefault(rk, []).append(c)
+            ua_meta_row = Metadata.query.filter_by(key='unassigned_routes').first()
+            ua_list = json.loads(ua_meta_row.value) if (ua_meta_row and ua_meta_row.value) else []
+            ua_by_key = {u.get('route_key'): u for u in ua_list if isinstance(u, dict) and u.get('route_key')}
+            for rk, stops in unassigned_map.items():
+                ua_entry = ua_by_key.get(rk, {})
+                s_coord = ua_entry.get('start_coord') or start_coords[0]
+                e_coord = ua_entry.get('end_coord')
+                t_s, d_m = _compute_metrics_for_stops(stops, s_coord, e_coord)
+                if rk in ua_by_key:
+                    ua_by_key[rk]['duration_s'] = t_s
+                    ua_by_key[rk]['distance_m'] = d_m
+            if ua_meta_row:
+                ua_meta_row.value = json.dumps(ua_list)
+
         meta_times = Metadata.query.filter_by(key='route_times').first()
         if not meta_times:
             meta_times = Metadata(key='route_times')
             db.session.add(meta_times)
         meta_times.value = json.dumps(route_times)
-        
+
         meta_dists = Metadata.query.filter_by(key='route_distances').first()
         if not meta_dists:
             meta_dists = Metadata(key='route_distances')
             db.session.add(meta_dists)
         meta_dists.value = json.dumps(route_distances)
-        
+
         db.session.commit()
     except Exception as e:
         try:
@@ -4380,6 +4459,11 @@ def driver_login():
             'auth_url': f"/api/admin_token_auth?token={auth_token}&next=/dashboard"
         })
     elif user.role == 'DRIVER':
+        stop_count = 0
+        has_assigned_route = False
+        if user.truck_id is not None:
+            stop_count = Customer.query.filter(Customer.truck_id == user.truck_id, Customer.id > -1000).count()
+            has_assigned_route = bool(user.assigned_template_id and stop_count > 0)
         return jsonify({
             'success': True,
             'role': 'DRIVER',
@@ -4388,7 +4472,9 @@ def driver_login():
             'user_id': user.id,
             'name': user.name,
             'username': user.username,
-            'truck_id': str(user.truck_id) if user.truck_id is not None else None
+            'truck_id': str(user.truck_id) if user.truck_id is not None else None,
+            'has_assigned_route': has_assigned_route,
+            'stop_count': stop_count
         })
     else:
         return jsonify({'error': f"Role '{user.role}' not permitted in mobile app"}), 403
@@ -5365,26 +5451,33 @@ def assign_driver():
     import json
     data = request.get_json(silent=True) or {}
     driver_id = data.get('driver_id')
-    truck_id = data.get('truck_id')
-    confirmations = data.get('confirmations') # optional dict
-    deliver_bags = data.get('deliver_bags') # optional dict
-    
-    if not truck_id:
+    raw_truck_id = data.get('truck_id')
+    route_key = data.get('route_key')
+    confirmations = data.get('confirmations')  # optional dict
+    deliver_bags = data.get('deliver_bags')  # optional dict
+
+    truck_id = None
+    if raw_truck_id is not None and str(raw_truck_id).strip() not in ('', 'None', 'null', 'unassigned'):
+        try:
+            truck_id = int(raw_truck_id)
+        except Exception:
+            return jsonify({'error': 'Invalid truck_id'}), 400
+
+    # Assigning/updating an unassigned route requires route_key when truck_id is absent
+    is_unassigned_route_op = (truck_id is None and bool(route_key))
+    if truck_id is None and not route_key:
         return jsonify({'error': 'Missing truck_id'}), 400
-    try:
-        truck_id = int(truck_id)
-    except:
-        return jsonify({'error': 'Invalid truck_id'}), 400
-        
+
     refused_cancel = []
     firebase_patch_data = {}
 
-    def _apply_confirmations_and_bags():
+    def _apply_confirmations_and_bags(target_customers):
         if confirmations is not None or deliver_bags is not None:
-            customers_on_truck = Customer.query.filter_by(truck_id=truck_id).all()
-            for c in customers_on_truck:
-                if c.id < 0: continue # Ignore depot rows
-                if getattr(c, 'customer_status', 'ACTIVE') == 'INACTIVE': continue
+            for c in target_customers:
+                if c.id < 0:
+                    continue  # Ignore depot rows
+                if getattr(c, 'customer_status', 'ACTIVE') == 'INACTIVE':
+                    continue
 
                 if confirmations is not None:
                     c_val = confirmations.get(str(c.id))
@@ -5402,16 +5495,49 @@ def assign_driver():
                     c.deliver_bag = bag_val
                     firebase_patch_data[f"{c.id}/deliver_bag"] = bag_val
 
+    # Unassigned confirmations-only update (no driver_id selected yet)
+    if is_unassigned_route_op and not driver_id:
+        ua_q = Customer.query.filter(Customer.truck_id.is_(None))
+        if route_key:
+            ua_q = ua_q.filter(Customer.deployed_route_key == str(route_key))
+        ua_custs = ua_q.all()
+        if not ua_custs:
+            return jsonify({'error': 'Unassigned route not found'}), 404
+        _apply_confirmations_and_bags(ua_custs)
+        try:
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            return jsonify({'success': False, 'error': f"Database commit failed: {str(e)}"}), 500
+        recompute_route_metrics()
+        return jsonify({'success': True, 'unassigned': True, 'firebase_synced': True, 'refused_cancel': refused_cancel})
+
     driver = None
+    unassigned_template_name = None
     if driver_id:
         with assignment_coordination_guard():
             try:
                 driver = db.session.get(User, int(driver_id))
-            except:
+            except Exception:
                 driver = None
             if not driver or driver.role != 'DRIVER':
                 return jsonify({'error': 'Driver not found'}), 404
-                
+
+            # For unassigned route deployment -> retrieve driver's ACTUAL associated truck
+            if truck_id is None:
+                if driver.truck_id is None:
+                    return jsonify({'error': 'Selected driver does not have an assigned truck configured.'}), 400
+                truck_id = int(driver.truck_id)
+
+            unassigned_to_bind = []
+            if is_unassigned_route_op:
+                ua_q = Customer.query.filter(Customer.truck_id.is_(None))
+                if route_key:
+                    ua_q = ua_q.filter(Customer.deployed_route_key == str(route_key))
+                unassigned_to_bind = ua_q.order_by(Customer.stop_number.asc()).all()
+                if not unassigned_to_bind:
+                    return jsonify({'error': 'Unassigned route stops not found'}), 404
+
             old_truck_id = driver.truck_id
             evicted = User.query.filter(User.role == 'DRIVER', User.truck_id == truck_id, User.id != driver.id).all()
 
@@ -5503,22 +5629,55 @@ def assign_driver():
             else:
                 d_led.last_revision = max(d_led.last_revision or 0, d_rev)
                 d_led.is_active = True
-            
+
+            # Bind unassigned stops to the driver's actual truck preserving exact stop_number order
+            if is_unassigned_route_op and unassigned_to_bind:
+                Customer.query.filter_by(truck_id=truck_id).delete(synchronize_session=False)
+                db.session.flush()
+                for c in unassigned_to_bind:
+                    c.truck_id = truck_id
+                    c.deployed_route_key = None
+
+                # Remove bound route from unassigned_routes metadata & register truck_id in workspace_truck_ids
+                ua_meta_row = Metadata.query.filter_by(key='unassigned_routes').first()
+                if ua_meta_row and ua_meta_row.value:
+                    try:
+                        ua_list = json.loads(ua_meta_row.value)
+                        matched_meta = next((u for u in ua_list if u.get('route_key') == route_key), None)
+                        if matched_meta and matched_meta.get('template_name'):
+                            unassigned_template_name = matched_meta.get('template_name')
+                        remaining_ua = [u for u in ua_list if u.get('route_key') != route_key] if route_key else []
+                        ua_meta_row.value = json.dumps(remaining_ua)
+                    except Exception:
+                        pass
+
+                ws_row = Metadata.query.filter_by(key='workspace_truck_ids').first()
+                try:
+                    cur_ws = json.loads(ws_row.value) if (ws_row and ws_row.value) else []
+                except Exception:
+                    cur_ws = []
+                if truck_id not in cur_ws:
+                    cur_ws.append(truck_id)
+                if ws_row:
+                    ws_row.value = json.dumps(cur_ws)
+                else:
+                    db.session.add(Metadata(key='workspace_truck_ids', value=json.dumps(cur_ws)))
+
             # Dedicated assigned instance for this driver
             ws_meta = Metadata.query.filter_by(key='workspace_truck_ids').first()
             ws_trucks = []
             if ws_meta and ws_meta.value:
                 try:
                     ws_trucks = json.loads(ws_meta.value)
-                except:
+                except Exception:
                     ws_trucks = []
 
             curr = Metadata.query.filter_by(key='current_template_id').first()
-            template_name = None
-            if curr and curr.value and (not ws_trucks or truck_id in ws_trucks):
+            template_name = unassigned_template_name
+            if not template_name and curr and curr.value and (not ws_trucks or truck_id in ws_trucks):
                 try:
                     master_t = db.session.get(SavedTemplate, int(curr.value))
-                except:
+                except Exception:
                     master_t = None
                 if master_t:
                     template_name = master_t.name
@@ -5529,13 +5688,14 @@ def assign_driver():
             if not template_name:
                 template_name = f"Route - {driver.name or driver.username} (Truck {truck_id})"
 
-            _apply_confirmations_and_bags()
+            customers_on_truck = Customer.query.filter_by(truck_id=truck_id).all()
+            _apply_confirmations_and_bags(customers_on_truck)
 
             cust_rows = Customer.query.filter_by(truck_id=truck_id).order_by(Customer.stop_number.asc()).all()
             cust_list = [{
                 'id': c.id, 'name': c.name, 'phone': c.phone, 'address': c.address,
                 'location_url': c.location_url, 'lat': c.lat, 'lng': c.lng,
-                'status': c.status, 'truck_id': 1, 'stop_number': c.stop_number,
+                'status': c.status, 'truck_id': truck_id, 'stop_number': c.stop_number,
                 'confirmation': c.confirmation if c.confirmation else 'NOT_CONFIRMED',
                 'deliver_bag': bool(getattr(c, 'deliver_bag', False)),
                 'customer_status': getattr(c, 'customer_status', 'ACTIVE') or 'ACTIVE',
@@ -5617,7 +5777,8 @@ def assign_driver():
             else:
                 complete_assignment_intent(op_id, commit=True)
     else:
-        _apply_confirmations_and_bags()
+        customers_on_truck = Customer.query.filter_by(truck_id=truck_id).all()
+        _apply_confirmations_and_bags(customers_on_truck)
         try:
             db.session.commit()
         except Exception as e:
@@ -5687,7 +5848,14 @@ def assign_driver():
         app.logger.error(f"Final commit failed in assign_driver: {e}")
         return jsonify({'success': False, 'error': f"Failed to persist route assignment: {str(e)}"}), 500
     
-    return jsonify({'success': True, 'firebase_synced': firebase_synced, 'refused_cancel': refused_cancel})
+    return jsonify({
+        'success': True,
+        'truck_id': truck_id,
+        'driver_id': driver.id if driver else None,
+        'driver_name': (driver.name or driver.username) if driver else None,
+        'firebase_synced': firebase_synced,
+        'refused_cancel': refused_cancel
+    })
 
 
 
@@ -5705,9 +5873,39 @@ def driver_view():
     resp.headers['Pragma'] = 'no-cache'
     return resp
 
-def sync_firebase_to_sql(template_id=None):
+def build_live_drivers_summary():
+    """Return driver roster and route template assignments in 2 indexed queries (zero N+1 lookups)."""
+    drivers = User.query.filter_by(role='DRIVER').all()
+    tmpl_ids = {d.assigned_template_id for d in drivers if getattr(d, 'assigned_template_id', None)}
+    tmpl_names = {}
+    if tmpl_ids:
+        rows = db.session.query(SavedTemplate.id, SavedTemplate.name).filter(SavedTemplate.id.in_(list(tmpl_ids))).all()
+        tmpl_names = {tid: tname for tid, tname in rows}
+    drivers_data = []
+    for d in drivers:
+        atid = getattr(d, 'assigned_template_id', None)
+        assigned_name = tmpl_names.get(atid, "No Route Assigned") if atid else "No Route Assigned"
+        drivers_data.append({
+            'id': d.id,
+            'username': d.username,
+            'name': d.name,
+            'truck_id': d.truck_id,
+            'assigned_template_id': atid,
+            'assigned_template_name': assigned_name
+        })
+    return drivers_data
+
+
+def sync_firebase_to_sql(template_id=None, force=False):
+    global _last_fb_route_sync_ts
     try:
-        import requests
+        if not force and not app.config.get('TESTING') and template_id is None:
+            now_mono = time.monotonic()
+            with _fb_sync_throttle_lock:
+                if (now_mono - _last_fb_route_sync_ts) < 5.0:
+                    return
+                _last_fb_route_sync_ts = now_mono
+
         firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
         id_token = get_firebase_token()
         if not id_token:
@@ -5730,14 +5928,13 @@ def sync_firebase_to_sql(template_id=None):
                 ws_meta = Metadata.query.filter_by(key='workspace_truck_ids').first()
                 if ws_meta and ws_meta.value:
                     try:
-                        import json
                         ws_trucks = set(str(x) for x in json.loads(ws_meta.value))
                         active_trucks = active_trucks - ws_trucks
                     except:
                         pass
             truck_ids_to_sync = list(active_trucks)
         
-        res = requests.get(f"{firebase_url}/routes.json?{get_firebase_auth_param(id_token)}", timeout=8)
+        res = _fb_http_get(f"{firebase_url}/routes.json?{get_firebase_auth_param(id_token)}", timeout=4)
         if res.status_code == 200:
             routes_data = res.json()
             if routes_data:
@@ -5889,10 +6086,11 @@ def get_data():
         end_coords = ['23.0225, 72.5714']
         
     query = Customer.query
+    ws_trucks_filter = None
     if req_truck_id:
         try:
             query = query.filter(Customer.truck_id == int(req_truck_id))
-        except:
+        except Exception:
             pass
     elif template_id:
         drivers = User.query.filter_by(assigned_template_id=template_id).all()
@@ -5902,20 +6100,44 @@ def get_data():
         try:
             ws_trucks = json.loads(metadata['workspace_truck_ids'])
             if ws_trucks is not None:
-                query = query.filter(Customer.truck_id.in_(ws_trucks))
-        except:
+                ws_trucks_filter = [int(t) for t in ws_trucks if t is not None]
+                if ws_trucks_filter:
+                    query = query.filter(db.or_(Customer.truck_id.is_(None), Customer.truck_id.in_(ws_trucks_filter)))
+                else:
+                    query = query.filter(Customer.truck_id.is_(None))
+        except Exception:
             pass
-        
+
     customers_db = query.order_by(Customer.truck_id.asc(), Customer.stop_number.asc()).all()
-    
+
+    drivers_data = build_live_drivers_summary()
+    driver_by_truck = {}
+    for dd in drivers_data:
+        if dd.get('truck_id') is not None and dd.get('assigned_template_id'):
+            driver_by_truck[int(dd['truck_id'])] = dd
+
+    unassigned_meta_list = []
+    if 'unassigned_routes' in metadata and metadata['unassigned_routes']:
+        try:
+            unassigned_meta_list = json.loads(metadata['unassigned_routes'])
+        except Exception:
+            unassigned_meta_list = []
+    unassigned_meta_by_key = {
+        u.get('route_key'): u for u in unassigned_meta_list
+        if isinstance(u, dict) and u.get('route_key')
+    }
+
     customers = []
-    routes_dict = {}
-    
+    assigned_routes_dict = {}
+    unassigned_routes_dict = {}
+
     for r in customers_db:
+        r_key = None if r.truck_id is not None else (getattr(r, 'deployed_route_key', None) or 'unassigned_default')
         customers.append({
             'id': r.id, 'name': r.name, 'phone': r.phone, 'address': r.address,
             'location_url': r.location_url, 'lat': r.lat, 'lng': r.lng,
             'status': r.status, 'truck': r.truck_id, 'stop_number': r.stop_number,
+            'route_key': r_key if r_key is not None else f"truck_{r.truck_id}",
             'confirmation': r.confirmation if r.confirmation else 'NOT_CONFIRMED',
             'deliver_bag': bool(getattr(r, 'deliver_bag', False)),
             'customer_status': getattr(r, 'customer_status', 'ACTIVE') or 'ACTIVE',
@@ -5923,40 +6145,73 @@ def get_data():
             'coord_source': getattr(r, 'coord_source', 'UNKNOWN') or 'UNKNOWN',
             'is_manually_corrected': getattr(r, 'is_manually_corrected', False) or False
         })
-        t_id = r.truck_id
-        if t_id not in routes_dict: routes_dict[t_id] = []
-        routes_dict[t_id].append(r.id)
-        
-    routes = [routes_dict[t_id] for t_id in sorted(routes_dict.keys(), key=lambda x: x if x is not None else 999999)]
-    
+        if r.truck_id is not None:
+            assigned_routes_dict.setdefault(r.truck_id, []).append(r.id)
+        else:
+            unassigned_routes_dict.setdefault(r_key, []).append(r.id)
+
+    assigned_times = json.loads(metadata['route_times']) if 'route_times' in metadata else []
+    assigned_distances = json.loads(metadata['route_distances']) if 'route_distances' in metadata else []
+
+    routes = []
+    route_groups = []
     route_times = []
-    if 'route_times' in metadata:
-        route_times = json.loads(metadata['route_times'])
-        
     route_distances = []
-    if 'route_distances' in metadata:
-        route_distances = json.loads(metadata['route_distances'])
-        
+
+    sorted_assigned_tids = sorted(assigned_routes_dict.keys())
+    for idx, t_id in enumerate(sorted_assigned_tids):
+        routes.append(assigned_routes_dict[t_id])
+        drv = driver_by_truck.get(int(t_id))
+        t_dist = assigned_distances[idx] if idx < len(assigned_distances) else 0
+        t_time = assigned_times[idx] if idx < len(assigned_times) else 0
+        route_distances.append(t_dist)
+        route_times.append(t_time)
+        route_groups.append({
+            'route_key': f"truck_{t_id}",
+            'is_assigned': True,
+            'status': 'ASSIGNED',
+            'truck_id': int(t_id),
+            'driver_id': drv.get('id') if drv else None,
+            'driver_name': drv.get('name') or drv.get('username') if drv else None,
+            'template_id': drv.get('assigned_template_id') if drv else None,
+            'template_name': (drv.get('assigned_template_name') if drv else None) or metadata.get('current_template_name'),
+            'distance_m': t_dist,
+            'duration_s': t_time,
+            'start_coord': start_coords[min(idx, len(start_coords) - 1)] if start_coords else '23.0225, 72.5714',
+            'end_coord': end_coords[min(idx, len(end_coords) - 1)] if end_coords else '23.0225, 72.5714'
+        })
+
+    # Append unassigned deployed routes (ordered cleanly using Metadata ordering first)
+    ordered_ua_keys = [u.get('route_key') for u in unassigned_meta_list if u.get('route_key') in unassigned_routes_dict]
+    for rk in unassigned_routes_dict.keys():
+        if rk not in ordered_ua_keys:
+            ordered_ua_keys.append(rk)
+
+    for rk in ordered_ua_keys:
+        ua_meta = unassigned_meta_by_key.get(rk, {})
+        routes.append(unassigned_routes_dict[rk])
+        ua_dist = int(ua_meta.get('distance_m') or 0)
+        ua_time = int(ua_meta.get('duration_s') or 0)
+        route_distances.append(ua_dist)
+        route_times.append(ua_time)
+        route_groups.append({
+            'route_key': rk,
+            'is_assigned': False,
+            'status': 'UNASSIGNED',
+            'truck_id': None,
+            'driver_id': None,
+            'driver_name': None,
+            'template_id': ua_meta.get('template_id') or metadata.get('current_template_id'),
+            'template_name': ua_meta.get('template_name') or metadata.get('current_template_name') or 'Deployed Route',
+            'distance_m': ua_dist,
+            'duration_s': ua_time,
+            'start_coord': ua_meta.get('start_coord') or (start_coords[0] if start_coords else '23.0225, 72.5714'),
+            'end_coord': ua_meta.get('end_coord') or (end_coords[0] if end_coords else '23.0225, 72.5714')
+        })
+
     driver_tokens = {}
     if 'driver_tokens' in metadata:
         driver_tokens = json.loads(metadata['driver_tokens'])
-
-    drivers = User.query.filter_by(role='DRIVER').all()
-    drivers_data = []
-    for d in drivers:
-        assigned_name = "No Route Assigned"
-        if getattr(d, 'assigned_template_id', None):
-            t = db.session.get(SavedTemplate, d.assigned_template_id)
-            if t: assigned_name = t.name
-            
-        drivers_data.append({
-            'id': d.id,
-            'username': d.username,
-            'name': d.name,
-            'truck_id': d.truck_id,
-            'assigned_template_id': getattr(d, 'assigned_template_id', None),
-            'assigned_template_name': assigned_name
-        })
 
     # Calculate identical coordinate warnings for 3+ identical geocoded/default stops
     identical_coord_warnings = []
@@ -5981,17 +6236,50 @@ def get_data():
         'customers': customers,
         'identical_coord_warnings': identical_coord_warnings,
         'routes': routes,
+        'route_groups': route_groups,
         'route_times': route_times,
         'route_distances': route_distances,
         'start_coords': start_coords,
         'end_coords': end_coords,
         'driver_tokens': driver_tokens,
         'drivers': drivers_data,
+        'assigned_count': len(sorted_assigned_tids),
+        'unassigned_count': len(ordered_ua_keys),
         'is_from_template': metadata.get('is_from_template') == 'true',
         'current_template_id': metadata.get('current_template_id'),
         'current_template_name': metadata.get('current_template_name'),
         'outlier_warnings': json.loads(metadata.get('outlier_warnings', '[]'))
     })
+
+
+@app.route('/api/live_drivers', methods=['GET'])
+def api_live_drivers():
+    """Fast SQL-only endpoint returning driver profiles and truck/route assignments for Live Tracking."""
+    caller = get_authenticated_identity()
+    if not caller or not getattr(caller, 'is_active', True):
+        return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
+    if caller.role == 'ADMIN':
+        if not (user_has_permission(caller, 'tracking.view_map') or
+                user_has_permission(caller, 'tracking.view_trucks') or
+                user_has_permission(caller, 'tracking.view_driver_progress') or
+                user_has_permission(caller, 'routes.view')):
+            return jsonify({'error': 'Forbidden: Insufficient permissions'}), 403
+        return jsonify({'success': True, 'drivers': build_live_drivers_summary()})
+    elif caller.role == 'DRIVER':
+        d_item = {
+            'id': caller.id,
+            'username': caller.username,
+            'name': caller.name,
+            'truck_id': caller.truck_id,
+            'assigned_template_id': getattr(caller, 'assigned_template_id', None),
+            'assigned_template_name': None
+        }
+        if d_item['assigned_template_id']:
+            t = db.session.get(SavedTemplate, d_item['assigned_template_id'])
+            if t:
+                d_item['assigned_template_name'] = t.name
+        return jsonify({'success': True, 'drivers': [d_item]})
+    return jsonify({'error': 'Forbidden: Access denied'}), 403
 
 @app.route('/api/mark_completed/<int:customer_id>', methods=['POST'])
 @login_required
@@ -6026,9 +6314,14 @@ def mark_completed(customer_id):
         
     return jsonify({'success': True, 'status': 'COMPLETED'})
 
+_stale_route_wipe_ts = {}
+_stale_route_wipe_lock = threading.Lock()
+
+
 @app.route('/api/resolve_token')
 def resolve_token():
     token = request.args.get('token')
+    skip_fb_token = request.args.get('skip_fb_token') in ('1', 'true', 'yes')
     if not token:
         auth_header = request.headers.get('Authorization', '')
         if auth_header.startswith('Bearer '):
@@ -6044,10 +6337,11 @@ def resolve_token():
 
         if driver.role == 'ADMIN':
             fb_custom_token = None
-            try:
-                fb_custom_token, _ = create_firebase_custom_token(driver)
-            except Exception:
-                pass
+            if not skip_fb_token:
+                try:
+                    fb_custom_token, _ = create_firebase_custom_token(driver)
+                except Exception:
+                    pass
             return jsonify({
                 'is_admin': True,
                 'role': 'ADMIN',
@@ -6079,22 +6373,43 @@ def resolve_token():
             else:
                 has_assigned_route = False
                 
-            # If no route is assigned, actively wipe any stale ghost stops in Firebase for this truck
+            # If no route is assigned, wipe stale ghost stops in Firebase asynchronously (debounced, never blocks HTTP)
             if not has_assigned_route and driver.truck_id:
-                try:
-                    id_token = get_firebase_token()
-                    if id_token:
-                        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
-                        requests.delete(f"{firebase_url}/routes/route_{driver.truck_id}.json?{get_firebase_auth_param(id_token)}", timeout=3)
-                except:
-                    pass
+                tid_wipe = int(driver.truck_id)
+                now_mono = time.monotonic()
+                should_wipe = False
+                with _stale_route_wipe_lock:
+                    if (now_mono - _stale_route_wipe_ts.get(tid_wipe, 0.0)) >= 15.0:
+                        _stale_route_wipe_ts[tid_wipe] = now_mono
+                        should_wipe = True
+                if should_wipe:
+                    if app.config.get('TESTING'):
+                        try:
+                            id_token = get_firebase_token()
+                            if id_token:
+                                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                                _fb_http_delete(f"{firebase_url}/routes/route_{tid_wipe}.json?{get_firebase_auth_param(id_token)}", timeout=2)
+                        except Exception:
+                            pass
+                    else:
+                        def _async_wipe(target_tid=tid_wipe):
+                            try:
+                                with app.app_context():
+                                    id_token = get_firebase_token()
+                                    if id_token:
+                                        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                                        _fb_http_delete(f"{firebase_url}/routes/route_{target_tid}.json?{get_firebase_auth_param(id_token)}", timeout=2)
+                            except Exception:
+                                pass
+                        _firebase_mirror_executor.submit(_async_wipe)
 
             fb_custom_token = None
-            try:
-                _sync_driver_assignment_best_effort(driver)
-                fb_custom_token, _ = create_firebase_custom_token(driver)
-            except Exception:
-                pass
+            if not skip_fb_token:
+                try:
+                    _sync_driver_assignment_best_effort(driver)
+                    fb_custom_token, _ = create_firebase_custom_token(driver)
+                except Exception:
+                    pass
 
             return jsonify({
                 'truck_id': str(driver.truck_id) if driver.truck_id is not None else None,
@@ -6147,59 +6462,85 @@ def remove_stop():
     data = request.get_json(silent=True) or {}
     cust_id = data.get('customer_id')
     raw_truck_id = data.get('truck_id')
-    
-    if cust_id is None or raw_truck_id is None:
+    route_key_arg = data.get('route_key')
+
+    if cust_id is None:
         return jsonify({'error': 'Missing customer_id or truck_id'}), 400
-        
+
+    truck_id = None
+    is_unassigned_req = (raw_truck_id is None or str(raw_truck_id).strip() in ('', 'None', 'null', 'unassigned'))
+    if not is_unassigned_req:
+        try:
+            truck_id = int(raw_truck_id)
+        except Exception:
+            return jsonify({'error': 'Invalid customer_id or truck_id'}), 400
+    elif not route_key_arg:
+        # Must provide either truck_id or route_key unless customer itself is unassigned
+        pass
+
     try:
-        truck_id = int(raw_truck_id)
         cust_id = int(cust_id)
-    except:
+    except Exception:
         return jsonify({'error': 'Invalid customer_id or truck_id'}), 400
-        
+
     try:
         # Fetch target customer
         sql_cust = db.session.get(Customer, cust_id)
         if not sql_cust:
             return jsonify({'error': 'Customer not found in SQL database'}), 404
-            
+
+        if truck_id is None and sql_cust.truck_id is not None and not route_key_arg:
+            return jsonify({'error': 'Missing customer_id or truck_id'}), 400
+
         target_seq = sql_cust.stop_number
-        
-        # Mark as cancelled (or delete)
+        effective_truck = sql_cust.truck_id
+        effective_route_key = getattr(sql_cust, 'deployed_route_key', None) or route_key_arg
+
         db.session.delete(sql_cust)
-        
+
         # Shift subsequent stops in SQL
         if target_seq is not None:
-            subsequent_stops = Customer.query.filter(
-                Customer.truck_id == truck_id,
-                Customer.stop_number > target_seq
-            ).all()
+            if effective_truck is not None:
+                subsequent_stops = Customer.query.filter(
+                    Customer.truck_id == effective_truck,
+                    Customer.stop_number > target_seq
+                ).all()
+            elif effective_route_key:
+                subsequent_stops = Customer.query.filter(
+                    Customer.truck_id.is_(None),
+                    Customer.deployed_route_key == effective_route_key,
+                    Customer.stop_number > target_seq
+                ).all()
+            else:
+                subsequent_stops = Customer.query.filter(
+                    Customer.truck_id.is_(None),
+                    Customer.stop_number > target_seq
+                ).all()
             for s in subsequent_stops:
                 s.stop_number -= 1
-            
+
         db.session.commit()
-        
-        # Sync to Firebase
-        import requests
-        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
-        id_token = get_firebase_token()
-        if id_token:
-            route_key = f"route_{truck_id}"
-            
-            stops_res = requests.get(f"{firebase_url}/routes/{route_key}/stops.json?{get_firebase_auth_param(id_token)}")
-            stops = stops_res.json() if stops_res.status_code == 200 and isinstance(stops_res.json(), dict) and 'error' not in stops_res.json() else {}
-            
-            # Remove target stop and shift others
-            if str(cust_id) in stops:
-                del stops[str(cust_id)]
-                
-                for s_id, s_info in stops.items():
-                    if isinstance(s_info, dict) and target_seq is not None and s_info.get('sequence', 0) > target_seq:
-                        s_info['sequence'] -= 1
-                        
-                # Update Firebase
-                requests.put(f"{firebase_url}/routes/{route_key}/stops.json?{get_firebase_auth_param(id_token)}", json=stops)
-                
+
+        # Sync to Firebase only if assigned to an actual truck
+        if effective_truck is not None:
+            import requests
+            firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+            id_token = get_firebase_token()
+            if id_token:
+                route_key = f"route_{effective_truck}"
+
+                stops_res = requests.get(f"{firebase_url}/routes/{route_key}/stops.json?{get_firebase_auth_param(id_token)}")
+                stops = stops_res.json() if stops_res.status_code == 200 and isinstance(stops_res.json(), dict) and 'error' not in stops_res.json() else {}
+
+                if str(cust_id) in stops:
+                    del stops[str(cust_id)]
+
+                    for s_id, s_info in stops.items():
+                        if isinstance(s_info, dict) and target_seq is not None and s_info.get('sequence', 0) > target_seq:
+                            s_info['sequence'] -= 1
+
+                    requests.put(f"{firebase_url}/routes/{route_key}/stops.json?{get_firebase_auth_param(id_token)}", json=stops)
+
         recompute_route_metrics()
         return jsonify({'success': True})
     except Exception as e:
@@ -6687,60 +7028,86 @@ def update_route_manual():
         
         routes_payload = {}
         
-        for truck_id, stop_ids in data.items():
-            truck_id_int = int(truck_id)
-            route_key = f"route_{truck_id_int}"
-            if route_key not in routes_payload:
-                routes_payload[route_key] = {}
-            
+        for group_key, stop_ids in data.items():
+            key_str = str(group_key).strip()
+            is_assigned_group = True
+            truck_id_int = None
+            unassigned_rkey = None
+            if key_str.startswith('truck_') and key_str[6:].isdigit():
+                truck_id_int = int(key_str[6:])
+            elif key_str.lstrip('-').isdigit():
+                truck_id_int = int(key_str)
+            else:
+                is_assigned_group = False
+                unassigned_rkey = key_str
+
+            if is_assigned_group:
+                route_key = f"route_{truck_id_int}"
+                if route_key not in routes_payload:
+                    routes_payload[route_key] = {}
+
             # Re-sequence the valid customers based on their new index
             for idx, cid in enumerate(stop_ids):
                 if cid in cust_map:
                     c = cust_map[cid]
-                    c.truck_id = truck_id_int
+                    if is_assigned_group:
+                        c.truck_id = truck_id_int
+                        c.deployed_route_key = None
+                        routes_payload[route_key][str(cid)] = {
+                            "name": c.name,
+                            "address": c.address,
+                            "phone": c.phone or '',
+                            "lat": c.lat,
+                            "lng": c.lng,
+                            "sequence": idx + 1,
+                            "status": c.status,
+                            "confirmation": c.confirmation or "NOT_CONFIRMED",
+                            "deliver_bag": bool(getattr(c, "deliver_bag", False)),
+                            "customer_status": getattr(c, "customer_status", "ACTIVE") or "ACTIVE"
+                        }
+                    else:
+                        c.truck_id = None
+                        c.deployed_route_key = unassigned_rkey
                     c.stop_number = idx + 1
-                    
-                    routes_payload[route_key][str(cid)] = {
-                        "name": c.name,
-                        "address": c.address,
-                        "phone": c.phone or '',
-                        "lat": c.lat,
-                        "lng": c.lng,
-                        "sequence": idx + 1,
-                        "status": c.status,
-                        "confirmation": c.confirmation or "NOT_CONFIRMED",
-                        "deliver_bag": bool(getattr(c, "deliver_bag", False)),
-                        "customer_status": getattr(c, "customer_status", "ACTIVE") or "ACTIVE"
+
+            # Preserve depot stop
+            if is_assigned_group:
+                depot_stops = [c for c in customers if c.truck_id == truck_id_int and (c.id <= -1000 or c.name == 'End Location / Depot')]
+                for dc in depot_stops:
+                    dc.stop_number = len(stop_ids) + 1
+                    routes_payload[route_key][str(dc.id)] = {
+                        "name": dc.name,
+                        "address": dc.address,
+                        "phone": '',
+                        "lat": dc.lat,
+                        "lng": dc.lng,
+                        "sequence": dc.stop_number,
+                        "status": dc.status or "PENDING",
+                        "confirmation": "NOT_CONFIRMED",
+                        "customer_status": "ACTIVE"
                     }
-                    
-            # Preserve depot stop for this truck
-            depot_stops = [c for c in customers if c.truck_id == truck_id_int and (c.id <= -1000 or c.name == 'End Location / Depot')]
-            for dc in depot_stops:
-                dc.stop_number = len(stop_ids) + 1
-                routes_payload[route_key][str(dc.id)] = {
-                    "name": dc.name,
-                    "address": dc.address,
-                    "phone": '',
-                    "lat": dc.lat,
-                    "lng": dc.lng,
-                    "sequence": dc.stop_number,
-                    "status": dc.status or "PENDING",
-                    "confirmation": "NOT_CONFIRMED",
-                    "customer_status": "ACTIVE"
-                }
-                    
+            else:
+                depot_stops = [
+                    c for c in customers
+                    if c.truck_id is None and (getattr(c, 'deployed_route_key', None) or 'unassigned_default') == unassigned_rkey
+                    and (c.id <= -1000 or c.name == 'End Location / Depot')
+                ]
+                for dc in depot_stops:
+                    dc.stop_number = len(stop_ids) + 1
+
         db.session.commit()
-        
-        # Sync with Firebase (only update the modified routes, preserving other drivers' routes)
-        try:
-            import requests
-            firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
-            id_token = get_firebase_token()
-            if id_token:
-                for route_key, stops in routes_payload.items():
-                    requests.put(f"{firebase_url}/routes/{route_key}.json?{get_firebase_auth_param(id_token)}", json={"stops": stops})
-        except Exception as e:
-            print("Firebase sync error on manual reorder:", e)
+
+        # Sync with Firebase (only update the assigned truck routes, never unassigned routes)
+        if routes_payload:
+            try:
+                import requests
+                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                id_token = get_firebase_token()
+                if id_token:
+                    for route_key, stops in routes_payload.items():
+                        requests.put(f"{firebase_url}/routes/{route_key}.json?{get_firebase_auth_param(id_token)}", json={"stops": stops})
+            except Exception as e:
+                print("Firebase sync error on manual reorder:", e)
             
         recompute_route_metrics()
         return jsonify({'success': True})
@@ -6843,11 +7210,16 @@ def update_customer_details():
     if 'deliver_bag' in data:
         c.deliver_bag = bool(data.get('deliver_bag'))
 
-    if 'truck_id' in data and data.get('truck_id') is not None:
-        try:
-            c.truck_id = int(data.get('truck_id'))
-        except:
-            pass
+    if 'truck_id' in data:
+        raw_tid = data.get('truck_id')
+        if raw_tid is None or str(raw_tid).strip() in ('', 'None', 'null', 'unassigned'):
+            pass  # Do not fabricate a truck assignment on unassigned stops
+        else:
+            try:
+                c.truck_id = int(raw_tid)
+                c.deployed_route_key = None
+            except Exception:
+                pass
 
     if 'stop_number' in data and data.get('stop_number') is not None:
         try:
@@ -7300,11 +7672,15 @@ def save_template():
                 cust_rows = Customer.query.filter(Customer.truck_id.in_(truck_ids)).order_by(Customer.truck_id.asc(), Customer.stop_number.asc()).all()
     if cust_rows is None:
         if ws_trucks:
-            cust_rows = Customer.query.filter(Customer.truck_id.in_(ws_trucks)).order_by(Customer.truck_id.asc(), Customer.stop_number.asc()).all()
+            cust_rows = Customer.query.filter(
+                db.or_(Customer.truck_id.is_(None), Customer.truck_id.in_(ws_trucks))
+            ).order_by(Customer.truck_id.asc(), Customer.stop_number.asc()).all()
         else:
             protected_trucks = get_active_assigned_trucks()
             if protected_trucks:
-                cust_rows = Customer.query.filter((Customer.truck_id == None) | (~Customer.truck_id.in_(list(protected_trucks)))).order_by(Customer.truck_id.asc(), Customer.stop_number.asc()).all()
+                cust_rows = Customer.query.filter(
+                    db.or_(Customer.truck_id.is_(None), ~Customer.truck_id.in_(list(protected_trucks)))
+                ).order_by(Customer.truck_id.asc(), Customer.stop_number.asc()).all()
             else:
                 cust_rows = Customer.query.order_by(Customer.truck_id.asc(), Customer.stop_number.asc()).all()
             
@@ -7546,9 +7922,24 @@ def get_assigned_routes():
 @app.route('/api/unassign_route', methods=['POST'])
 @permission_required('routes.delete')
 def unassign_route():
+    import json
     data = request.get_json(silent=True) or {}
     template_id = data.get('template_id')
     truck_id = data.get('truck_id')
+    route_key = data.get('route_key')
+
+    if route_key:
+        Customer.query.filter(Customer.truck_id.is_(None), Customer.deployed_route_key == str(route_key)).delete(synchronize_session=False)
+        ua_row = Metadata.query.filter_by(key='unassigned_routes').first()
+        if ua_row and ua_row.value:
+            try:
+                ua_list = json.loads(ua_row.value)
+                ua_row.value = json.dumps([u for u in ua_list if u.get('route_key') != route_key])
+            except Exception:
+                pass
+        db.session.commit()
+        recompute_route_metrics()
+        return jsonify({'success': True})
     
     drivers = []
     if truck_id:
@@ -7762,7 +8153,8 @@ def live_fleet_status():
         return jsonify({
             'success': True,
             'server_time': int(time.time() * 1000),
-            'fleet_telemetry': build_fleet_telemetry_snapshot()
+            'fleet_telemetry': build_fleet_telemetry_snapshot(),
+            'drivers': build_live_drivers_summary()
         })
     elif caller.role == 'DRIVER':
         snap = build_fleet_telemetry_snapshot()
@@ -8154,12 +8546,16 @@ def driver_telemetry_sync():
             app.logger.error(f"Error persisting telemetry batch: {e}")
             return jsonify({'error': 'Database error persisting telemetry'}), 500
 
-    # Strict Ordering Update for Firebase RTDB & SQL Live State
+    # Strict Ordering Update for SQL Live State & Firebase RTDB
     firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
-    id_token = get_firebase_token()
     now_ms = int(time.time() * 1000)
+    fixes_for_rtdb = []
 
     for tid, latest_fix in truck_latest_fixes.items():
+        drv_id = int(latest_fix.get('driver_id') or caller.id)
+        existing_st = db.session.get(DriverLiveState, drv_id)
+        prev_sql_loc_ts = int(existing_st.location_at or 0) if (existing_st and existing_st.truck_id == tid) else 0
+
         fix_age = max(0, now_ms - int(latest_fix['capture_time']))
         if fix_age <= GPS_FRESHNESS_THRESHOLD_MS:
             fix_status = 'online'
@@ -8177,7 +8573,7 @@ def driver_telemetry_sync():
             latest_fix.get('speed'), latest_fix.get('bearing'), latest_fix.get('accuracy')
         )
         upsert_driver_live_state(
-            driver_id=latest_fix.get('driver_id') or caller.id,
+            driver_id=drv_id,
             truck_id=tid,
             status=fix_status,
             location_available=fix_loc_avail,
@@ -8191,49 +8587,62 @@ def driver_telemetry_sync():
             location_at=int(latest_fix['capture_time']),
             commit=True
         )
+        # Skip Firebase RTDB mirror if SQL already held a strictly newer fix
+        if int(latest_fix['capture_time']) >= prev_sql_loc_ts:
+            fixes_for_rtdb.append((tid, dict(latest_fix)))
 
-    if id_token and truck_latest_fixes:
-        for tid, latest_fix in truck_latest_fixes.items():
+    if fixes_for_rtdb:
+        def _sync_fixes_to_rtdb(fixes_list, ref_now_ms):
             try:
-                t_resp = requests.get(f"{firebase_url}/trucks/{tid}.json?{get_firebase_auth_param(id_token)}", timeout=3)
-                existing_ts = 0
-                if t_resp.status_code == 200 and t_resp.json():
-                    t_data = t_resp.json()
-                    ex_norm, ex_ok, _ = normalize_timestamp_ms(
-                        t_data.get('gpsTimestamp') or t_data.get('timestamp'),
-                        now_ms=now_ms,
-                        allow_legacy_small_int=True
-                    )
-                    existing_ts = ex_norm if ex_ok else 0
+                id_token = get_firebase_token()
+                if not id_token:
+                    return
+                auth_q = get_firebase_auth_param(id_token)
+                for rt_tid, fix_obj in fixes_list:
+                    try:
+                        t_resp = _fb_http_get(f"{firebase_url}/trucks/{rt_tid}.json?{auth_q}", timeout=2)
+                        existing_ts = 0
+                        if t_resp.status_code == 200 and t_resp.json():
+                            t_data = t_resp.json()
+                            ex_norm, ex_ok, _ = normalize_timestamp_ms(
+                                t_data.get('gpsTimestamp') or t_data.get('timestamp'),
+                                now_ms=ref_now_ms,
+                                allow_legacy_small_int=True
+                            )
+                            existing_ts = ex_norm if ex_ok else 0
 
-                # Strict Ordering Rule:
-                # Only update live position if latest fix in batch is >= current live timestamp
-                if latest_fix['capture_time'] >= existing_ts:
-                    now_ms = int(time.time() * 1000)
-                    fix_age = max(0, now_ms - int(latest_fix['capture_time']))
-                    status_str = "online" if fix_age <= GPS_FRESHNESS_THRESHOLD_MS else "offline"
-                    s_speed, s_heading, s_acc = _clamp_firebase_telemetry_values(
-                        latest_fix.get('speed'), latest_fix.get('bearing'), latest_fix.get('accuracy')
-                    )
-                    patch_payload = {
-                        "currentLat": latest_fix['latitude'],
-                        "currentLng": latest_fix['longitude'],
-                        "speed": s_speed,
-                        "heading": s_heading,
-                        "accuracy": s_acc,
-                        "gpsTimestamp": int(latest_fix['capture_time']),
-                        "timestamp": int(latest_fix['capture_time']),
-                        "lastUpdated": int(latest_fix['capture_time']),
-                        "status": status_str
-                    }
-                    requests.patch(f"{firebase_url}/trucks/{tid}.json?{get_firebase_auth_param(id_token)}", json=patch_payload, timeout=3)
+                        if fix_obj['capture_time'] >= existing_ts:
+                            cur_ms = int(time.time() * 1000)
+                            fix_age = max(0, cur_ms - int(fix_obj['capture_time']))
+                            status_str = "online" if fix_age <= GPS_FRESHNESS_THRESHOLD_MS else "offline"
+                            sp, hd, ac = _clamp_firebase_telemetry_values(
+                                fix_obj.get('speed'), fix_obj.get('bearing'), fix_obj.get('accuracy')
+                            )
+                            patch_payload = {
+                                "currentLat": fix_obj['latitude'],
+                                "currentLng": fix_obj['longitude'],
+                                "speed": sp,
+                                "heading": hd,
+                                "accuracy": ac,
+                                "gpsTimestamp": int(fix_obj['capture_time']),
+                                "timestamp": int(fix_obj['capture_time']),
+                                "lastUpdated": int(fix_obj['capture_time']),
+                                "status": status_str
+                            }
+                            _fb_http_patch(f"{firebase_url}/trucks/{rt_tid}.json?{auth_q}", json=patch_payload, timeout=2)
+                            if fix_obj.get('driver_id'):
+                                _fb_http_patch(f"{firebase_url}/driver_locations/{fix_obj['driver_id']}.json?{auth_q}", json=patch_payload, timeout=2)
+                        else:
+                            app.logger.info(f"[TELEMETRY SYNC] Truck {rt_tid}: batch capture_time ({fix_obj['capture_time']}) is older than existing live timestamp ({existing_ts}). Live marker NOT overwritten.")
+                    except Exception as fb_err:
+                        app.logger.warning(f"[TELEMETRY SYNC] Failed to update Firebase for truck {rt_tid}: {fb_err}")
+            except Exception as outer_fb_err:
+                app.logger.warning(f"[TELEMETRY SYNC] Firebase token/session warning: {outer_fb_err}")
 
-                    if latest_fix.get('driver_id'):
-                        requests.patch(f"{firebase_url}/driver_locations/{latest_fix['driver_id']}.json?{get_firebase_auth_param(id_token)}", json=patch_payload, timeout=3)
-                else:
-                    app.logger.info(f"[TELEMETRY SYNC] Truck {tid}: batch capture_time ({latest_fix['capture_time']}) is older than existing live timestamp ({existing_ts}). Live marker NOT overwritten.")
-            except Exception as fb_err:
-                app.logger.warning(f"[TELEMETRY SYNC] Failed to update Firebase for truck {tid}: {fb_err}")
+        if app.config.get('TESTING'):
+            _sync_fixes_to_rtdb(fixes_for_rtdb, now_ms)
+        else:
+            _firebase_mirror_executor.submit(_sync_fixes_to_rtdb, fixes_for_rtdb, now_ms)
 
     return jsonify({
         'success': True,
@@ -8333,50 +8742,58 @@ def driver_heartbeat():
 
     # Best-effort Firebase RTDB mirror (uses valid schema fields under Admin token)
     if truck_id_val is not None and not (app.config.get('TESTING') and not app.config.get('ENABLE_RTDB_SYNC_IN_TESTS', False)):
-        try:
-            id_token = get_firebase_token()
-            if id_token:
-                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
-                fb_patch = {
-                    "status": "offline" if status_in == "offline" else "online",
-                    "lastUpdated": now_ms,
-                    "heartbeatAt": now_ms,
-                    "locationAvailable": bool(state.location_available)
-                }
-                if gps_perm:
-                    fb_patch["gpsPermission"] = str(gps_perm)[:24]
-                if gps_error and not state.location_available:
-                    fb_patch["locationError"] = str(gps_error)[:120]
-                else:
-                    fb_patch["locationError"] = None
-                if status_in == "offline" or not state.location_available:
-                    fb_patch["currentLat"] = None
-                    fb_patch["currentLng"] = None
-                    fb_patch["lat"] = None
-                    fb_patch["lng"] = None
-                    fb_patch["speed"] = None
-                    fb_patch["heading"] = None
-                elif coords_ok:
-                    s_speed, s_heading, s_acc = _clamp_firebase_telemetry_values(
-                        payload.get('speed'), payload.get('bearing', payload.get('heading')), payload.get('accuracy')
-                    )
-                    fb_patch["currentLat"] = valid_lat
-                    fb_patch["currentLng"] = valid_lng
-                    fb_patch["lat"] = valid_lat
-                    fb_patch["lng"] = valid_lng
-                    fb_patch["speed"] = s_speed
-                    fb_patch["heading"] = s_heading
-                    fb_patch["accuracy"] = s_acc
-                    fb_patch["gpsTimestamp"] = int(state.location_at or now_ms)
-                    fb_patch["timestamp"] = int(state.location_at or now_ms)
+        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        fb_patch = {
+            "status": "offline" if status_in == "offline" else "online",
+            "lastUpdated": now_ms,
+            "heartbeatAt": now_ms,
+            "locationAvailable": bool(state.location_available)
+        }
+        if gps_perm:
+            fb_patch["gpsPermission"] = str(gps_perm)[:24]
+        if gps_error and not state.location_available:
+            fb_patch["locationError"] = str(gps_error)[:120]
+        else:
+            fb_patch["locationError"] = None
+        if status_in == "offline" or not state.location_available:
+            fb_patch["currentLat"] = None
+            fb_patch["currentLng"] = None
+            fb_patch["lat"] = None
+            fb_patch["lng"] = None
+            fb_patch["speed"] = None
+            fb_patch["heading"] = None
+        elif coords_ok:
+            s_speed, s_heading, s_acc = _clamp_firebase_telemetry_values(
+                payload.get('speed'), payload.get('bearing', payload.get('heading')), payload.get('accuracy')
+            )
+            fb_patch["currentLat"] = valid_lat
+            fb_patch["currentLng"] = valid_lng
+            fb_patch["lat"] = valid_lat
+            fb_patch["lng"] = valid_lng
+            fb_patch["speed"] = s_speed
+            fb_patch["heading"] = s_heading
+            fb_patch["accuracy"] = s_acc
+            fb_patch["gpsTimestamp"] = int(state.location_at or now_ms)
+            fb_patch["timestamp"] = int(state.location_at or now_ms)
 
-                requests.patch(f"{firebase_url}/trucks/{truck_id_val}.json?{get_firebase_auth_param(id_token)}", json=fb_patch, timeout=3)
-                drv_patch = dict(fb_patch)
+        def _mirror_hb(tid_v, did_v, patch_obj):
+            try:
+                id_token = get_firebase_token()
+                if not id_token:
+                    return
+                auth_q = get_firebase_auth_param(id_token)
+                _fb_http_patch(f"{firebase_url}/trucks/{tid_v}.json?{auth_q}", json=patch_obj, timeout=2)
+                drv_patch = dict(patch_obj)
                 drv_patch.pop("lat", None)
                 drv_patch.pop("lng", None)
-                requests.patch(f"{firebase_url}/driver_locations/{driver_id_val}.json?{get_firebase_auth_param(id_token)}", json=drv_patch, timeout=3)
-        except Exception as hb_fb_err:
-            app.logger.warning(f"[HEARTBEAT] Firebase mirror warning: {hb_fb_err}")
+                _fb_http_patch(f"{firebase_url}/driver_locations/{did_v}.json?{auth_q}", json=drv_patch, timeout=2)
+            except Exception as hb_fb_err:
+                app.logger.warning(f"[HEARTBEAT] Firebase mirror warning: {hb_fb_err}")
+
+        if app.config.get('TESTING'):
+            _mirror_hb(truck_id_val, driver_id_val, fb_patch)
+        else:
+            _firebase_mirror_executor.submit(_mirror_hb, truck_id_val, driver_id_val, fb_patch)
 
     return jsonify({'success': True, 'state': state.to_dict()})
 
@@ -8543,51 +8960,98 @@ def delete_template(t_id):
 def deploy_template(t_id):
     mode = request.args.get('mode', 'deploy')
     t = db.session.get(SavedTemplate, t_id)
-    if not t: return jsonify({'error': 'Template not found'}), 404
-    
+    if not t:
+        return jsonify({'error': 'Template not found'}), 404
+
     import json
     meta_dict = json.loads(t.metadata_json or '{}')
     cust_list = json.loads(t.customers_json or '[]')
-    
+
     # Protect trucks that are currently assigned to active drivers
     protected_trucks = get_active_assigned_trucks()
-    if protected_trucks:
-        Customer.query.filter((Customer.truck_id.is_(None)) | (~Customer.truck_id.in_(list(protected_trucks)))).delete(synchronize_session=False)
+    PROTECTED_METADATA_KEYS = {
+        'pending_rtdb_sync', 'initial_templates_seeded',
+        'migration_in_progress', 'unassigned_routes'
+    }
+
+    existing_ua_meta = []
+    if mode == 'deploy':
+        ua_row = Metadata.query.filter_by(key='unassigned_routes').first()
+        if ua_row and ua_row.value:
+            try:
+                existing_ua_meta = json.loads(ua_row.value)
+            except Exception:
+                existing_ua_meta = []
+        # Clean only same-template previously deployed unassigned stops or stale unprotected truck stops;
+        # keep other deployed unassigned routes and all protected active drivers intact.
+        Customer.query.filter(
+            Customer.truck_id.is_(None),
+            db.or_(
+                Customer.deployed_route_key.is_(None),
+                Customer.deployed_route_key.like(f"unassigned_{t.id}_%")
+            )
+        ).delete(synchronize_session=False)
+        if protected_trucks:
+            Customer.query.filter(
+                Customer.truck_id.isnot(None),
+                ~Customer.truck_id.in_(list(protected_trucks))
+            ).delete(synchronize_session=False)
+        else:
+            Customer.query.filter(Customer.truck_id.isnot(None)).delete(synchronize_session=False)
+        existing_ua_meta = [u for u in existing_ua_meta if str(u.get('template_id')) != str(t.id)]
     else:
-        Customer.query.delete()
-    # Preserve system and operational metadata keys
-    PROTECTED_METADATA_KEYS = {'pending_rtdb_sync', 'initial_templates_seeded', 'migration_in_progress'}
+        # Edit mode clears unassigned workspace draft stops and any unprotected stops
+        if protected_trucks:
+            Customer.query.filter(
+                db.or_(Customer.truck_id.is_(None), ~Customer.truck_id.in_(list(protected_trucks)))
+            ).delete(synchronize_session=False)
+        else:
+            Customer.query.delete()
+
     Metadata.query.filter(Metadata.key.notin_(PROTECTED_METADATA_KEYS)).delete(synchronize_session=False)
     db.session.flush()
-    
-    # Remap template truck IDs so they never collide with protected active trucks
-    orig_trucks = sorted(list(set(int(c.get('truck_id') or 1) for c in cust_list)))
-    if not orig_trucks:
-        orig_trucks = [1]
-    used_trucks = set(protected_trucks)
-    truck_id_map = {}
-    for orig_tid in orig_trucks:
-        new_tid = orig_tid
-        if new_tid in used_trucks:
-            new_tid = 1
-            while new_tid in used_trucks:
-                new_tid += 1
-        truck_id_map[orig_tid] = new_tid
-        used_trucks.add(new_tid)
-        
-    workspace_trucks = sorted(list(truck_id_map.values()))
-    
-    # Clean any leftover customer stops on workspace trucks so old dummy data never lingers
-    Customer.query.filter(Customer.truck_id.in_(workspace_trucks)).delete(synchronize_session=False)
-    
+
+    # Preserve distinct sub-route slots in template as unassigned route groups WITHOUT assigning any truck_id
+    orig_slots = []
+    for c in cust_list:
+        slot = c.get('truck_id') if c.get('truck_id') is not None else 1
+        try:
+            slot_int = int(slot)
+        except Exception:
+            slot_int = 1
+        if slot_int not in orig_slots:
+            orig_slots.append(slot_int)
+    if not orig_slots:
+        orig_slots = [1]
+
+    # Do NOT allocate or auto-assign any truck_id; stops stay unassigned (truck_id = NULL) until explicit driver assignment
+    workspace_trucks = []
+
     for k, v in meta_dict.items():
-        if k not in ['is_from_template', 'current_template_id', 'current_template_name', 'workspace_truck_ids'] and k not in PROTECTED_METADATA_KEYS:
+        if k not in ['is_from_template', 'current_template_id', 'current_template_name', 'workspace_truck_ids', 'unassigned_routes'] and k not in PROTECTED_METADATA_KEYS:
             row = Metadata.query.filter_by(key=k).first()
             if row:
                 row.value = v
             else:
                 db.session.add(Metadata(key=k, value=v))
-            
+
+    tmpl_starts = ['23.0225, 72.5714']
+    tmpl_ends = ['23.0225, 72.5714']
+    try:
+        if meta_dict.get('start_coords'):
+            tmpl_starts = json.loads(meta_dict['start_coords']) or tmpl_starts
+        elif meta_dict.get('start_coord'):
+            tmpl_starts = [meta_dict['start_coord']]
+    except Exception:
+        pass
+    try:
+        if meta_dict.get('end_coords'):
+            tmpl_ends = json.loads(meta_dict['end_coords']) or tmpl_ends
+        elif meta_dict.get('end_coord'):
+            tmpl_ends = [meta_dict['end_coord']]
+    except Exception:
+        pass
+
     is_template_val = 'true' if mode == 'deploy' else 'false'
     for k_exp, v_exp in [
         ('is_from_template', is_template_val),
@@ -8600,48 +9064,79 @@ def deploy_template(t_id):
             row.value = v_exp
         else:
             db.session.add(Metadata(key=k_exp, value=v_exp))
-        
+
+    new_ua_entries = []
+    route_keys = []
+    for s_idx, slot in enumerate(orig_slots):
+        r_key = f"unassigned_{t.id}_{slot}"
+        route_keys.append(r_key)
+        s_c = tmpl_starts[min(s_idx, len(tmpl_starts) - 1)]
+        e_c = tmpl_ends[min(s_idx, len(tmpl_ends) - 1)]
+        suffix = f" (Section {s_idx + 1})" if len(orig_slots) > 1 else ""
+        new_ua_entries.append({
+            'route_key': r_key,
+            'template_id': t.id,
+            'template_name': f"{t.name}{suffix}",
+            'start_coord': s_c,
+            'end_coord': e_c,
+            'distance_m': 0,
+            'duration_s': 0
+        })
+
+    combined_ua = (existing_ua_meta + new_ua_entries) if mode == 'deploy' else new_ua_entries
+    ua_row = Metadata.query.filter_by(key='unassigned_routes').first()
+    if ua_row:
+        ua_row.value = json.dumps(combined_ua)
+    else:
+        db.session.add(Metadata(key='unassigned_routes', value=json.dumps(combined_ua)))
+
     existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
     max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
     if max_id < 0:
         max_id = 0
     max_id_tracker = [max_id]
-        
-    deployed_customers = []
-    for c in cust_list:
-        orig_tid = int(c.get('truck_id') or 1)
-        new_tid = truck_id_map.get(orig_tid, orig_tid)
+
+    for idx, c in enumerate(cust_list):
+        orig_slot = c.get('truck_id') if c.get('truck_id') is not None else 1
+        try:
+            orig_slot_int = int(orig_slot)
+        except Exception:
+            orig_slot_int = 1
+        r_key = f"unassigned_{t.id}_{orig_slot_int}"
         raw_id = int(c['id'])
         is_depot = (raw_id <= -1000 or c.get('name') == 'End Location / Depot')
-        cid = allocate_customer_id(raw_id, is_depot, new_tid, existing_ids, max_id_tracker)
-        
+        if not is_depot and raw_id > 0 and raw_id not in existing_ids:
+            cid = raw_id
+            existing_ids.add(cid)
+        elif is_depot:
+            cand = -(1000 + int(t.id) * 10 + orig_slot_int)
+            while cand in existing_ids:
+                cand -= 1
+            cid = cand
+            existing_ids.add(cid)
+        else:
+            max_id_tracker[0] += 1
+            cid = max_id_tracker[0]
+            existing_ids.add(cid)
+
+        stop_seq = c.get('stop_number')
+        if stop_seq is None:
+            stop_seq = idx + 1
+
         new_cust = Customer(
             id=cid, name=c['name'], phone=c.get('phone'), address=c.get('address'),
             location_url=c.get('location_url'), lat=c.get('lat'), lng=c.get('lng'),
-            status='PENDING', truck_id=new_tid, stop_number=c.get('stop_number'),
+            status='PENDING', truck_id=None, deployed_route_key=r_key, stop_number=stop_seq,
             confirmation=c.get('confirmation', 'NOT_CONFIRMED'),
             deliver_bag=bool(c.get('deliver_bag', False)),
             customer_status=c.get('customer_status', 'ACTIVE'),
             geocode_quality=c.get('geocode_quality', 'UNKNOWN'),
             coord_source=c.get('coord_source', 'UNKNOWN'),
             is_manually_corrected=c.get('is_manually_corrected', False),
-            master_customer_id=c.get('master_customer_id') or (raw_id if raw_id > 0 and raw_id < 1000000 else None)
+            master_customer_id=c.get('master_customer_id') or (raw_id if 0 < raw_id < 1000000 else None)
         )
         db.session.add(new_cust)
-        deployed_customers.append({
-            'id': cid,
-            'name': c['name'],
-            'address': c.get('address', ''),
-            'phone': c.get('phone', ''),
-            'lat': c['lat'],
-            'lng': c['lng'],
-            'truck_id': new_tid,
-            'stop_number': c.get('stop_number'),
-            'confirmation': c.get('confirmation', 'NOT_CONFIRMED'),
-            'deliver_bag': bool(c.get('deliver_bag', False)),
-            'customer_status': c.get('customer_status', 'ACTIVE')
-        })
-        
+
     try:
         db.session.commit()
     except Exception as e:
@@ -8649,17 +9144,15 @@ def deploy_template(t_id):
         import traceback
         traceback.print_exc()
         return jsonify({'error': f'Database error during deploy: {str(e)}'}), 500
-    
-    # Sync with Firebase immediately while preserving protected active routes (only when deploying, NOT when opening to edit)
+
+    # Clean only stale unprotected routes in Firebase; NEVER publish unassigned routes or fake trucks to Firebase RTDB
     if mode == 'deploy':
         try:
             import requests
             firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
             id_token = get_firebase_token()
             if id_token:
-                
-                # Only remove non-protected routes in Firebase
-                routes_res = requests.get(f"{firebase_url}/routes.json?{get_firebase_auth_param(id_token)}")
+                routes_res = requests.get(f"{firebase_url}/routes.json?{get_firebase_auth_param(id_token)}", timeout=4)
                 if routes_res.status_code == 200 and routes_res.json():
                     routes_data = routes_res.json()
                     routes_items = routes_data.items() if isinstance(routes_data, dict) else enumerate(routes_data) if isinstance(routes_data, list) else []
@@ -8669,39 +9162,20 @@ def deploy_template(t_id):
                                 tid_num = int(str(rid).replace('route_', ''))
                                 if tid_num in protected_trucks:
                                     continue
-                            except:
+                            except Exception:
                                 pass
-                            requests.delete(f"{firebase_url}/routes/{rid}.json?{get_firebase_auth_param(id_token)}")
-                
-                routes_payload = {}
-                for c in deployed_customers:
-                    tid = c.get('truck_id')
-                    if tid:
-                        route_key = f"route_{tid}"
-                        if route_key not in routes_payload: routes_payload[route_key] = {}
-                        
-                        routes_payload[route_key][str(c['id'])] = {
-                            "name": c['name'],
-                            "address": c['address'],
-                            "phone": c.get('phone', ''),
-                            "lat": c['lat'],
-                            "lng": c['lng'],
-                            "sequence": c.get('stop_number'),
-                            "status": "PENDING",
-                            "confirmation": c.get("confirmation", "NOT_CONFIRMED"),
-                            "deliver_bag": bool(c.get("deliver_bag", False)),
-                            "customer_status": c.get("customer_status", "ACTIVE")
-                        }
-                        
-                for route_key, stops in routes_payload.items():
-                    requests.put(f"{firebase_url}/routes/{route_key}.json?{get_firebase_auth_param(id_token)}", json={"stops": stops})
-                    tid = route_key.split('_')[1]
-                    requests.put(f"{firebase_url}/trucks/{tid}.json?{get_firebase_auth_param(id_token)}", json={"status": "offline"})
+                            requests.delete(f"{firebase_url}/routes/{rid}.json?{get_firebase_auth_param(id_token)}", timeout=4)
         except Exception as e:
-            print("Deploy Firebase error:", e)
-        
+            print("Deploy Firebase cleanup note:", e)
+
     recompute_route_metrics()
-    return jsonify({'success': True})
+    return jsonify({
+        'success': True,
+        'unassigned': True,
+        'template_id': t.id,
+        'template_name': t.name,
+        'route_keys': route_keys
+    })
 
 # ============================================================================
 # MASTER CUSTOMER LIST & DIRECT SAVED TEMPLATE INTEGRATION ENDPOINTS
@@ -8967,6 +9441,397 @@ def delete_master_customer(cust_id):
     return jsonify({'success': True, 'message': 'Customer archived successfully.'})
 
 
+UNRESOLVABLE_LOCATION_MSG = (
+    "Unable to determine this customer's location. "
+    "Please update the address or coordinates before adding the customer to the template."
+)
+
+
+def _is_valid_coord_pair(lat, lng):
+    import math
+    if lat is None or lng is None:
+        return False, None, None
+    try:
+        f_lat = float(lat)
+        f_lng = float(lng)
+    except (ValueError, TypeError):
+        return False, None, None
+    if not (math.isfinite(f_lat) and math.isfinite(f_lng)):
+        return False, None, None
+    if abs(f_lat) < 1e-6 and abs(f_lng) < 1e-6:
+        return False, None, None
+    if not (-90.0 <= f_lat <= 90.0 and -180.0 <= f_lng <= 180.0):
+        return False, None, None
+    return True, f_lat, f_lng
+
+
+def _parse_coord_str(val):
+    if not val or not isinstance(val, str):
+        return None
+    parts = [p.strip() for p in val.split(',')]
+    if len(parts) < 2:
+        return None
+    ok, la, ln = _is_valid_coord_pair(parts[0], parts[1])
+    return (la, ln) if ok else None
+
+
+def _resolve_master_customer_location(master_cust):
+    """
+    Resolve customer coordinates without modifying MasterCustomer:
+      1. Existing valid lat/lng
+      2. Google Maps URL coordinate extraction / resolution
+      3. Existing geocode_address_robust(address)
+    Returns (lat, lng, coord_source, geocode_quality) or (None, None, None, None).
+    """
+    ok, lat_f, lng_f = _is_valid_coord_pair(master_cust.lat, master_cust.lng)
+    if ok:
+        return (
+            lat_f,
+            lng_f,
+            master_cust.coord_source or 'MANUAL',
+            master_cust.geocode_quality or 'EXACT'
+        )
+
+    for url_cand in (master_cust.google_maps_url, master_cust.location_url):
+        if url_cand and isinstance(url_cand, str) and url_cand.strip():
+            f_lat, f_lng = extract_coords_from_gmaps_url_fast(url_cand)
+            ok_u, f_lat, f_lng = _is_valid_coord_pair(f_lat, f_lng)
+            if ok_u:
+                return f_lat, f_lng, 'MAPS_URL', 'EXACT'
+
+    addr = (master_cust.address or '').strip()
+    if addr and not addr.lower().startswith(('http://', 'https://')):
+        # Extract literal coords if user typed them in address
+        a_lat, a_lng = extract_lat_lng(addr)
+        ok_a, a_lat, a_lng = _is_valid_coord_pair(a_lat, a_lng)
+        if ok_a:
+            return a_lat, a_lng, 'MANUAL', 'EXACT'
+
+        glat, glng, gqual = geocode_address_robust(addr)
+        ok_g, glat, glng = _is_valid_coord_pair(glat, glng)
+        if ok_g and gqual != 'FAILED':
+            return glat, glng, 'GEOCODE', gqual or 'APPROXIMATE'
+
+    return None, None, None, None
+
+
+def _populate_pairwise_costs_for_coords(coords):
+    """
+    Populate leg_cache for all pairs among coords using Google Distance Matrix API
+    (if GMAPS_API_KEY is configured), OSRM table API, and geodesic fallback.
+    """
+    from geopy.distance import geodesic
+    unique_pts = []
+    seen = set()
+    for pt in coords:
+        ok, la, ln = _is_valid_coord_pair(pt[0], pt[1]) if pt else (False, None, None)
+        if not ok:
+            continue
+        rpt = (round(la, 5), round(ln, 5))
+        if rpt not in seen:
+            seen.add(rpt)
+            unique_pts.append(rpt)
+
+    if len(unique_pts) < 2:
+        return
+
+    uncached_pairs = [
+        (u, v) for u in unique_pts for v in unique_pts
+        if u != v and (u, v) not in leg_cache
+    ]
+    if not uncached_pairs:
+        return
+
+    gmaps_key = os.environ.get('GMAPS_API_KEY')
+    filled_via_remote = False
+
+    if gmaps_key and len(unique_pts) <= 25:
+        try:
+            origins = "|".join(f"{p[0]},{p[1]}" for p in unique_pts)
+            destinations = origins
+            url = (
+                f"https://maps.googleapis.com/maps/api/distancematrix/json"
+                f"?origins={origins}&destinations={destinations}&mode=driving&key={gmaps_key}"
+            )
+            res = requests.get(url, timeout=8)
+            if res.status_code == 200:
+                data = res.json()
+                rows = data.get('rows', [])
+                if len(rows) == len(unique_pts):
+                    for i, row in enumerate(rows):
+                        elements = row.get('elements', [])
+                        for j, elem in enumerate(elements):
+                            if i != j and j < len(unique_pts) and elem.get('status') == 'OK':
+                                dur = elem.get('duration_in_traffic', elem.get('duration', {})).get('value')
+                                dist = elem.get('distance', {}).get('value')
+                                if dur is not None and dist is not None:
+                                    leg_cache[(unique_pts[i], unique_pts[j])] = (float(dur), float(dist))
+                    filled_via_remote = True
+        except Exception as gm_err:
+            print(f"GMAPS matrix error in template insertion: {gm_err}")
+
+    if not filled_via_remote and not gmaps_key and len(unique_pts) <= 50:
+        try:
+            coords_str = ";".join(f"{p[1]},{p[0]}" for p in unique_pts)
+            osrm_url = f"https://router.project-osrm.org/table/v1/driving/{coords_str}?annotations=duration,distance"
+            res = requests.get(osrm_url, timeout=4)
+            if res.status_code == 200:
+                data = res.json()
+                durations = data.get('durations') or []
+                distances = data.get('distances') or []
+                if data.get('code') == 'Ok' and len(durations) == len(unique_pts) and len(distances) == len(unique_pts):
+                    for i in range(len(unique_pts)):
+                        for j in range(len(unique_pts)):
+                            if i != j and durations[i][j] is not None and distances[i][j] is not None:
+                                leg_cache[(unique_pts[i], unique_pts[j])] = (float(durations[i][j]), float(distances[i][j]))
+        except Exception:
+            pass
+
+    for u, v in uncached_pairs:
+        if (u, v) not in leg_cache:
+            dist_m = float(geodesic(u, v).meters)
+            time_s = dist_m / 10.0
+            leg_cache[(u, v)] = (time_s, dist_m)
+
+
+def _pair_travel_cost(pt_a, pt_b):
+    from geopy.distance import geodesic
+    oka, la1, ln1 = _is_valid_coord_pair(pt_a[0], pt_a[1]) if pt_a else (False, None, None)
+    okb, la2, ln2 = _is_valid_coord_pair(pt_b[0], pt_b[1]) if pt_b else (False, None, None)
+    if not (oka and okb):
+        return (0.0, 0.0)
+    ra = (round(la1, 5), round(ln1, 5))
+    rb = (round(la2, 5), round(ln2, 5))
+    if ra == rb:
+        return (0.0, 0.0)
+    cached = leg_cache.get((ra, rb))
+    if cached is not None:
+        return (float(cached[0]), float(cached[1]))
+    dist_m = float(geodesic(ra, rb).meters)
+    time_s = dist_m / 10.0
+    leg_cache[(ra, rb)] = (time_s, dist_m)
+    return (time_s, dist_m)
+
+
+def _extract_template_anchors(meta_dict, group_idx=0):
+    start_pt = None
+    end_pt = None
+    try:
+        sc_raw = meta_dict.get('start_coords')
+        if sc_raw:
+            sc_list = json.loads(sc_raw) if isinstance(sc_raw, str) else sc_raw
+            if isinstance(sc_list, list) and sc_list:
+                start_pt = _parse_coord_str(str(sc_list[min(group_idx, len(sc_list) - 1)]))
+        elif meta_dict.get('start_coord'):
+            start_pt = _parse_coord_str(str(meta_dict.get('start_coord')))
+    except Exception:
+        start_pt = None
+
+    try:
+        ec_raw = meta_dict.get('end_coords')
+        if ec_raw:
+            ec_list = json.loads(ec_raw) if isinstance(ec_raw, str) else ec_raw
+            if isinstance(ec_list, list) and ec_list:
+                end_pt = _parse_coord_str(str(ec_list[min(group_idx, len(ec_list) - 1)]))
+        elif meta_dict.get('end_coord'):
+            end_pt = _parse_coord_str(str(meta_dict.get('end_coord')))
+    except Exception:
+        end_pt = None
+    return start_pt, end_pt
+
+
+def _insert_customer_geographically(cust_list, meta_dict, master_cust, new_lat, new_lng, coord_source, geocode_quality):
+    """
+    Insert a MasterCustomer into the optimal geographic position in a SavedTemplate's
+    existing customer sequence by minimizing added route travel cost across all feasible slots.
+    Preserves existing stops' relative order and all template settings.
+    """
+    m_url = master_cust.google_maps_url or master_cust.location_url or ''
+    new_pt = (float(new_lat), float(new_lng))
+
+    # Group stops by existing truck_id preserving insertion/stop_number order
+    grouped = {}
+    group_order = []
+    for idx, c in enumerate(cust_list):
+        raw_tid = c.get('truck_id')
+        g_key = raw_tid if raw_tid is not None else '__unassigned__'
+        if g_key not in grouped:
+            grouped[g_key] = []
+            group_order.append(g_key)
+        grouped[g_key].append((idx, c))
+
+    if not group_order:
+        g_key = '__unassigned__'
+        group_order = [g_key]
+        grouped[g_key] = []
+
+    best_choice = None  # ((delta_time, delta_dist, group_rank, pos), g_key, pos, real_stops, depot_stops)
+    points_to_cache = [new_pt]
+
+    prepared_groups = {}
+    for g_rank, g_key in enumerate(group_order):
+        entries = grouped[g_key]
+        real_items = []
+        depot_items = []
+        for orig_idx, item in entries:
+            item_id = int(item.get('id') or 0) if str(item.get('id') or '0').lstrip('-').isdigit() else 0
+            if item_id <= -1000 or item.get('name') == 'End Location / Depot':
+                depot_items.append(item)
+            else:
+                seq_val = item.get('stop_number')
+                sort_seq = int(seq_val) if seq_val is not None else (orig_idx + 1)
+                real_items.append((sort_seq, orig_idx, item))
+        real_items.sort(key=lambda x: (x[0], x[1]))
+        real_stops = [x[2] for x in real_items]
+
+        start_pt, end_pt = _extract_template_anchors(meta_dict or {}, g_rank)
+        if depot_items:
+            ok_d, d_la, d_ln = _is_valid_coord_pair(depot_items[-1].get('lat'), depot_items[-1].get('lng'))
+            if ok_d:
+                end_pt = (d_la, d_ln)
+
+        if start_pt:
+            points_to_cache.append(start_pt)
+        if end_pt:
+            points_to_cache.append(end_pt)
+        for s in real_stops:
+            ok_s, s_la, s_ln = _is_valid_coord_pair(s.get('lat'), s.get('lng'))
+            if ok_s:
+                points_to_cache.append((s_la, s_ln))
+
+        prepared_groups[g_key] = (g_rank, real_stops, depot_items, start_pt, end_pt)
+
+    _populate_pairwise_costs_for_coords(points_to_cache)
+
+    def _stop_pt(stop_dict):
+        ok_s, s_la, s_ln = _is_valid_coord_pair(stop_dict.get('lat'), stop_dict.get('lng'))
+        return (s_la, s_ln) if ok_s else None
+
+    for g_key in group_order:
+        g_rank, real_stops, depot_items, start_pt, end_pt = prepared_groups[g_key]
+        k = len(real_stops)
+        if k == 0:
+            cost_tuple = (0.0, 0.0, g_rank, 0)
+            if best_choice is None or cost_tuple < best_choice[0]:
+                best_choice = (cost_tuple, g_key, 0, real_stops, depot_items)
+            continue
+
+        for pos in range(k + 1):
+            if pos == 0:
+                nxt_pt = _stop_pt(real_stops[0])
+                if start_pt and nxt_pt:
+                    t1, d1 = _pair_travel_cost(start_pt, new_pt)
+                    t2, d2 = _pair_travel_cost(new_pt, nxt_pt)
+                    t0, d0 = _pair_travel_cost(start_pt, nxt_pt)
+                    dt, dd = (t1 + t2 - t0), (d1 + d2 - d0)
+                elif nxt_pt:
+                    dt, dd = _pair_travel_cost(new_pt, nxt_pt)
+                else:
+                    dt, dd = (0.0, 0.0)
+            elif pos == k:
+                prev_pt = _stop_pt(real_stops[-1])
+                if prev_pt and end_pt:
+                    t1, d1 = _pair_travel_cost(prev_pt, new_pt)
+                    t2, d2 = _pair_travel_cost(new_pt, end_pt)
+                    t0, d0 = _pair_travel_cost(prev_pt, end_pt)
+                    dt, dd = (t1 + t2 - t0), (d1 + d2 - d0)
+                elif prev_pt:
+                    dt, dd = _pair_travel_cost(prev_pt, new_pt)
+                else:
+                    dt, dd = (0.0, 0.0)
+            else:
+                prev_pt = _stop_pt(real_stops[pos - 1])
+                nxt_pt = _stop_pt(real_stops[pos])
+                if prev_pt and nxt_pt:
+                    t1, d1 = _pair_travel_cost(prev_pt, new_pt)
+                    t2, d2 = _pair_travel_cost(new_pt, nxt_pt)
+                    t0, d0 = _pair_travel_cost(prev_pt, nxt_pt)
+                    dt, dd = (t1 + t2 - t0), (d1 + d2 - d0)
+                elif prev_pt:
+                    dt, dd = _pair_travel_cost(prev_pt, new_pt)
+                elif nxt_pt:
+                    dt, dd = _pair_travel_cost(new_pt, nxt_pt)
+                else:
+                    dt, dd = (0.0, 0.0)
+
+            score = (round(dt, 3), round(dd, 3), g_rank, pos)
+            if best_choice is None or score < best_choice[0]:
+                best_choice = (score, g_key, pos, real_stops, depot_items)
+
+    best_score, target_g_key, insert_pos, _, _ = best_choice
+    target_truck_val = None if target_g_key == '__unassigned__' else target_g_key
+
+    new_stop = {
+        'id': master_cust.id,
+        'master_customer_id': master_cust.id,
+        'name': master_cust.name,
+        'phone': master_cust.phone or '',
+        'address': master_cust.address or '',
+        'location_url': m_url,
+        'google_maps_url': m_url,
+        'lat': float(new_lat),
+        'lng': float(new_lng),
+        'status': 'PENDING',
+        'truck_id': target_truck_val,
+        'stop_number': insert_pos + 1,
+        'confirmation': 'NOT_CONFIRMED',
+        'deliver_bag': bool(master_cust.deliver_bag),
+        'customer_status': master_cust.customer_status or 'ACTIVE',
+        'geocode_quality': geocode_quality or 'UNKNOWN',
+        'coord_source': coord_source or 'UNKNOWN',
+        'is_manually_corrected': bool(master_cust.is_manually_corrected)
+    }
+
+    updated_list = []
+    for g_key in group_order:
+        _, real_stops, depot_items, _, _ = prepared_groups[g_key]
+        if g_key == target_g_key:
+            real_stops = list(real_stops)
+            real_stops.insert(insert_pos, new_stop)
+        for seq_idx, item in enumerate(real_stops, start=1):
+            item['stop_number'] = seq_idx
+            updated_list.append(item)
+        for d_offset, d_item in enumerate(depot_items, start=len(real_stops) + 1):
+            d_item['stop_number'] = d_offset
+            updated_list.append(d_item)
+
+    return updated_list, new_stop, insert_pos, insert_pos + 1, {
+        'added_time_s': best_score[0],
+        'added_distance_m': best_score[1]
+    }
+
+
+@app.route('/api/templates/<int:template_id>', methods=['GET'])
+@permission_required('templates.view')
+def get_template_detail(template_id):
+    template = db.session.get(SavedTemplate, template_id)
+    if not template or getattr(template, 'is_assigned_instance', False):
+        return jsonify({'success': False, 'error': 'Template not found'}), 404
+    import json
+    try:
+        cust_list = json.loads(template.customers_json or '[]')
+    except Exception:
+        cust_list = []
+    try:
+        meta_dict = json.loads(template.metadata_json or '{}')
+    except Exception:
+        meta_dict = {}
+    cust_list_sorted = sorted(
+        cust_list,
+        key=lambda c: (int(c.get('truck_id') or 0), int(c.get('stop_number') or 999999))
+    )
+    return jsonify({
+        'success': True,
+        'template': {
+            'id': template.id,
+            'name': template.name,
+            'created_at': template.created_at.strftime('%Y-%m-%d %H:%M:%S') if template.created_at else '',
+            'metadata': meta_dict,
+            'customers': cust_list_sorted
+        }
+    })
+
+
 @app.route('/api/templates/<int:template_id>/add_customer', methods=['POST'])
 @permission_required('templates.add_customer')
 def add_customer_to_template(template_id):
@@ -8983,6 +9848,7 @@ def add_customer_to_template(template_id):
 
     import json
     cust_list = json.loads(template.customers_json or '[]')
+    meta_dict = json.loads(template.metadata_json or '{}')
 
     if customer_id:
         try:
@@ -9004,46 +9870,34 @@ def add_customer_to_template(template_id):
             if c_name == m_name and c_addr == m_addr and c_name and c_addr:
                 return jsonify({'success': False, 'message': 'Already added to this template.', 'error': 'Already added to this template.'}), 409
 
-        target_truck = 1
-        existing_trucks = [int(c.get('truck_id') or 1) for c in cust_list]
-        if existing_trucks:
-            target_truck = min(existing_trucks)
+        res_lat, res_lng, res_src, res_qual = _resolve_master_customer_location(master_cust)
+        if res_lat is None or res_lng is None:
+            return jsonify({
+                'success': False,
+                'message': UNRESOLVABLE_LOCATION_MSG,
+                'error': UNRESOLVABLE_LOCATION_MSG
+            }), 422
 
-        stops_on_truck = [c.get('stop_number') or 0 for c in cust_list if int(c.get('truck_id') or 1) == target_truck]
-        next_seq = (max(stops_on_truck) + 1) if stops_on_truck else len(cust_list) + 1
-
-        m_url = master_cust.google_maps_url or master_cust.location_url or ''
-        new_stop = {
-            'id': master_cust.id,
-            'master_customer_id': master_cust.id,
-            'name': master_cust.name,
-            'phone': master_cust.phone or '',
-            'address': master_cust.address or '',
-            'location_url': m_url,
-            'google_maps_url': m_url,
-            'lat': master_cust.lat,
-            'lng': master_cust.lng,
-            'status': 'PENDING',
-            'truck_id': target_truck,
-            'stop_number': next_seq,
-            'confirmation': 'NOT_CONFIRMED',
-            'deliver_bag': bool(master_cust.deliver_bag),
-            'customer_status': master_cust.customer_status or 'ACTIVE',
-            'geocode_quality': master_cust.geocode_quality or 'UNKNOWN',
-            'coord_source': master_cust.coord_source or 'UNKNOWN',
-            'is_manually_corrected': bool(master_cust.is_manually_corrected)
-        }
-        cust_list.append(new_stop)
+        cust_list, new_stop, insert_pos, stop_num, cost_info = _insert_customer_geographically(
+            cust_list, meta_dict, master_cust, res_lat, res_lng, res_src, res_qual
+        )
         template.customers_json = json.dumps(cust_list)
         db.session.commit()
 
         return jsonify({
             'success': True,
-            'message': f"Customer '{master_cust.name}' added to template '{template.name}'."
+            'message': f"Customer '{master_cust.name}' added to template '{template.name}' at Stop #{stop_num}.",
+            'inserted_index': insert_pos,
+            'stop_number': stop_num,
+            'truck_id': new_stop.get('truck_id'),
+            'additional_cost': cost_info,
+            'customer': new_stop,
+            'customers': cust_list
         })
 
     added_count = 0
     skipped_count = 0
+    unresolvable = []
     for cid in (customer_ids or []):
         try:
             cid_int = int(cid)
@@ -9064,32 +9918,22 @@ def add_customer_to_template(template_id):
             skipped_count += 1
             continue
 
-        target_truck = 1
-        stops_on_truck = [c.get('stop_number') or 0 for c in cust_list if int(c.get('truck_id') or 1) == target_truck]
-        next_seq = (max(stops_on_truck) + 1) if stops_on_truck else len(cust_list) + 1
+        res_lat, res_lng, res_src, res_qual = _resolve_master_customer_location(master_cust)
+        if res_lat is None or res_lng is None:
+            unresolvable.append(master_cust.name)
+            continue
 
-        m_url = master_cust.google_maps_url or master_cust.location_url or ''
-        cust_list.append({
-            'id': master_cust.id,
-            'master_customer_id': master_cust.id,
-            'name': master_cust.name,
-            'phone': master_cust.phone or '',
-            'address': master_cust.address or '',
-            'location_url': m_url,
-            'google_maps_url': m_url,
-            'lat': master_cust.lat,
-            'lng': master_cust.lng,
-            'status': 'PENDING',
-            'truck_id': target_truck,
-            'stop_number': next_seq,
-            'confirmation': 'NOT_CONFIRMED',
-            'deliver_bag': bool(master_cust.deliver_bag),
-            'customer_status': master_cust.customer_status or 'ACTIVE',
-            'geocode_quality': master_cust.geocode_quality or 'UNKNOWN',
-            'coord_source': master_cust.coord_source or 'UNKNOWN',
-            'is_manually_corrected': bool(master_cust.is_manually_corrected)
-        })
+        cust_list, _, _, _, _ = _insert_customer_geographically(
+            cust_list, meta_dict, master_cust, res_lat, res_lng, res_src, res_qual
+        )
         added_count += 1
+
+    if added_count == 0 and unresolvable and skipped_count == 0:
+        return jsonify({
+            'success': False,
+            'message': UNRESOLVABLE_LOCATION_MSG,
+            'error': UNRESOLVABLE_LOCATION_MSG
+        }), 422
 
     template.customers_json = json.dumps(cust_list)
     db.session.commit()
@@ -9097,6 +9941,8 @@ def add_customer_to_template(template_id):
         'success': True,
         'added': added_count,
         'skipped': skipped_count,
+        'unresolvable': unresolvable,
+        'customers': cust_list,
         'message': f"Added {added_count} customer(s) to '{template.name}'."
     })
 

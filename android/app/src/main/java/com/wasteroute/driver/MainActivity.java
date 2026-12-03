@@ -9,6 +9,9 @@ import android.os.Looper;
 import android.view.View;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import androidx.appcompat.app.AppCompatDelegate;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
@@ -16,20 +19,42 @@ import com.getcapacitor.BridgeActivity;
 public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_NO);
         registerPlugin(BackgroundLocationPlugin.class);
         super.onCreate(savedInstanceState);
 
         try {
             CookieManager cookieManager = CookieManager.getInstance();
             cookieManager.setAcceptCookie(true);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && this.bridge != null && this.bridge.getWebView() != null) {
-                cookieManager.setAcceptThirdPartyCookies(this.bridge.getWebView(), true);
-                cookieManager.flush();
+            if (this.bridge != null && this.bridge.getWebView() != null) {
+                WebView webView = this.bridge.getWebView();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    cookieManager.setAcceptThirdPartyCookies(webView, true);
+                    cookieManager.flush();
+                }
+                enforceLightModeWebView(webView);
             }
         } catch (Throwable ignored) {}
 
         applyStatusBarStyling();
         handleIntent(getIntent());
+    }
+
+    @SuppressWarnings("deprecation")
+    private void enforceLightModeWebView(WebView webView) {
+        if (webView == null) return;
+        try {
+            webView.setBackgroundColor(Color.WHITE);
+            WebSettings settings = webView.getSettings();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                webView.setForceDarkAllowed(false);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                settings.setAlgorithmicDarkeningAllowed(false);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                settings.setForceDark(WebSettings.FORCE_DARK_OFF);
+            }
+        } catch (Throwable ignored) {}
     }
 
     @Override

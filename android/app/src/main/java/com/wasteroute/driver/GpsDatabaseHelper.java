@@ -139,6 +139,38 @@ public class GpsDatabaseHelper extends SQLiteOpenHelper {
         return rowId;
     }
 
+    public synchronized GpsRecord getLatestPendingRecord() {
+        SQLiteDatabase db = getReadableDatabase();
+        String selection = COL_UPLOAD_STATUS + " = 'PENDING'";
+        String orderBy = COL_CAPTURE_TIME + " DESC, " + COL_SEQUENCE_NUMBER + " DESC";
+        try (Cursor c = db.query(TABLE_NAME, null, selection, null, null, null, orderBy, "1")) {
+            if (c != null && c.moveToFirst()) {
+                GpsRecord r = new GpsRecord();
+                r.eventId = c.getString(c.getColumnIndexOrThrow(COL_EVENT_ID));
+                r.driverId = c.getString(c.getColumnIndexOrThrow(COL_DRIVER_ID));
+                r.truckId = c.getString(c.getColumnIndexOrThrow(COL_TRUCK_ID));
+                r.assignmentId = c.getString(c.getColumnIndexOrThrow(COL_ASSIGNMENT_ID));
+                r.latitude = c.getDouble(c.getColumnIndexOrThrow(COL_LATITUDE));
+                r.longitude = c.getDouble(c.getColumnIndexOrThrow(COL_LONGITUDE));
+                r.accuracy = c.getFloat(c.getColumnIndexOrThrow(COL_ACCURACY));
+                r.speed = c.getFloat(c.getColumnIndexOrThrow(COL_SPEED));
+                r.bearing = c.getFloat(c.getColumnIndexOrThrow(COL_BEARING));
+                r.provider = c.getString(c.getColumnIndexOrThrow(COL_PROVIDER));
+                r.captureTime = c.getLong(c.getColumnIndexOrThrow(COL_CAPTURE_TIME));
+                r.sequenceNumber = c.getLong(c.getColumnIndexOrThrow(COL_SEQUENCE_NUMBER));
+                r.uploadStatus = c.getString(c.getColumnIndexOrThrow(COL_UPLOAD_STATUS));
+                r.retryCount = c.getInt(c.getColumnIndexOrThrow(COL_RETRY_COUNT));
+                r.lastRetryTime = c.getLong(c.getColumnIndexOrThrow(COL_LAST_RETRY_TIME));
+                r.errorMessage = c.getString(c.getColumnIndexOrThrow(COL_ERROR_MESSAGE));
+                r.createdAt = c.getLong(c.getColumnIndexOrThrow(COL_CREATED_AT));
+                return r;
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Error querying latest pending record", e);
+        }
+        return null;
+    }
+
     public synchronized List<GpsRecord> getPendingBatch(int limit) {
         List<GpsRecord> records = new ArrayList<>();
         SQLiteDatabase db = getReadableDatabase();

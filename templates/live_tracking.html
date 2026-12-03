@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light">
+    <meta name="supported-color-schemes" content="light">
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>Live Fleet Tracking</title>
     
@@ -331,34 +333,6 @@
             background: #eff6ff;
             border-color: #93c5fd;
         }
-        .btn-trail-toggle {
-            padding: 6px 10px;
-            font-size: 11px;
-            font-weight: 700;
-            border-radius: 8px;
-            border: 1px solid #cbd5e1;
-            background: #ffffff;
-            color: #059669;
-            cursor: pointer;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            gap: 5px;
-            transition: all 0.2s;
-            white-space: nowrap;
-            position: relative;
-            box-shadow: 0 1px 2px rgba(0,0,0,0.04);
-        }
-        .btn-trail-toggle:hover {
-            background: #ecfdf5;
-            border-color: #6ee7b7;
-        }
-        .btn-trail-toggle.active {
-            background: #10b981;
-            color: white;
-            border-color: #10b981;
-            box-shadow: 0 2px 8px rgba(16, 185, 129, 0.35);
-        }
         .t-card.route-active {
             box-shadow: 0 4px 16px rgba(47, 95, 255, 0.12);
         }
@@ -663,9 +637,6 @@
             </button>
             <button onclick="toggleAllRoutes()" id="btn-toggle-all-routes" class="btn btn-outline"><i class="fa-solid fa-route"></i> Show All Routes</button>
             <button onclick="aiRebalance()" id="btn-rebalance" class="btn" style="background:#8b5cf6; color:white;"><i class="fa-solid fa-wand-magic-sparkles"></i> AI Re-balance</button>
-            <button type="button" class="theme-toggle-btn" onclick="window.toggleTheme()" aria-label="Toggle light/dark theme" title="Toggle theme">
-                <i class="fa-solid fa-moon"></i>
-            </button>
             <a href="/" id="btn-nav-control-panel" class="btn btn-outline"><i class="fa-solid fa-house"></i> Control Panel</a>
             <a href="/routes" id="btn-nav-route-dashboard" class="btn btn-primary"><i class="fa-solid fa-route"></i> Route Dashboard</a>
         </div>
@@ -735,12 +706,8 @@
                         <span><b>Live Truck</b>: <span id="legend-live-count">0 active</span></span>
                     </div>
                     <div class="map-layers-legend-row">
-                        <span style="width:10px; height:10px; border-radius:50%; background:#f59e0b; border:1.5px dashed #78350f; flex-shrink:0;"></span>
-                        <span><b>Last Known / Trail</b>: <span id="legend-hist-count">0 shown</span></span>
-                    </div>
-                    <div class="map-layers-legend-row">
                         <span style="width:14px; height:3px; border-radius:2px; background:#2563eb; flex-shrink:0;"></span>
-                        <span><b>Planned Route</b>: <span id="legend-route-count">0 shown</span></span>
+                        <span><b>Planned Route &amp; Stops</b>: <span id="legend-route-count">0 shown</span></span>
                     </div>
                     <div id="legend-live-notice" class="map-layers-notice" style="display:none;"></div>
                 `;
@@ -799,11 +766,8 @@
 
         let liveTruckMarkers = {};
         window.liveTruckMarkers = liveTruckMarkers;
-        let lastKnownMarkers = {};
-        window.lastKnownMarkers = lastKnownMarkers;
         let visibleRouteTrucks = new Set();
         let activeRouteLayers = {}; // tId -> route layer state
-        let activeTrailLayers = {}; // tId -> Leaflet layerGroup
         let routeRenderTokens = {};
 
         async function checkLiveTrackingPermissions() {
@@ -1061,63 +1025,71 @@
         fetchDrivers();
         initFirebaseAuthAndListeners(false);
 
-        function fetchDrivers() {
-            fetch('/api/data').then(r => r.json()).then(data => {
-                let drvs = data.drivers || [];
-                let prevTruckToDriver = Object.assign({}, truckToDriver || {});
-                let nextDriverMap = {};
-                let nextTruckToDriver = {};
-                let nextAssignedRoutes = {};
-                let nextAssignedNames = {};
-                drvs.forEach(d => {
-                    if (d.truck_id) {
-                        nextDriverMap[d.truck_id] = d.name || d.username;
-                        nextTruckToDriver[d.truck_id] = d.id;
-                        nextAssignedRoutes[d.truck_id] = d.assigned_template_id || null;
-                        nextAssignedNames[d.truck_id] = d.assigned_template_name || null;
-                        ensureTruckRouteListener(d.truck_id);
-                    }
-                });
-                // Clear stale cached location if a truck changed driver or lost its driver
-                Object.keys(prevTruckToDriver).forEach(oldTid => {
-                    if (prevTruckToDriver[oldTid] !== nextTruckToDriver[oldTid]) {
-                        if (window.liveTrucks && window.liveTrucks[oldTid]) {
-                            delete window.liveTrucks[oldTid];
-                        }
-                        if (liveTruckMarkers[oldTid]) {
-                            if (liveTruckMarkers[oldTid]._animFrameId) {
-                                cancelAnimationFrame(liveTruckMarkers[oldTid]._animFrameId);
-                            }
-                            map.removeLayer(liveTruckMarkers[oldTid]);
-                            delete liveTruckMarkers[oldTid];
-                        }
-                        if (lastKnownMarkers[oldTid]) {
-                            map.removeLayer(lastKnownMarkers[oldTid]);
-                            delete lastKnownMarkers[oldTid];
-                        }
-                    }
-                });
-                driverMap = nextDriverMap;
-                truckToDriver = nextTruckToDriver;
-                driverAssignedRoutes = nextAssignedRoutes;
-                driverAssignedTemplateNames = nextAssignedNames;
-                window.driverMap = driverMap;
-                window.truckToDriver = truckToDriver;
-                window.driverAssignedRoutes = driverAssignedRoutes;
-                window.driverAssignedTemplateNames = driverAssignedTemplateNames;
-                driversLoaded = true;
-                window.driversLoaded = true;
-                if (usingFallback) fallbackToIndividualListeners();
-                scheduleRender();
-                if (typeof updateAdminBadges === 'function') updateAdminBadges();
-            }).catch(e => {
-                console.error("fetchDrivers failed:", e);
-                driversLoaded = true;
-                window.driversLoaded = true;
-                scheduleRender();
+        function applyDriversPayload(drvs) {
+            if (!Array.isArray(drvs)) return;
+            let prevTruckToDriver = Object.assign({}, truckToDriver || {});
+            let nextDriverMap = {};
+            let nextTruckToDriver = {};
+            let nextAssignedRoutes = {};
+            let nextAssignedNames = {};
+            drvs.forEach(d => {
+                if (d.truck_id) {
+                    nextDriverMap[d.truck_id] = d.name || d.username;
+                    nextTruckToDriver[d.truck_id] = d.id;
+                    nextAssignedRoutes[d.truck_id] = d.assigned_template_id || null;
+                    nextAssignedNames[d.truck_id] = d.assigned_template_name || null;
+                    ensureTruckRouteListener(d.truck_id);
+                }
             });
+            // Clear stale cached location if a truck changed driver or lost its driver
+            Object.keys(prevTruckToDriver).forEach(oldTid => {
+                if (prevTruckToDriver[oldTid] !== nextTruckToDriver[oldTid]) {
+                    if (window.liveTrucks && window.liveTrucks[oldTid]) {
+                        delete window.liveTrucks[oldTid];
+                    }
+                    if (liveTruckMarkers[oldTid]) {
+                        if (liveTruckMarkers[oldTid]._animFrameId) {
+                            cancelAnimationFrame(liveTruckMarkers[oldTid]._animFrameId);
+                        }
+                        map.removeLayer(liveTruckMarkers[oldTid]);
+                        delete liveTruckMarkers[oldTid];
+                    }
+                }
+            });
+            driverMap = nextDriverMap;
+            truckToDriver = nextTruckToDriver;
+            driverAssignedRoutes = nextAssignedRoutes;
+            driverAssignedTemplateNames = nextAssignedNames;
+            window.driverMap = driverMap;
+            window.truckToDriver = truckToDriver;
+            window.driverAssignedRoutes = driverAssignedRoutes;
+            window.driverAssignedTemplateNames = driverAssignedTemplateNames;
+            driversLoaded = true;
+            window.driversLoaded = true;
+            if (usingFallback) fallbackToIndividualListeners();
         }
-        setInterval(fetchDrivers, 60000);
+        window.applyDriversPayload = applyDriversPayload;
+
+        function fetchDrivers() {
+            fetch('/api/live_drivers')
+                .then(r => {
+                    if (r.status === 404) {
+                        return fetch('/api/data').then(r2 => r2.json());
+                    }
+                    return r.json();
+                })
+                .then(data => {
+                    applyDriversPayload((data && data.drivers) || []);
+                    scheduleRender();
+                    if (typeof updateAdminBadges === 'function') updateAdminBadges();
+                }).catch(e => {
+                    console.error("fetchDrivers failed:", e);
+                    driversLoaded = true;
+                    window.driversLoaded = true;
+                    scheduleRender();
+                });
+        }
+        setInterval(fetchDrivers, 20000);
 
         function parseStops(stopsObj) {
             let stops = [];
@@ -1196,6 +1168,56 @@
             });
         }
 
+        function _mergeFleetTelemetry(ft) {
+            if (!ft || typeof ft !== 'object') return;
+            for (let tid in ft) {
+                let incoming = ft[tid];
+                if (!incoming) continue;
+                let existing = window.liveTrucks[String(tid)];
+                let inTs = parseTimestamp(incoming.lastUpdated || incoming.timestamp || incoming.heartbeatAt);
+                let exTs = existing ? parseTimestamp(existing.lastUpdated || existing.timestamp || existing.heartbeatAt) : 0;
+                if (!existing || inTs >= exTs) {
+                    mergeLocationData(window.liveTrucks, String(tid), incoming);
+                }
+            }
+        }
+
+        function syncFleetStatusHttp() {
+            if (window._fleetSyncInFlight) return;
+            window._fleetSyncInFlight = true;
+            fetch('/api/live_fleet_status')
+                .then(r => r.json())
+                .then(data => {
+                    if (data && data.success) {
+                        window._lastHttpTelemetryOkAt = Date.now();
+                        if (Array.isArray(data.drivers)) {
+                            applyDriversPayload(data.drivers);
+                        }
+                        if (data.fleet_telemetry) {
+                            _mergeFleetTelemetry(data.fleet_telemetry);
+                        }
+                        scheduleRender();
+                    }
+                })
+                .catch(e => console.warn("[HTTP FLEET SYNC] warning:", e))
+                .finally(() => {
+                    window._fleetSyncInFlight = false;
+                });
+        }
+        window.syncFleetStatusHttp = syncFleetStatusHttp;
+
+        window._fleetSyncTimer = null;
+        function scheduleNextFleetSync() {
+            if (window._fleetSyncStopped) return;
+            const intervalMs = isFirebaseConnected ? 1800 : 1000;
+            window._fleetSyncTimer = setTimeout(() => {
+                syncFleetStatusHttp();
+                scheduleNextFleetSync();
+            }, intervalMs);
+        }
+        scheduleNextFleetSync();
+        setTimeout(syncFleetStatusHttp, 80);
+
         function syncRoutesHttp() {
             fetch('/api/live_route_sync')
                 .then(r => r.json())
@@ -1221,18 +1243,8 @@
                                 window._routesNeedRender = true;
                             }
                         }
-                        if (data.fleet_telemetry && typeof data.fleet_telemetry === 'object') {
-                            let ft = data.fleet_telemetry;
-                            for (let tid in ft) {
-                                let incoming = ft[tid];
-                                if (!incoming) continue;
-                                let existing = window.liveTrucks[String(tid)];
-                                let inTs = parseTimestamp(incoming.lastUpdated || incoming.timestamp || incoming.heartbeatAt);
-                                let exTs = existing ? parseTimestamp(existing.lastUpdated || existing.timestamp || existing.heartbeatAt) : 0;
-                                if (!existing || inTs >= exTs) {
-                                    mergeLocationData(window.liveTrucks, String(tid), incoming);
-                                }
-                            }
+                        if (data.fleet_telemetry) {
+                            _mergeFleetTelemetry(data.fleet_telemetry);
                         }
                         scheduleRender();
                     }
@@ -1240,12 +1252,11 @@
                 .catch(e => console.warn("[HTTP ROUTE SYNC] warning:", e));
         }
         window.syncRoutesHttp = syncRoutesHttp;
-        setInterval(syncRoutesHttp, 5000);
+        window._routesSyncIntervalId = setInterval(syncRoutesHttp, 6000);
         setTimeout(syncRoutesHttp, 150);
 
-        function updateMapLayersLegend(liveCount, histCount, routeCount, onlineNoGpsCount, staleCount) {
+        function updateMapLayersLegend(liveCount, routeCount, onlineNoGpsCount, staleCount) {
             const liveEl = document.getElementById('legend-live-count');
-            const histEl = document.getElementById('legend-hist-count');
             const routeEl = document.getElementById('legend-route-count');
             const noticeEl = document.getElementById('legend-live-notice');
             if (liveEl) {
@@ -1253,23 +1264,16 @@
                 liveEl.style.color = liveCount > 0 ? '#059669' : '#64748b';
                 liveEl.style.fontWeight = '700';
             }
-            if (histEl) {
-                let trailCount = Object.keys(activeTrailLayers || {}).length;
-                let parts = [];
-                if (histCount > 0) parts.push(`${histCount} last known`);
-                if (trailCount > 0) parts.push(`${trailCount} trail`);
-                histEl.textContent = parts.length > 0 ? parts.join(' • ') : 'None shown';
-            }
             if (routeEl) {
                 routeEl.textContent = routeCount > 0 ? `${routeCount} shown` : 'Hidden';
             }
             if (noticeEl) {
-                if (liveCount === 0 && (routeCount > 0 || histCount > 0 || onlineNoGpsCount > 0 || staleCount > 0)) {
+                if (liveCount === 0 && (routeCount > 0 || onlineNoGpsCount > 0 || staleCount > 0)) {
                     let msg = onlineNoGpsCount > 0
-                        ? 'Driver online without fresh GPS — showing planned routes / last known only.'
+                        ? 'Driver online without fresh GPS — awaiting valid coordinates.'
                         : (staleCount > 0
-                            ? 'No fresh live GPS — showing planned routes / stale last known only.'
-                            : 'No active live GPS — map shows planned route / historical data only.');
+                            ? 'Last GPS is stale — awaiting fresh live truck coordinates.'
+                            : 'No active live GPS — planned route & stop markers only.');
                     noticeEl.textContent = msg;
                     noticeEl.style.display = 'block';
                 } else {
@@ -1338,7 +1342,6 @@
 
             updateMapLayersLegend(
                 liveGpsCount,
-                Object.keys(lastKnownMarkers || {}).length,
                 visibleRouteTrucks ? visibleRouteTrucks.size : 0,
                 Math.max(0, activeOnlineCount - liveGpsCount),
                 staleCount
@@ -1767,100 +1770,6 @@
         }
         window.getGpsStatusInfo = getGpsStatusInfo;
 
-        function toggleTruckTrail(tId) {
-            let strId = String(tId);
-            let btn = document.getElementById(`btn-trail-${tId}`);
-            if (activeTrailLayers[strId]) {
-                map.removeLayer(activeTrailLayers[strId]);
-                delete activeTrailLayers[strId];
-                if (btn) {
-                    btn.classList.remove('active');
-                    btn.innerHTML = `<i class="fa-solid fa-shoe-prints"></i> Trail`;
-                }
-                updateGlobalLiveIndicator();
-                return;
-            }
-
-            if (btn) {
-                btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Trail`;
-            }
-
-            fetch(`/api/truck_telemetry/${tId}?limit=300`)
-                .then(r => r.json())
-                .then(data => {
-                    if (!data.success || !data.telemetry || data.telemetry.length === 0) {
-                        alert(`No telemetry breadcrumbs recorded yet for Truck ${tId}.`);
-                        if (btn) {
-                            btn.classList.remove('active');
-                            btn.innerHTML = `<i class="fa-solid fa-shoe-prints"></i> Trail`;
-                        }
-                        return;
-                    }
-
-                    let trailGroup = L.layerGroup();
-                    let latlngs = [];
-                    let tColor = getTruckColor(tId);
-                    let totalPts = data.telemetry.length;
-
-                    data.telemetry.forEach((pt, idx) => {
-                        let lat = parseFloat(pt.latitude);
-                        let lng = parseFloat(pt.longitude);
-                        if (!isNaN(lat) && !isNaN(lng)) {
-                            latlngs.push([lat, lng]);
-                            let timeStr = pt.capture_time ? new Date(pt.capture_time).toLocaleString() : '';
-                            let acc = pt.accuracy ? `±${Math.round(pt.accuracy)}m` : 'N/A';
-                            let spd = (pt.speed !== undefined && pt.speed !== null && Number.isFinite(parseFloat(pt.speed)))
-                                ? `${Math.round(parseFloat(pt.speed) * (parseFloat(pt.speed) > 20 ? 1 : 3.6))} km/h`
-                                : '—';
-                            let isLastPt = (idx === totalPts - 1);
-
-                            let ptMarker = L.circleMarker([lat, lng], {
-                                radius: isLastPt ? 6 : 4,
-                                fillColor: tColor,
-                                color: '#ffffff',
-                                weight: 1.5,
-                                opacity: 0.9,
-                                fillOpacity: 0.85
-                            }).bindPopup(`
-                                <div style="font-size:12px; font-family:inherit; min-width:165px;">
-                                    <div style="font-size:10px; font-weight:800; color:#b45309; text-transform:uppercase;">${isLastPt ? 'Last Known Trail Point' : 'Historical Breadcrumb'} (Not Live)</div>
-                                    <b>Truck ${tId} &bull; Point #${idx + 1}</b><br>
-                                    <span style="color:#64748b;">Recorded:</span> ${timeStr}<br>
-                                    <span style="color:#64748b;">Accuracy:</span> ${acc}<br>
-                                    <span style="color:#64748b;">Recorded speed:</span> ${spd}
-                                </div>
-                            `);
-                            trailGroup.addLayer(ptMarker);
-                        }
-                    });
-
-                    if (latlngs.length > 1) {
-                        let poly = L.polyline(latlngs, {
-                            color: tColor,
-                            weight: 3.5,
-                            opacity: 0.75,
-                            dashArray: '6, 6'
-                        });
-                        trailGroup.addLayer(poly);
-                    }
-
-                    trailGroup.addTo(map);
-                    activeTrailLayers[strId] = trailGroup;
-                    if (btn) {
-                        btn.classList.add('active');
-                        btn.innerHTML = `<i class="fa-solid fa-eye-slash"></i> Trail (${data.count})`;
-                    }
-                    updateGlobalLiveIndicator();
-                })
-                .catch(err => {
-                    console.error("Error fetching truck telemetry trail:", err);
-                    if (btn) {
-                        btn.classList.remove('active');
-                        btn.innerHTML = `<i class="fa-solid fa-shoe-prints"></i> Trail`;
-                    }
-                });
-        }
-
         function calculateBearing(lat1, lng1, lat2, lng2) {
             const toRad = deg => deg * Math.PI / 180;
             const toDeg = rad => rad * 180 / Math.PI;
@@ -2087,28 +1996,6 @@
             });
         }
 
-        function createLastKnownMarkerIcon(tId, gpsInfo, dName) {
-            let isStale = (gpsInfo && gpsInfo.state === 'stale');
-            let ringColor = isStale ? '#d97706' : '#64748b';
-            let statusLabel = gpsInfo ? gpsInfo.label : 'Offline';
-            return L.divIcon({
-                className: 'last-known-marker-wrap last-known-marker-' + tId,
-                html: `
-                    <div style="position:relative; width:38px; height:38px; cursor:pointer; opacity:0.86;" title="Truck ${tId} (${dName}) - Last Known Location (${statusLabel})">
-                        <div style="position:absolute; top:-14px; left:50%; transform:translateX(-50%); background:#334155; color:#f8fafc; font-size:9px; font-weight:800; padding:1px 6px; border-radius:10px; white-space:nowrap; box-shadow:0 2px 5px rgba(0,0,0,0.3); border:1px solid #cbd5e1; z-index:5; pointer-events:none;">
-                            Last T${tId}
-                        </div>
-                        <div style="position:absolute; top:3px; left:3px; width:32px; height:32px; border-radius:50%; background:rgba(255,255,255,0.92); border:2.5px dashed ${ringColor}; box-shadow:0 2px 8px rgba(15,23,42,0.28); display:flex; align-items:center; justify-content:center; color:${ringColor}; font-size:13px;">
-                            <i class="fa-solid fa-clock-rotate-left"></i>
-                        </div>
-                    </div>
-                `,
-                iconSize: [38, 38],
-                iconAnchor: [19, 19],
-                popupAnchor: [0, -19]
-            });
-        }
-
         function classifyRouteStops(realStops) {
             let compList = [], skipList = [], cancList = [], leftList = [];
             let tNotConf = 0;
@@ -2325,12 +2212,9 @@
                             <div style="display:flex; gap:6px; align-items:center; width:100%;" onclick="event.stopPropagation();">
                                 ${hasAssignedRoute ? `
                                 <button onclick="toggleTruckRoute('${tId}');" class="btn-route-toggle ${isRouteActive ? 'active' : ''}" style="flex:1;" title="${isRouteActive ? 'Click to hide this route path' : 'Click to show ONLY this truck route'}">
-                                    <i class="fa-solid fa-route"></i> ${isRouteActive ? 'Hide' : 'Route'}
+                                    <i class="fa-solid fa-route"></i> ${isRouteActive ? 'Hide Route' : 'Route'}
                                 </button>
                                 ` : ''}
-                                <button onclick="toggleTruckTrail('${tId}');" class="btn-trail-toggle ${activeTrailLayers[String(tId)] ? 'active' : ''}" id="btn-trail-${tId}" style="flex:1;" title="View GPS breadcrumbs and offline synced trail">
-                                    <i class="fa-solid fa-shoe-prints"></i> ${activeTrailLayers[String(tId)] ? 'Hide Trail' : 'Trail'}
-                                </button>
                                 <button onclick="openAdminChat('${tId}', '${typeof escapeAdminString === 'function' ? escapeAdminString(dName) : dName}');" class="btn-chat-toggle" style="flex:1;" title="Chat with driver">
                                     <i class="fa-solid fa-comment-dots"></i> Chat
                                     <span class="truck-unread-badge" id="truck-unread-badge-${tId}" style="${tUnread > 0 ? 'display:inline-flex;' : 'display:none;'} background:#ef4444; color:white; font-size:10px; font-weight:800; border-radius:10px; min-width:16px; height:16px; padding:0 4px; align-items:center; justify-content:center;">${tUnread}</span>
@@ -2441,8 +2325,7 @@
             updateLiveTruckMarkers();
         }
         
-        // Authoritative live truck marker update - renders Live Truck markers ONLY on fresh valid GPS
-        // and clearly separated Last Known historical pins when GPS is stale or offline.
+        // Authoritative live truck marker update - renders Live Truck markers ONLY on fresh valid GPS (historical Trail markers removed).
         function updateLiveTruckMarkers() {
             let bounds = L.latLngBounds();
             let hasLive = false;
@@ -2469,7 +2352,6 @@
                 if (!tId || isNaN(parseInt(tId))) return;
                 let tData = getTruckData(tId);
                 let coords = getTruckCoords(tData);
-                let histCoords = getValidLastKnownCoords(tData);
                 let isOnline = isTruckOnline(tData);
                 
                 let strId = String(tId);
@@ -2480,7 +2362,7 @@
                 let dName = driverMap[tId] || driverMap[strId] || (tData && tData.driverName) || 'Unassigned';
                 let tColor = getTruckColor(tId);
 
-                // Strictly separate Live Truck Position vs Historical Last Known Location
+                // Show distinctive Live Truck marker ONLY when fresh valid GPS coordinates exist
                 if (!gpsInfo.hasFreshGps || !coords || !hasAssigned || (isFinished && !isOnline)) {
                     if (liveTruckMarkers[tId]) {
                         if (liveTruckMarkers[tId]._animFrameId) {
@@ -2490,50 +2372,7 @@
                         map.removeLayer(liveTruckMarkers[tId]);
                         delete liveTruckMarkers[tId];
                     }
-
-                    // Render clearly labeled historical Last Known Location pin only when real prior coordinates exist
-                    if (hasAssigned && !isFinished && gpsInfo.hasHistoricalLocation && histCoords) {
-                        let [hLat, hLng] = histCoords;
-                        let ageStr = gpsInfo.gpsTimestamp > 0 ? formatRelativeAge(Math.max(0, Date.now() - gpsInfo.gpsTimestamp)) : 'Unknown time';
-                        let histPopup = `
-                            <div style="font-family:inherit; min-width:190px; padding:2px;">
-                                <div style="font-size:10px; font-weight:800; text-transform:uppercase; color:#b45309; letter-spacing:0.4px; margin-bottom:2px;">Last Known Location (Not Live GPS)</div>
-                                <div style="font-weight:700; font-size:14px; color:#0f172a;">Truck ${tId} &bull; ${dName}</div>
-                                <div style="font-size:12px; color:#475569; margin-top:3px;">Status: <b>${gpsInfo.label}</b></div>
-                                <div style="font-size:12px; color:#64748b; margin-top:2px;">Last GPS: <b>${ageStr}</b></div>
-                                <div style="display:flex; gap:6px; margin-top:8px;">
-                                    <button onclick="openAdminChat('${tId}', '${typeof escapeAdminString === 'function' ? escapeAdminString(dName) : dName}')" style="flex:1; padding:6px 8px; background:#2563eb; color:white; border:none; border-radius:6px; font-weight:700; font-size:11px; cursor:pointer;">Message</button>
-                                    <button onclick="toggleTruckTrail('${tId}')" style="padding:6px 8px; background:#10b981; color:white; border:none; border-radius:6px; font-weight:700; font-size:11px; cursor:pointer;" title="Toggle GPS Trail"><i class="fa-solid fa-shoe-prints"></i></button>
-                                </div>
-                            </div>
-                        `;
-                        if (lastKnownMarkers[tId]) {
-                            let cur = lastKnownMarkers[tId].getLatLng();
-                            if (Math.abs(cur.lat - hLat) > 1e-6 || Math.abs(cur.lng - hLng) > 1e-6) {
-                                lastKnownMarkers[tId].setLatLng([hLat, hLng]);
-                            }
-                            if (lastKnownMarkers[tId]._lastStateLabel !== gpsInfo.label) {
-                                lastKnownMarkers[tId].setIcon(createLastKnownMarkerIcon(tId, gpsInfo, dName));
-                                lastKnownMarkers[tId]._lastStateLabel = gpsInfo.label;
-                            }
-                            let p = lastKnownMarkers[tId].getPopup();
-                            if (p && p.getContent() !== histPopup) p.setContent(histPopup);
-                        } else {
-                            lastKnownMarkers[tId] = L.marker([hLat, hLng], { icon: createLastKnownMarkerIcon(tId, gpsInfo, dName) }).addTo(map);
-                            lastKnownMarkers[tId]._lastStateLabel = gpsInfo.label;
-                            lastKnownMarkers[tId].bindPopup(histPopup);
-                        }
-                    } else if (lastKnownMarkers[tId]) {
-                        map.removeLayer(lastKnownMarkers[tId]);
-                        delete lastKnownMarkers[tId];
-                    }
                     return;
-                }
-
-                // Fresh GPS active -> ensure any historical Last Known pin for this truck is removed
-                if (lastKnownMarkers[tId]) {
-                    map.removeLayer(lastKnownMarkers[tId]);
-                    delete lastKnownMarkers[tId];
                 }
                 
                 let [lat, lng] = coords;
@@ -2604,9 +2443,6 @@
                             <button onclick="openAdminChat('${tId}', '${typeof escapeAdminString === 'function' ? escapeAdminString(dName) : dName}')" style="flex:1; padding:6px 8px; background:#2563eb; color:white; border:none; border-radius:6px; font-weight:700; font-size:11px; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:4px;">
                                 <i class="fa-solid fa-comment-dots"></i> Message
                             </button>
-                            <button onclick="toggleTruckTrail('${tId}')" style="padding:6px 8px; background:#10b981; color:white; border:none; border-radius:6px; font-weight:700; font-size:11px; cursor:pointer;" title="Toggle GPS Trail">
-                                <i class="fa-solid fa-shoe-prints"></i>
-                            </button>
                             ${hasAssigned ? `
                             <button onclick="focusTruckRoute('${tId}')" style="flex:1; padding:6px 8px; background:${tColor}; color:white; border:none; border-radius:6px; font-weight:700; font-size:11px; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:4px;">
                                 <i class="fa-solid fa-route"></i> ${isOnlyThis ? 'Only This' : 'Focus'}
@@ -2637,12 +2473,6 @@
                     }
                     map.removeLayer(liveTruckMarkers[tId]);
                     delete liveTruckMarkers[tId];
-                }
-            }
-            for (let tId in lastKnownMarkers) {
-                if (!allTrackableTruckIds.has(String(tId))) {
-                    map.removeLayer(lastKnownMarkers[tId]);
-                    delete lastKnownMarkers[tId];
                 }
             }
             
@@ -2800,7 +2630,7 @@
                 visibleRouteTrucks.forEach(tId => {
                     let tData = getTruckData(tId);
                     let stInfo = evaluateTruckTrackingState(tData, false);
-                    let coords = stInfo.hasFreshGps ? getTruckCoords(tData) : getValidLastKnownCoords(tData);
+                    let coords = stInfo.hasFreshGps ? getTruckCoords(tData) : null;
                     if (coords) pts.push(coords);
                     let rNode = routesData['route_' + tId] || {};
                     let stops = parseStops(rNode.stops || rNode);
@@ -3828,7 +3658,7 @@
             window.hasFitBounds = true;
             let tData = getTruckData(strId);
             let stInfo = evaluateTruckTrackingState(tData, false);
-            let truckCoords = stInfo.hasFreshGps ? getTruckCoords(tData) : getValidLastKnownCoords(tData);
+            let truckCoords = stInfo.hasFreshGps ? getTruckCoords(tData) : null;
             let routeNode = routesData['route_' + strId] || {};
             let stops = parseStops(routeNode.stops || routeNode);
             let pendingStops = stops.filter(s => s.id > -1000 && s.name !== 'End Location / Depot' && s.status !== 'COMPLETED' && s.status !== 'SKIPPED' && !(s.confirmation === 'CANCELLED' && !s.deliver_bag));
@@ -4384,6 +4214,15 @@
 
         // Page lifecycle cleanup for listeners, animation frames, and route retry timers
         window.cleanupLiveTracking = function() {
+            window._fleetSyncStopped = true;
+            if (window._fleetSyncTimer) {
+                clearTimeout(window._fleetSyncTimer);
+                window._fleetSyncTimer = null;
+            }
+            if (window._routesSyncIntervalId) {
+                clearInterval(window._routesSyncIntervalId);
+                window._routesSyncIntervalId = null;
+            }
             if (window.activeFirebaseListeners) {
                 for (let k in window.activeFirebaseListeners) {
                     if (typeof unregisterFirebaseListener === 'function') {
@@ -4396,13 +4235,6 @@
                     if (liveTruckMarkers[tId] && liveTruckMarkers[tId]._animFrameId) {
                         cancelAnimationFrame(liveTruckMarkers[tId]._animFrameId);
                         liveTruckMarkers[tId]._animFrameId = null;
-                    }
-                }
-            }
-            if (typeof lastKnownMarkers !== 'undefined') {
-                for (let tId in lastKnownMarkers) {
-                    if (lastKnownMarkers[tId] && map) {
-                        try { map.removeLayer(lastKnownMarkers[tId]); } catch(e){}
                     }
                 }
             }

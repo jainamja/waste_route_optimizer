@@ -121,12 +121,25 @@ public class GpsSyncManager {
                     break;
                 }
 
-                List<GpsRecord> batch = dbHelper.getPendingBatch(30);
+                // Prioritize newest live coordinates first whenever an offline backlog exists
+                List<GpsRecord> batch;
+                if (pendingCount > 50) {
+                    GpsRecord latest = dbHelper.getLatestPendingRecord();
+                    batch = new ArrayList<>();
+                    if (latest != null) {
+                        batch.add(latest);
+                    } else {
+                        batch = dbHelper.getPendingBatch(50);
+                    }
+                } else {
+                    batch = dbHelper.getPendingBatch(50);
+                }
+
                 if (batch.isEmpty()) {
                     break;
                 }
 
-                boolean success = uploadBatchToBackend(batch);
+                boolean success = uploadBatchWithAuthRetry(batch);
                 if (success) {
                     List<String> eventIds = new ArrayList<>();
                     for (GpsRecord r : batch) {
@@ -156,18 +169,28 @@ public class GpsSyncManager {
         }
     }
 
-    private boolean uploadBatchToBackend(List<GpsRecord> batch) {
+    private boolean uploadBatchWithAuthRetry(List<GpsRecord> batch) {
+        int code = uploadBatchToBackend(batch);
+        if (code == 401 || code == 403) {
+            tokenProvider.refreshTokens();
+            code = uploadBatchToBackend(batch);
+        }
+        return code >= 200 && code < 300;
+    }
+
+    private int uploadBatchToBackend(List<GpsRecord> batch) {
         String flaskToken = tokenProvider.getFlaskToken();
         if (flaskToken == null || flaskToken.isEmpty()) {
             tokenProvider.refreshTokens();
             flaskToken = tokenProvider.getFlaskToken();
             if (flaskToken == null || flaskToken.isEmpty()) {
                 Log.w(TAG, "No valid flaskToken for telemetry sync");
-                return false;
+                return -1;
             }
         }
 
         HttpURLConnection conn = null;
+        boolean closeConn = false;
         try {
             JSONArray recordsArray = new JSONArray();
             for (GpsRecord r : batch) {
@@ -181,9 +204,10 @@ public class GpsSyncManager {
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Connection", "keep-alive");
             conn.setRequestProperty("Authorization", "Bearer " + flaskToken);
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(10000);
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(6000);
             conn.setDoOutput(true);
 
             byte[] jsonBytes = requestPayload.toString().getBytes("utf-8");
@@ -194,8 +218,7 @@ public class GpsSyncManager {
             int code = conn.getResponseCode();
             if (code == 401 || code == 403) {
                 Log.w(TAG, "Telemetry sync got " + code + "; requesting token refresh.");
-                tokenProvider.refreshTokens();
-                return false;
+                return code;
             }
 
             if (code >= 200 && code < 300) {
@@ -203,17 +226,19 @@ public class GpsSyncManager {
                      Scanner s = new Scanner(is, "UTF-8").useDelimiter("\\A")) {
                     String respStr = s.hasNext() ? s.next() : "";
                     JSONObject respJson = new JSONObject(respStr);
-                    return respJson.optBoolean("success", false);
+                    return respJson.optBoolean("success", false) ? code : 500;
                 }
             }
 
             Log.w(TAG, "Telemetry sync backend returned code: " + code);
-            return false;
+            closeConn = true;
+            return code;
         } catch (Exception e) {
             Log.w(TAG, "Telemetry sync upload exception: " + e.getMessage());
-            return false;
+            closeConn = true;
+            return -1;
         } finally {
-            if (conn != null) {
+            if (conn != null && closeConn) {
                 conn.disconnect();
             }
         }

@@ -1,9 +1,10 @@
 /* ==========================================================================
-   TRASH TREKYX — PREMIUM SAAS DESIGN SYSTEM & THEME TOKENS
+   TRASH TREKYX — PREMIUM SAAS DESIGN SYSTEM & LIGHT THEME TOKENS
    ========================================================================== */
 
-/* Light Mode Defaults */
+/* Light Mode Enforced */
 :root, [data-theme="light"] {
+    color-scheme: light;
     --primary: #2563eb;
     --primary-hover: #1d4ed8;
     --primary-subtle: #eff6ff;
@@ -60,66 +61,9 @@
     --modal-backdrop: rgba(15, 23, 42, 0.55);
 }
 
-/* Dark Mode Tokens */
-[data-theme="dark"] {
-    --primary: #3b82f6;
-    --primary-hover: #60a5fa;
-    --primary-subtle: rgba(59, 130, 246, 0.15);
-    --primary-glow: rgba(59, 130, 246, 0.28);
-
-    --success: #10b981;
-    --success-hover: #34d399;
-    --success-subtle: rgba(16, 185, 129, 0.18);
-    --success-text: #6ee7b7;
-
-    --warning: #f59e0b;
-    --warning-hover: #fbbf24;
-    --warning-subtle: rgba(245, 158, 11, 0.18);
-    --warning-text: #fde68a;
-
-    --danger: #f43f5e;
-    --danger-hover: #fb7185;
-    --danger-subtle: rgba(244, 63, 94, 0.2);
-    --danger-text: #fca5a5;
-
-    --info: #38bdf8;
-    --info-subtle: rgba(56, 189, 248, 0.18);
-
-    --bg: #0b0f19;
-    --background: #0b0f19;
-    --bg-app: #0b0f19;
-    --bg-surface: #111827;
-    --bg-surface-elevated: #1e293b;
-    --bg-subtle: #172033;
-    --card-bg: #111827;
-    --surface: #111827;
-
-    --text-main: #f8fafc;
-    --text-primary: #f8fafc;
-    --text-secondary: #cbd5e1;
-    --text-muted: #94a3b8;
-    --text-inverse: #0b0f19;
-
-    --border: #243048;
-    --border-subtle: #243048;
-    --border-strong: #334155;
-
-    --input-bg: #0d1322;
-    --input-border: #2a3752;
-    --input-focus: #60a5fa;
-
-    --shadow-soft: 0 4px 20px -2px rgba(0, 0, 0, 0.5), 0 2px 6px -1px rgba(0, 0, 0, 0.35);
-    --shadow-hover: 0 12px 28px -4px rgba(0, 0, 0, 0.65), 0 4px 10px -2px rgba(0, 0, 0, 0.5);
-    --shadow-lg: 0 20px 25px -5px rgba(0, 0, 0, 0.75), 0 8px 10px -6px rgba(0, 0, 0, 0.6);
-    --shadow-glow: 0 8px 20px -2px rgba(59, 130, 246, 0.35);
-
-    --glass-bg: rgba(17, 24, 39, 0.85);
-    --glass-border: rgba(36, 48, 72, 0.85);
-    --modal-backdrop: rgba(3, 7, 18, 0.78);
-}
-
 /* Base Styles */
 html {
+    color-scheme: light;
     box-sizing: border-box;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -132,39 +76,6 @@ html {
 body {
     background-color: var(--bg);
     color: var(--text-main);
-    transition: background-color 0.25s ease, color 0.25s ease, border-color 0.25s ease;
-}
-
-/* ==========================================================================
-   THEME TOGGLE BUTTON COMPONENT
-   ========================================================================== */
-.theme-toggle-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 38px;
-    height: 38px;
-    border-radius: 10px;
-    border: 1px solid var(--border);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    cursor: pointer;
-    font-size: 15px;
-    transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-    box-shadow: var(--shadow-soft);
-    padding: 0;
-    flex-shrink: 0;
-}
-
-.theme-toggle-btn:hover {
-    color: var(--primary);
-    border-color: var(--primary);
-    background: var(--primary-subtle);
-    transform: translateY(-1px);
-}
-
-.theme-toggle-btn:active {
-    transform: translateY(0);
 }
 
 /* ==========================================================================
@@ -274,49 +185,6 @@ table td, .table td {
 
 table tr:hover, .table tr:hover {
     background-color: var(--primary-subtle) !important;
-}
-
-/* Pill / Badge Overrides for Dark Mode */
-[data-theme="dark"] .t-pill.online {
-    background: rgba(16, 185, 129, 0.2) !important;
-    color: #6ee7b7 !important;
-}
-
-[data-theme="dark"] .t-pill.weak {
-    background: rgba(245, 158, 11, 0.2) !important;
-    color: #fde68a !important;
-}
-
-[data-theme="dark"] .t-pill.offline {
-    background: #1e293b !important;
-    color: #94a3b8 !important;
-}
-
-[data-theme="dark"] .t-pill.syncing {
-    background: rgba(59, 130, 246, 0.2) !important;
-    color: #93c5fd !important;
-}
-
-[data-theme="dark"] .t-pill.gps-disabled {
-    background: rgba(239, 68, 68, 0.2) !important;
-    color: #fca5a5 !important;
-}
-
-/* Leaflet Tile Inversion for Dark Mode (seamless night map) */
-[data-theme="dark"] .leaflet-tile-pane {
-    filter: brightness(0.85) invert(1) contrast(2.6) hue-rotate(200deg) saturate(0.35);
-}
-
-[data-theme="dark"] .leaflet-container {
-    background-color: #0b0f19 !important;
-}
-
-[data-theme="dark"] .leaflet-popup-content-wrapper,
-[data-theme="dark"] .leaflet-popup-tip {
-    background-color: #111827 !important;
-    color: #f8fafc !important;
-    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.7) !important;
-    border: 1px solid #243048 !important;
 }
 
 /* ==========================================================================

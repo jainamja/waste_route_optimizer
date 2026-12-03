@@ -47,10 +47,26 @@ import java.util.Locale;
 import java.util.Scanner;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class LocationService extends Service {
     private static final String TAG = "LocationService";
     private static volatile LocationService activeInstance = null;
+
+    private static final class PendingRtdbUpdate {
+        final String truckId;
+        final String driverId;
+        final String truckPayload;
+        final String driverPayload;
+
+        PendingRtdbUpdate(String truckId, String driverId, String truckPayload, String driverPayload) {
+            this.truckId = truckId;
+            this.driverId = driverId;
+            this.truckPayload = truckPayload;
+            this.driverPayload = driverPayload;
+        }
+    }
 
     private FusedLocationProviderClient fusedLocationClient;
     private LocationCallback locationCallback;
@@ -60,6 +76,9 @@ public class LocationService extends Service {
     private String flaskToken;
     private long tokenExpiresAt = 0;
     private final ExecutorService locationExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService rtdbExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicReference<PendingRtdbUpdate> pendingRtdbUpdate = new AtomicReference<>(null);
+    private final AtomicBoolean rtdbFlushScheduled = new AtomicBoolean(false);
     private final String CHANNEL_ID = "RouteTrackingChannel";
     private final String ALERT_CHANNEL_ID = "DispatchAlertChannel";
 
@@ -561,26 +580,23 @@ public class LocationService extends Service {
                 if (result.isLiveEligible) {
                     lastLiveFixTimeMs = System.currentTimeMillis();
                     if (syncManager == null || syncManager.isConnected()) {
-                        ensureIdToken();
-                        if (idToken != null && !idToken.isEmpty()) {
-                            String truckPayload = String.format(Locale.US,
-                                    "{\"currentLat\": %.6f, \"currentLng\": %.6f, \"lat\": %.6f, \"lng\": %.6f, \"speed\": %.1f, \"heading\": %.1f, \"accuracy\": %.1f, \"lastUpdated\": %d, \"timestamp\": %d, \"status\": \"online\"}",
-                                    loc.getLatitude(), loc.getLongitude(),
-                                    loc.getLatitude(), loc.getLongitude(),
-                                    speedKmh, normHeading, normAccuracy,
-                                    captureTime, captureTime);
+                        String truckPayload = String.format(Locale.US,
+                                "{\"currentLat\": %.6f, \"currentLng\": %.6f, \"lat\": %.6f, \"lng\": %.6f, \"speed\": %.1f, \"heading\": %.1f, \"accuracy\": %.1f, \"lastUpdated\": %d, \"timestamp\": %d, \"status\": \"online\"}",
+                                loc.getLatitude(), loc.getLongitude(),
+                                loc.getLatitude(), loc.getLongitude(),
+                                speedKmh, normHeading, normAccuracy,
+                                captureTime, captureTime);
 
-                            String driverPayload = String.format(Locale.US,
-                                    "{\"currentLat\": %.6f, \"currentLng\": %.6f, \"speed\": %.1f, \"heading\": %.1f, \"accuracy\": %.1f, \"lastUpdated\": %d, \"timestamp\": %d, \"status\": \"online\"}",
-                                    loc.getLatitude(), loc.getLongitude(),
-                                    speedKmh, normHeading, normAccuracy,
-                                    captureTime, captureTime);
+                        String driverPayload = String.format(Locale.US,
+                                "{\"currentLat\": %.6f, \"currentLng\": %.6f, \"speed\": %.1f, \"heading\": %.1f, \"accuracy\": %.1f, \"lastUpdated\": %d, \"timestamp\": %d, \"status\": \"online\"}",
+                                loc.getLatitude(), loc.getLongitude(),
+                                speedKmh, normHeading, normAccuracy,
+                                captureTime, captureTime);
 
-                            patchToFirebaseWithRefresh("https://wasteroutelive-default-rtdb.firebaseio.com/trucks/" + effectiveTruckId, truckPayload);
-
-                            if (effectiveDriverId != null && !effectiveDriverId.isEmpty()) {
-                                patchToFirebaseWithRefresh("https://wasteroutelive-default-rtdb.firebaseio.com/driver_locations/" + effectiveDriverId, driverPayload);
-                            }
+                        // Latest-wins non-blocking RTDB dispatch so newer fixes never wait behind slow network I/O
+                        pendingRtdbUpdate.set(new PendingRtdbUpdate(effectiveTruckId, effectiveDriverId, truckPayload, driverPayload));
+                        if (rtdbFlushScheduled.compareAndSet(false, true)) {
+                            rtdbExecutor.execute(this::flushLatestRtdbUpdate);
                         }
                     }
                 } else {
@@ -600,6 +616,31 @@ public class LocationService extends Service {
         });
     }
 
+    private void flushLatestRtdbUpdate() {
+        try {
+            PendingRtdbUpdate next;
+            while ((next = pendingRtdbUpdate.getAndSet(null)) != null && isRunning) {
+                if (syncManager != null && !syncManager.isConnected()) {
+                    break;
+                }
+                ensureIdToken();
+                if (idToken != null && !idToken.isEmpty()) {
+                    patchToFirebaseWithRefresh("https://wasteroutelive-default-rtdb.firebaseio.com/trucks/" + next.truckId, next.truckPayload);
+                    if (next.driverId != null && !next.driverId.isEmpty()) {
+                        patchToFirebaseWithRefresh("https://wasteroutelive-default-rtdb.firebaseio.com/driver_locations/" + next.driverId, next.driverPayload);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "flushLatestRtdbUpdate error: " + e.getMessage());
+        } finally {
+            rtdbFlushScheduled.set(false);
+            if (pendingRtdbUpdate.get() != null && isRunning && rtdbFlushScheduled.compareAndSet(false, true)) {
+                rtdbExecutor.execute(this::flushLatestRtdbUpdate);
+            }
+        }
+    }
+
     private void patchToFirebaseWithRefresh(String baseNodeUrl, String jsonPayload) {
         if (baseNodeUrl == null || idToken == null || idToken.isEmpty()) return;
         int code = patchToFirebase(baseNodeUrl + ".json?auth=" + idToken, jsonPayload);
@@ -616,14 +657,15 @@ public class LocationService extends Service {
     private int patchToFirebase(String urlStr, String jsonPayload) {
         int code = -1;
         HttpURLConnection conn = null;
+        boolean closeConn = false;
         try {
             URL url = new URL(urlStr);
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("PATCH");
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Connection", "keep-alive");
-            conn.setConnectTimeout(4000);
-            conn.setReadTimeout(4000);
+            conn.setConnectTimeout(3000);
+            conn.setReadTimeout(3000);
             conn.setDoOutput(true);
 
             try (OutputStream os = conn.getOutputStream()) {
@@ -636,15 +678,22 @@ public class LocationService extends Service {
                 Log.w(TAG, "Firebase " + code + " Unauthorized/Forbidden - refreshing token");
                 idToken = null;
                 tokenExpiresAt = 0;
+                closeConn = true;
             } else if (code >= 200 && code < 300) {
+                try (InputStream is = conn.getInputStream()) {
+                    byte[] buf = new byte[256];
+                    while (is.read(buf) != -1) {}
+                } catch (Exception ignored) {}
                 Log.d(TAG, "Firebase PATCH success: " + code);
             } else {
+                closeConn = true;
                 Log.w(TAG, "Firebase PATCH returned: " + code);
             }
         } catch (Exception e) {
+            closeConn = true;
             Log.e(TAG, "patchToFirebase exception: " + e.getMessage());
         } finally {
-            if (conn != null) conn.disconnect();
+            if (conn != null && closeConn) conn.disconnect();
         }
         return code;
     }
@@ -711,9 +760,9 @@ public class LocationService extends Service {
                 HttpURLConnection bConn = (HttpURLConnection) backendUrl.openConnection();
                 bConn.setRequestMethod("GET");
                 bConn.setRequestProperty("Authorization", "Bearer " + flaskToken);
-                bConn.setRequestProperty("Connection", "close");
-                bConn.setConnectTimeout(5000);
-                bConn.setReadTimeout(5000);
+                bConn.setRequestProperty("Connection", "keep-alive");
+                bConn.setConnectTimeout(4000);
+                bConn.setReadTimeout(4000);
 
                 int bCode = bConn.getResponseCode();
                 if (bCode == 200) {
@@ -812,6 +861,9 @@ public class LocationService extends Service {
 
         try {
             locationExecutor.shutdownNow();
+        } catch (Exception ignored) {}
+        try {
+            rtdbExecutor.shutdownNow();
         } catch (Exception ignored) {}
 
         if (fusedLocationClient != null && locationCallback != null) {

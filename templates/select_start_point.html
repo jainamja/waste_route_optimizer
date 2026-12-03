@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="color-scheme" content="light">
+    <meta name="supported-color-schemes" content="light">
     <meta name="csrf-token" content="{{ csrf_token() }}">
     <title>Waste Route Optimizer - Setup</title>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet">
@@ -549,7 +551,7 @@
     </div>
 
     <div class="form-panel panel">
-        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:24px;">
+        <div style="display:flex; align-items:center; justify-content:flex-start; margin-bottom:24px;">
             <div style="display:flex; align-items:center; gap:12px;">
                 <img src="/static/logo.jpg" alt="Logo" style="height:36px; border-radius:8px; box-shadow:0 2px 4px rgba(0,0,0,0.1);">
                 <div style="display:flex; flex-direction:column;">
@@ -557,9 +559,6 @@
                     <span style="font-size:11px; color:var(--text-muted); font-weight:600; letter-spacing:0.5px; margin-top:4px;">CREATED BY JAINAM</span>
                 </div>
             </div>
-            <button type="button" class="theme-toggle-btn" onclick="window.toggleTheme()" aria-label="Toggle light/dark theme" title="Toggle theme">
-                <i class="fa-solid fa-moon"></i>
-            </button>
         </div>
         <form id="setupForm" action="/upload" method="post" enctype="multipart/form-data" style="display: flex; flex-direction: column; height: 100%;">
             <input type="hidden" name="csrf_token" id="setup-csrf-token" value="{{ csrf_token() }}">
