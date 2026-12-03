@@ -439,8 +439,151 @@ def test_12_live_tracking_template_status_and_marker_contracts():
     assert "state: 'stale'" in html
     assert "state: 'offline'" in html
     assert 'parseTimestamp(' in html
+    assert 'formatRelativeAge(' in html
+    assert 'classifyRouteStops(' in html
     assert 'window.liveTruckMarkers = liveTruckMarkers;' in html
+    assert 'window.lastKnownMarkers = lastKnownMarkers;' in html
+    assert 'id="stat-denom"' in html
+    assert 'map-layers-legend' in html
     # getTruckCoords must never fall back to Ahmedabad center defaults
-    coords_fn = html.split('function getTruckCoords(')[1].split('function evaluateTruckTrackingState(')[0]
+    coords_fn = html.split('function getTruckCoords(')[1].split('function getValidLastKnownCoords(')[0]
     assert '23.0225' not in coords_fn
     assert '72.5714' not in coords_fn
+
+
+def test_13_timestamp_units_and_future_timestamp_rejected(client):
+    admin_tok, d1_tok, d1_id, _, _ = _tokens()
+    now_s = int(time.time())
+    future_ms = int(time.time() * 1000) + (3600 * 1000)
+
+    # 1. Future timestamp must be rejected in telemetry_sync & never become Live
+    with patch('waste_route_optimizer.get_firebase_token', return_value=None):
+        fut_sync = client.post(
+            '/api/driver/telemetry_sync',
+            headers={'Authorization': f'Bearer {d1_tok}'},
+            json={
+                'records': [{
+                    'event_id': str(uuid.uuid4()),
+                    'truck_id': 11,
+                    'latitude': 23.0500,
+                    'longitude': 72.5500,
+                    'capture_time': future_ms,
+                }]
+            }
+        )
+        assert fut_sync.status_code == 200
+        assert fut_sync.get_json()['synced_count'] == 0
+        assert fut_sync.get_json()['rejected_count'] == 1
+
+        # Future capture_time in heartbeat must not be accepted as fresh coordinates
+        fut_hb = client.post(
+            '/api/driver/heartbeat',
+            headers={'Authorization': f'Bearer {d1_tok}'},
+            json={
+                'truck_id': 11,
+                'status': 'online',
+                'latitude': 23.0500,
+                'longitude': 72.5500,
+                'capture_time': future_ms,
+            }
+        )
+        assert fut_hb.status_code == 200
+        hb_st = fut_hb.get_json()['state']
+        assert hb_st['location_available'] is False
+        assert hb_st['currentLat'] is None
+
+        # 2. 10-digit Unix seconds timestamp must normalize cleanly to epoch milliseconds
+        sec_sync = client.post(
+            '/api/driver/telemetry_sync',
+            headers={'Authorization': f'Bearer {d1_tok}'},
+            json={
+                'records': [{
+                    'event_id': str(uuid.uuid4()),
+                    'truck_id': 11,
+                    'latitude': 23.0512,
+                    'longitude': 72.5512,
+                    'accuracy': 45.0,
+                    'speed': 12.0,
+                    'capture_time': now_s,
+                }]
+            }
+        )
+        assert sec_sync.status_code == 200
+        assert sec_sync.get_json()['synced_count'] == 1
+
+    ft = client.get('/api/live_fleet_status', headers={'Authorization': f'Bearer {admin_tok}'}).get_json()['fleet_telemetry']['11']
+    assert ft['gpsTimestamp'] >= 1_000_000_000_000
+    assert ft['trackingState'] == 'weak'  # accuracy 45m > 30m threshold
+    assert ft['hasFreshGps'] is True
+    assert abs(ft['currentLat'] - 23.0512) < 1e-6
+
+
+def test_14_five_minute_stale_vs_23_hour_offline_and_offline_old_record(client):
+    admin_tok, d1_tok, d1_id, d2_tok, d2_id = _tokens()
+    now_ms = int(time.time() * 1000)
+    five_min_ago = now_ms - (5 * 60 * 1000)
+    twenty_three_h_ago = now_ms - (23 * 3600 * 1000)
+
+    with patch('waste_route_optimizer.get_firebase_token', return_value=None):
+        # Truck 11: 5-minute-old GPS update -> STALE (no live currentLat, preserves lastKnownLat, no live speed)
+        r1 = client.post(
+            '/api/driver/telemetry_sync',
+            headers={'Authorization': f'Bearer {d1_tok}'},
+            json={
+                'records': [{
+                    'event_id': str(uuid.uuid4()),
+                    'truck_id': 11,
+                    'latitude': 23.0401,
+                    'longitude': 72.5401,
+                    'speed': 0.0,
+                    'capture_time': five_min_ago,
+                }]
+            }
+        )
+        assert r1.status_code == 200 and r1.get_json()['synced_count'] == 1
+
+        # Truck 12: 23-hour-old GPS update -> OFFLINE (never online or live, speed is None)
+        r2 = client.post(
+            '/api/driver/telemetry_sync',
+            headers={'Authorization': f'Bearer {d2_tok}'},
+            json={
+                'records': [{
+                    'event_id': str(uuid.uuid4()),
+                    'truck_id': 12,
+                    'latitude': 23.0701,
+                    'longitude': 72.5701,
+                    'speed': 0.0,
+                    'capture_time': twenty_three_h_ago,
+                }]
+            }
+        )
+        assert r2.status_code == 200 and r2.get_json()['synced_count'] == 1
+
+    ft = client.get('/api/live_fleet_status', headers={'Authorization': f'Bearer {admin_tok}'}).get_json()['fleet_telemetry']
+    t11 = ft['11']
+    assert t11['trackingState'] == 'stale'
+    assert t11['status'] == 'stale'
+    assert t11['isOnline'] is False
+    assert t11['hasFreshGps'] is False
+    assert t11['currentLat'] is None
+    assert t11['speed'] is None
+    assert abs(t11['lastKnownLat'] - 23.0401) < 1e-6
+
+    t12 = ft['12']
+    assert t12['trackingState'] == 'offline'
+    assert t12['status'] == 'offline'
+    assert t12['isOnline'] is False
+    assert t12['hasFreshGps'] is False
+    assert t12['currentLat'] is None
+    assert t12['speed'] is None
+
+    # Explicit offline heartbeat when an old 5-minute record exists must keep truck offline
+    with patch('waste_route_optimizer.get_firebase_token', return_value=None):
+        off_hb = client.post(
+            '/api/driver/heartbeat',
+            headers={'Authorization': f'Bearer {d1_tok}'},
+            json={'truck_id': 11, 'status': 'offline', 'location_available': False}
+        )
+        assert off_hb.status_code == 200
+        assert off_hb.get_json()['state']['trackingState'] == 'offline'
+        assert off_hb.get_json()['state']['currentLat'] is None

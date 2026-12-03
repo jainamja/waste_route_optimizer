@@ -506,6 +506,73 @@ class TruckTelemetryHistory(db.Model):
         }
 
 
+GPS_FRESHNESS_THRESHOLD_MS = 120_000      # 2 minutes: consistent fresh GPS & active heartbeat window
+OFFLINE_PRESENCE_CUTOFF_MS = 900_000      # 15 minutes: max stale window without presence/GPS before Offline
+WEAK_GPS_ACCURACY_METERS = 30.0           # Accuracy > 30m classifies as Weak GPS
+MAX_CLOCK_SKEW_MS = 60_000                # Reject future timestamps beyond 60s clock drift
+
+
+def normalize_timestamp_ms(val, now_ms=None, allow_legacy_small_int=False):
+    """Parse epoch (s/ms/us/ns) or ISO-8601 timestamp into epoch ms, rejecting invalid/future values."""
+    import math
+    from datetime import datetime, timezone
+
+    if val is None or isinstance(val, bool):
+        return None, False, 'empty'
+
+    ref_now = int(now_ms if now_ms is not None else time.time() * 1000)
+    ms_val = None
+
+    if isinstance(val, (int, float)):
+        if not math.isfinite(val) or val <= 0:
+            return None, False, 'non_positive'
+        num = float(val)
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None, False, 'empty'
+        try:
+            num = float(s)
+            if not math.isfinite(num) or num <= 0:
+                return None, False, 'non_positive'
+        except ValueError:
+            num = None
+            try:
+                iso = s[:-1] + '+00:00' if s.endswith('Z') else s
+                dt = datetime.fromisoformat(iso)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                ms_val = int(round(dt.timestamp() * 1000.0))
+            except Exception:
+                return None, False, 'unparseable'
+    else:
+        return None, False, 'unsupported_type'
+
+    if ms_val is None:
+        if 1_000_000_000 <= num < 10_000_000_000:
+            # 10-digit Unix seconds -> milliseconds
+            ms_val = int(round(num * 1000.0))
+        elif 10_000_000_000 <= num < 100_000_000_000_000:
+            # Milliseconds
+            ms_val = int(round(num))
+        elif 100_000_000_000_000 <= num < 100_000_000_000_000_000:
+            # Microseconds -> milliseconds
+            ms_val = int(round(num / 1000.0))
+        elif num >= 100_000_000_000_000_000:
+            # Nanoseconds -> milliseconds
+            ms_val = int(round(num / 1_000_000.0))
+        elif allow_legacy_small_int and num > 0:
+            ms_val = int(round(num))
+        else:
+            return None, False, 'invalid_unit_or_epoch'
+
+    if ms_val <= 0:
+        return None, False, 'non_positive'
+    if ms_val > ref_now + MAX_CLOCK_SKEW_MS:
+        return None, False, 'future_timestamp'
+    return ms_val, True, 'ok'
+
+
 class DriverLiveState(db.Model):
     """Latest authoritative driver presence, GPS availability, and validated coordinates."""
     __tablename__ = 'driver_live_states'
@@ -525,24 +592,109 @@ class DriverLiveState(db.Model):
     location_at = db.Column(db.BigInteger, default=0, nullable=False)
     updated_at = db.Column(db.BigInteger, default=0, nullable=False)
 
-    def to_dict(self):
+    def to_dict(self, now_ms=None):
+        ref_now = int(now_ms if now_ms is not None else time.time() * 1000)
+        hb_norm, hb_ok, _ = normalize_timestamp_ms(self.heartbeat_at, now_ms=ref_now)
+        loc_norm, loc_ok, _ = normalize_timestamp_ms(self.location_at, now_ms=ref_now)
+        hb_ts = hb_norm if hb_ok else 0
+        loc_ts = loc_norm if loc_ok else 0
+
+        coords_ok, valid_lat, valid_lng = is_valid_gps_coord(self.latitude, self.longitude)
+        raw_status = (self.status or 'offline').strip().lower()
+        perm_denied = (self.gps_permission or '').strip().lower() == 'denied'
+
+        hb_age = max(0, ref_now - hb_ts) if hb_ts > 0 else None
+        loc_age = max(0, ref_now - loc_ts) if loc_ts > 0 else None
+
+        has_fresh_hb = (raw_status != 'offline') and (hb_age is not None and hb_age <= GPS_FRESHNESS_THRESHOLD_MS)
+        has_fresh_loc = (
+            raw_status != 'offline'
+            and not perm_denied
+            and coords_ok
+            and bool(self.location_available)
+            and loc_age is not None
+            and loc_age <= GPS_FRESHNESS_THRESHOLD_MS
+        )
+        is_stale_loc = (
+            raw_status != 'offline'
+            and not has_fresh_hb
+            and coords_ok
+            and loc_age is not None
+            and GPS_FRESHNESS_THRESHOLD_MS < loc_age <= OFFLINE_PRESENCE_CUTOFF_MS
+        )
+
+        last_known_lat = valid_lat if (coords_ok and loc_ts > 0) else None
+        last_known_lng = valid_lng if (coords_ok and loc_ts > 0) else None
+
+        if has_fresh_loc:
+            acc_val = self.accuracy
+            is_weak = (acc_val is not None and acc_val > WEAK_GPS_ACCURACY_METERS)
+            eff_status = 'syncing' if raw_status == 'syncing' else 'online'
+            tracking_state = 'weak' if is_weak else ('syncing' if raw_status == 'syncing' else 'online')
+            gps_status = 'weak' if is_weak else 'live'
+            is_online = True
+            has_fresh_gps = True
+            eff_loc_available = True
+            curr_lat, curr_lng = valid_lat, valid_lng
+            curr_speed = self.speed
+            curr_acc = self.accuracy
+        elif has_fresh_hb:
+            eff_status = 'online'
+            tracking_state = 'location_unavailable'
+            gps_status = 'gps_denied' if perm_denied else 'unavailable'
+            is_online = True
+            has_fresh_gps = False
+            eff_loc_available = False
+            curr_lat, curr_lng = None, None
+            curr_speed = None
+            curr_acc = self.accuracy if last_known_lat is not None else None
+        elif is_stale_loc:
+            eff_status = 'stale'
+            tracking_state = 'stale'
+            gps_status = 'stale'
+            is_online = False
+            has_fresh_gps = False
+            eff_loc_available = False
+            curr_lat, curr_lng = None, None
+            curr_speed = None
+            curr_acc = self.accuracy
+        else:
+            eff_status = 'offline'
+            tracking_state = 'offline'
+            gps_status = 'offline'
+            is_online = False
+            has_fresh_gps = False
+            eff_loc_available = False
+            curr_lat, curr_lng = None, None
+            curr_speed = None
+            curr_acc = self.accuracy if last_known_lat is not None else None
+
         return {
             'driver_id': self.driver_id,
             'truck_id': self.truck_id,
-            'status': self.status or 'offline',
-            'location_available': bool(self.location_available),
+            'status': eff_status,
+            'trackingState': tracking_state,
+            'gpsStatus': gps_status,
+            'isOnline': is_online,
+            'hasFreshGps': has_fresh_gps,
+            'location_available': eff_loc_available,
             'gps_permission': self.gps_permission,
             'location_provider': self.location_provider,
             'last_error': self.last_error,
-            'currentLat': self.latitude,
-            'currentLng': self.longitude,
-            'accuracy': self.accuracy,
-            'speed': self.speed,
-            'heading': self.heading,
-            'heartbeatAt': self.heartbeat_at or 0,
-            'gpsTimestamp': self.location_at or 0,
-            'timestamp': self.location_at or self.heartbeat_at or 0,
-            'lastUpdated': self.heartbeat_at or self.updated_at or self.location_at or 0
+            'currentLat': curr_lat,
+            'currentLng': curr_lng,
+            'lastKnownLat': last_known_lat,
+            'lastKnownLng': last_known_lng,
+            'accuracy': curr_acc,
+            'speed': curr_speed,
+            'heading': self.heading if has_fresh_gps else None,
+            'heartbeatAt': hb_ts,
+            'gpsTimestamp': loc_ts,
+            'timestamp': loc_ts,
+            'lastUpdated': max(hb_ts, loc_ts),
+            'freshnessThresholdMs': GPS_FRESHNESS_THRESHOLD_MS,
+            'offlineCutoffMs': OFFLINE_PRESENCE_CUTOFF_MS,
+            'serverTime': ref_now
         }
 
 
@@ -663,7 +815,7 @@ def upsert_driver_live_state(
         state.truck_id = None
 
     clean_status = (status or 'offline').strip().lower()
-    if clean_status not in ('online', 'offline', 'syncing', 'active'):
+    if clean_status not in ('online', 'offline', 'syncing', 'active', 'stale'):
         clean_status = 'online'
     state.status = 'online' if clean_status == 'active' else clean_status
 
@@ -674,7 +826,8 @@ def upsert_driver_live_state(
     if last_error is not None:
         state.last_error = str(last_error)[:160]
 
-    eff_hb = int(heartbeat_at) if heartbeat_at else now_ms
+    hb_norm, hb_ok, _ = normalize_timestamp_ms(heartbeat_at, now_ms=now_ms, allow_legacy_small_int=True)
+    eff_hb = hb_norm if hb_ok else now_ms
     if eff_hb >= (state.heartbeat_at or 0):
         state.heartbeat_at = eff_hb
 
@@ -683,28 +836,34 @@ def upsert_driver_live_state(
         state.latitude = None
         state.longitude = None
         state.accuracy = None
-        state.speed = 0.0
-        state.heading = 0.0
+        state.speed = None
+        state.heading = None
         state.location_available = False
         if clear_coords:
             state.location_at = 0
     elif coords_ok:
-        eff_loc_ts = int(location_at) if location_at else eff_hb
-        if eff_loc_ts >= (state.location_at or 0):
-            s_spd, s_hdg, s_acc = _clamp_firebase_telemetry_values(speed, heading, accuracy)
-            state.latitude = valid_lat
-            state.longitude = valid_lng
-            state.accuracy = s_acc if accuracy is not None else state.accuracy
-            state.speed = s_spd if speed is not None else (state.speed or 0.0)
-            state.heading = s_hdg if heading is not None else (state.heading or 0.0)
-            state.location_at = eff_loc_ts
-            state.location_available = True if location_available is None else bool(location_available)
-            state.last_error = None
-    elif location_available is not None:
+        loc_norm, loc_ok, _ = normalize_timestamp_ms(location_at, now_ms=now_ms, allow_legacy_small_int=True)
+        if location_at is not None and not loc_ok:
+            # Explicit location timestamp was invalid or in the future -> do not store as valid GPS fix
+            coords_ok = False
+        else:
+            eff_loc_ts = loc_norm if loc_ok else eff_hb
+            if eff_loc_ts >= (state.location_at or 0):
+                s_spd, s_hdg, s_acc = _clamp_firebase_telemetry_values(speed, heading, accuracy)
+                state.latitude = valid_lat
+                state.longitude = valid_lng
+                state.accuracy = s_acc if accuracy is not None else state.accuracy
+                state.speed = s_spd if speed is not None else state.speed
+                state.heading = s_hdg if heading is not None else state.heading
+                state.location_at = eff_loc_ts
+                state.location_available = True if location_available is None else bool(location_available)
+                state.last_error = None
+    if not (clear_coords or state.status == 'offline') and not coords_ok and location_available is not None:
         state.location_available = bool(location_available)
         if not state.location_available:
             state.latitude = None
             state.longitude = None
+            state.speed = None
             state.location_at = 0
 
     state.updated_at = max(state.updated_at or 0, now_ms)
@@ -717,8 +876,9 @@ def upsert_driver_live_state(
     return state
 
 
-def build_fleet_telemetry_snapshot():
+def build_fleet_telemetry_snapshot(now_ms=None):
     """Return latest verified telemetry & presence per active assigned truck from SQL."""
+    ref_now = int(now_ms if now_ms is not None else time.time() * 1000)
     snapshot = {}
     drivers = User.query.filter(User.role == 'DRIVER', User.truck_id != None).all()
     driver_by_id = {d.id: d for d in drivers}
@@ -733,7 +893,7 @@ def build_fleet_telemetry_snapshot():
         if not drv or drv.truck_id is None or st.truck_id != drv.truck_id:
             continue
         tid_str = str(drv.truck_id)
-        row = st.to_dict()
+        row = st.to_dict(now_ms=ref_now)
         row['driverName'] = drv.name or drv.username
         row['truckId'] = drv.truck_id
         existing = snapshot.get(tid_str)
@@ -7924,11 +8084,16 @@ def driver_telemetry_sync():
             except (ValueError, TypeError):
                 driver_id_val = caller.id
 
-        capture_time = r.get('capture_time')
-        try:
-            capture_time = int(capture_time) if capture_time else int(time.time() * 1000)
-        except (ValueError, TypeError):
-            capture_time = int(time.time() * 1000)
+        raw_ct = r.get('capture_time')
+        now_ms_rec = int(time.time() * 1000)
+        if raw_ct is None or str(raw_ct).strip() == '':
+            capture_time = now_ms_rec
+        else:
+            norm_ct, ct_ok, _ = normalize_timestamp_ms(raw_ct, now_ms=now_ms_rec, allow_legacy_small_int=True)
+            if not ct_ok:
+                rejected_count += 1
+                continue
+            capture_time = norm_ct
 
         speed_val = None
         if r.get('speed') is not None:
@@ -7995,21 +8160,34 @@ def driver_telemetry_sync():
     now_ms = int(time.time() * 1000)
 
     for tid, latest_fix in truck_latest_fixes.items():
+        fix_age = max(0, now_ms - int(latest_fix['capture_time']))
+        if fix_age <= GPS_FRESHNESS_THRESHOLD_MS:
+            fix_status = 'online'
+            fix_loc_avail = True
+            fix_hb = max(now_ms, int(latest_fix['capture_time']))
+        elif fix_age <= OFFLINE_PRESENCE_CUTOFF_MS:
+            fix_status = 'stale'
+            fix_loc_avail = False
+            fix_hb = int(latest_fix['capture_time'])
+        else:
+            fix_status = 'offline'
+            fix_loc_avail = False
+            fix_hb = int(latest_fix['capture_time'])
         s_speed, s_heading, s_acc = _clamp_firebase_telemetry_values(
             latest_fix.get('speed'), latest_fix.get('bearing'), latest_fix.get('accuracy')
         )
         upsert_driver_live_state(
             driver_id=latest_fix.get('driver_id') or caller.id,
             truck_id=tid,
-            status='online' if (now_ms - latest_fix['capture_time']) < 120000 else 'offline',
-            location_available=(now_ms - latest_fix['capture_time']) < 120000,
+            status=fix_status,
+            location_available=fix_loc_avail,
             gps_permission='granted',
             latitude=latest_fix['latitude'],
             longitude=latest_fix['longitude'],
             accuracy=s_acc,
             speed=s_speed,
             heading=s_heading,
-            heartbeat_at=max(now_ms, int(latest_fix['capture_time'])),
+            heartbeat_at=fix_hb,
             location_at=int(latest_fix['capture_time']),
             commit=True
         )
@@ -8021,13 +8199,19 @@ def driver_telemetry_sync():
                 existing_ts = 0
                 if t_resp.status_code == 200 and t_resp.json():
                     t_data = t_resp.json()
-                    existing_ts = int(t_data.get('timestamp') or 0)
+                    ex_norm, ex_ok, _ = normalize_timestamp_ms(
+                        t_data.get('gpsTimestamp') or t_data.get('timestamp'),
+                        now_ms=now_ms,
+                        allow_legacy_small_int=True
+                    )
+                    existing_ts = ex_norm if ex_ok else 0
 
                 # Strict Ordering Rule:
                 # Only update live position if latest fix in batch is >= current live timestamp
                 if latest_fix['capture_time'] >= existing_ts:
-                    now_ms = time.time() * 1000
-                    status_str = "online" if (now_ms - latest_fix['capture_time']) < 120000 else "offline"
+                    now_ms = int(time.time() * 1000)
+                    fix_age = max(0, now_ms - int(latest_fix['capture_time']))
+                    status_str = "online" if fix_age <= GPS_FRESHNESS_THRESHOLD_MS else "offline"
                     s_speed, s_heading, s_acc = _clamp_firebase_telemetry_values(
                         latest_fix.get('speed'), latest_fix.get('bearing'), latest_fix.get('accuracy')
                     )
@@ -8037,6 +8221,7 @@ def driver_telemetry_sync():
                         "speed": s_speed,
                         "heading": s_heading,
                         "accuracy": s_acc,
+                        "gpsTimestamp": int(latest_fix['capture_time']),
                         "timestamp": int(latest_fix['capture_time']),
                         "lastUpdated": int(latest_fix['capture_time']),
                         "status": status_str
@@ -8105,8 +8290,27 @@ def driver_heartbeat():
     coords_ok, valid_lat, valid_lng = is_valid_gps_coord(lat_in, lng_in)
 
     now_ms = int(time.time() * 1000)
+    raw_hb_ct = payload.get('capture_time')
+    hb_loc_ts = None
+    explicit_invalid_ct = False
+    if raw_hb_ct is not None and str(raw_hb_ct).strip() != '':
+        hb_loc_ts, hb_loc_ok, _ = normalize_timestamp_ms(raw_hb_ct, now_ms=now_ms, allow_legacy_small_int=True)
+        if not hb_loc_ok:
+            coords_ok = False
+            hb_loc_ts = None
+            explicit_invalid_ct = True
+    elif coords_ok:
+        hb_loc_ts = now_ms
+
     clear_coords = (status_in == 'offline')
-    loc_avail_flag = False if status_in == 'offline' else (True if coords_ok else bool(loc_available_in) if loc_available_in is not None else None)
+    if status_in == 'offline' or explicit_invalid_ct or loc_available_in is False:
+        loc_avail_flag = False
+    elif coords_ok and hb_loc_ts is not None:
+        loc_avail_flag = (max(0, now_ms - hb_loc_ts) <= GPS_FRESHNESS_THRESHOLD_MS)
+    elif loc_available_in is not None:
+        loc_avail_flag = bool(loc_available_in)
+    else:
+        loc_avail_flag = None
 
     state = upsert_driver_live_state(
         driver_id=driver_id_val,
@@ -8122,7 +8326,7 @@ def driver_heartbeat():
         speed=payload.get('speed'),
         heading=payload.get('bearing', payload.get('heading')),
         heartbeat_at=now_ms,
-        location_at=payload.get('capture_time') or (now_ms if coords_ok else None),
+        location_at=hb_loc_ts,
         clear_coords=clear_coords,
         commit=True
     )
@@ -8145,11 +8349,13 @@ def driver_heartbeat():
                     fb_patch["locationError"] = str(gps_error)[:120]
                 else:
                     fb_patch["locationError"] = None
-                if status_in == "offline":
+                if status_in == "offline" or not state.location_available:
                     fb_patch["currentLat"] = None
                     fb_patch["currentLng"] = None
-                    fb_patch["speed"] = 0.0
-                    fb_patch["heading"] = 0.0
+                    fb_patch["lat"] = None
+                    fb_patch["lng"] = None
+                    fb_patch["speed"] = None
+                    fb_patch["heading"] = None
                 elif coords_ok:
                     s_speed, s_heading, s_acc = _clamp_firebase_telemetry_values(
                         payload.get('speed'), payload.get('bearing', payload.get('heading')), payload.get('accuracy')
@@ -8161,6 +8367,7 @@ def driver_heartbeat():
                     fb_patch["speed"] = s_speed
                     fb_patch["heading"] = s_heading
                     fb_patch["accuracy"] = s_acc
+                    fb_patch["gpsTimestamp"] = int(state.location_at or now_ms)
                     fb_patch["timestamp"] = int(state.location_at or now_ms)
 
                 requests.patch(f"{firebase_url}/trucks/{truck_id_val}.json?{get_firebase_auth_param(id_token)}", json=fb_patch, timeout=3)
