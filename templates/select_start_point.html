@@ -458,11 +458,23 @@
         window.getCsrfToken = getCsrfToken;
         window.refreshCsrfToken = refreshCsrfToken;
         const origFetch = window.fetch;
+        function isSameOriginFetchUrl(url) {
+            try {
+                const rawUrl = (typeof Request !== 'undefined' && url instanceof Request) ? url.url : url;
+                if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+                return new URL(rawUrl, window.location.origin).origin === window.location.origin;
+            } catch (e) {
+                return typeof url === 'string' && url.startsWith('/') && !url.startsWith('//');
+            }
+        }
         window.fetch = async function(url, opts) {
+            if (!isSameOriginFetchUrl(url)) {
+                return origFetch.call(this, url, opts);
+            }
             opts = opts || {};
             opts.headers = opts.headers || {};
             const activeAdminToken = window.currentAdminToken || t;
-            if (activeAdminToken && typeof url === 'string' && (url.startsWith('/') || url.includes(window.location.origin))) {
+            if (activeAdminToken) {
                 if (opts.headers instanceof Headers) {
                     if (!opts.headers.has('X-Admin-Token')) opts.headers.append('X-Admin-Token', activeAdminToken);
                 } else if (Array.isArray(opts.headers)) {

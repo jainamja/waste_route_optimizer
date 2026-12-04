@@ -429,11 +429,23 @@
         window.getCsrfToken = getCsrfToken;
         window.refreshCsrfToken = refreshCsrfToken;
         const origFetch = window.fetch;
+        function isSameOriginFetchUrl(url) {
+            try {
+                const rawUrl = (typeof Request !== 'undefined' && url instanceof Request) ? url.url : url;
+                if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+                return new URL(rawUrl, window.location.origin).origin === window.location.origin;
+            } catch (e) {
+                return typeof url === 'string' && url.startsWith('/') && !url.startsWith('//');
+            }
+        }
         window.fetch = async function(url, opts) {
+            if (!isSameOriginFetchUrl(url)) {
+                return origFetch.call(this, url, opts);
+            }
             opts = opts || {};
             opts.headers = opts.headers || {};
             const activeAdminToken = window.currentAdminToken || t;
-            if (activeAdminToken && typeof url === 'string' && (url.startsWith('/') || url.includes(window.location.origin))) {
+            if (activeAdminToken) {
                 if (opts.headers instanceof Headers) {
                     if (!opts.headers.has('X-Admin-Token')) opts.headers.append('X-Admin-Token', activeAdminToken);
                 } else if (Array.isArray(opts.headers)) {
@@ -945,11 +957,24 @@
             }
         }
 
+        function formatRouteDuration(secs) {
+            if (secs == null || isNaN(secs)) return 'Unavailable';
+            const safeSecs = Math.max(0, Number(secs));
+            const totalMins = safeSecs > 0 ? Math.max(1, Math.round(safeSecs / 60)) : 0;
+            const h = Math.floor(totalMins / 60);
+            const m = totalMins % 60;
+            return h > 0 ? `${h}h ${m}m` : `${m}m`;
+        }
+
         function loadData() {
             const setDisplay = (id, val) => {
                 let el = document.getElementById(id);
                 if (el) el.style.display = val;
             };
+            const statDistEl = document.getElementById('stat-dist');
+            const statTimeEl = document.getElementById('stat-time');
+            if (statDistEl && (!data || statDistEl.innerText === '-')) statDistEl.innerText = 'Calculating...';
+            if (statTimeEl && (!data || statTimeEl.innerText === '-')) statTimeEl.innerText = 'Calculating...';
 
             let dataUrl = '/api/data?_t=' + Date.now();
             if (window.isEditAssigned && window.editingAssignedRouteId) {
@@ -1015,8 +1040,12 @@
                     }
                     
                     updateHeaderStats();
-                    renderMap();
                     renderSidebar();
+                    try {
+                        renderMap();
+                    } catch (mapErr) {
+                        console.error('Failed to render route map:', mapErr);
+                    }
                 })
                 .catch(err => {
                     console.error("Failed to load routes:", err);
@@ -1040,32 +1069,64 @@
                 : (hasGroups ? data.route_groups.filter(g => g.is_assigned && g.truck_id != null).length : numRoutes);
             let numStops = data.customers.filter(c => c.id > 0 || !String(c.id).startsWith('-')).length;
 
-            let totalDist = 0;
-            if (data.route_distances) {
-                totalDist = data.route_distances.reduce((a, b) => a + b, 0) / 1000;
+            let summary = data.metrics_summary || null;
+            let totalDistM = null;
+            let avgDurS = null;
+
+            if (summary && (summary.status === 'OK' || summary.status === 'PARTIAL') && summary.total_distance_m != null && summary.avg_duration_s != null) {
+                totalDistM = Number(summary.total_distance_m);
+                avgDurS = Number(summary.avg_duration_s);
+            } else if (hasGroups) {
+                let okGroups = data.route_groups.filter(g => g.metrics_status === 'OK' && g.distance_m != null && g.duration_s != null);
+                if (okGroups.length > 0) {
+                    totalDistM = okGroups.reduce((acc, g) => acc + Number(g.distance_m), 0);
+                    avgDurS = okGroups.reduce((acc, g) => acc + Number(g.duration_s), 0) / okGroups.length;
+                }
+            } else if (data.route_distances && data.route_distances.length >= numRoutes && numRoutes > 0) {
+                let sumD = data.route_distances.reduce((a, b) => a + b, 0);
+                if (sumD > 0) totalDistM = sumD;
+                if (data.route_times && data.route_times.length >= numRoutes && data.route_times.length > 0) {
+                    let sumT = data.route_times.reduce((a, b) => a + b, 0);
+                    if (sumT > 0) avgDurS = sumT / data.route_times.length;
+                }
             }
 
-            let avgTime = 0;
-            if (data.route_times && data.route_times.length >= numRoutes && data.route_times.length > 0) {
-                let totalSecs = data.route_times.reduce((a, b) => a + b, 0);
-                avgTime = totalSecs / data.route_times.length;
-            }
+            let totalDist = totalDistM != null ? (totalDistM / 1000) : 0;
+            let avgTime = avgDurS != null ? avgDurS : 0;
 
             document.getElementById('stat-trucks').innerText = numAssignedTrucks;
             document.getElementById('stat-stops').innerText = numStops;
 
-            if (data.route_distances && data.route_distances.length >= numRoutes && totalDist > 0) {
-                document.getElementById('stat-dist').innerText = totalDist.toFixed(1) + " km";
+            const statDistEl = document.getElementById('stat-dist');
+            const statTimeEl = document.getElementById('stat-time');
+
+            if (numRoutes === 0) {
+                statDistEl.innerText = "-";
+                statDistEl.title = "";
+                statTimeEl.innerText = "-";
+                statTimeEl.title = "";
+            } else if (totalDistM != null) {
+                statDistEl.innerText = (totalDistM / 1000).toFixed(1) + " km";
+                let distTitle = summary && summary.providers && summary.providers.length ? `Source: ${summary.providers.join(', ')}` : '';
+                if (summary && summary.status === 'PARTIAL') distTitle += ' (partial: some routes unavailable)';
+                statDistEl.title = distTitle.trim();
             } else {
-                document.getElementById('stat-dist').innerText = "-";
+                statDistEl.innerText = "Unavailable";
+                statDistEl.title = (summary && summary.error) ? summary.error : "Distance unavailable (missing or invalid coordinates)";
             }
 
-            if (data.route_times && data.route_times.length >= numRoutes && avgTime > 0) {
-                let h = Math.floor(avgTime / 3600);
-                let m = Math.floor((avgTime % 3600) / 60);
-                document.getElementById('stat-time').innerText = h > 0 ? `${h}h ${m}m` : `${m}m`;
-            } else {
-                document.getElementById('stat-time').innerText = "-";
+            if (numRoutes > 0) {
+                if (avgDurS != null) {
+                    statTimeEl.innerText = formatRouteDuration(avgDurS);
+                    if (summary && summary.total_drive_duration_s != null && summary.total_service_duration_s != null) {
+                        statTimeEl.title = `Includes driving + ${formatRouteDuration(summary.total_service_duration_s)} total stop service time`;
+                    } else {
+                        statTimeEl.title = "";
+                    }
+                } else {
+                    statTimeEl.innerText = "Unavailable";
+                    statTimeEl.title = (summary && summary.error) ? summary.error : "Route time unavailable (missing or invalid coordinates)";
+                }
             }
 
             // F3: Outlier & Plausibility Check (Thresholds: >200 km or >12 h per route, never hide figures)
@@ -1189,13 +1250,16 @@
                 truckRoute.forEach(customerId => {
                     if (customerId <= 0 || String(customerId).startsWith('-')) return;
                     let c = data.customers.find(c => c.id === customerId);
-                    if(c) {
-                        let coordStr = c.lat + "," + c.lng;
+                    if (c && c.lat != null && c.lng != null && c.lat !== '' && c.lng !== '' && !isNaN(Number(c.lat)) && !isNaN(Number(c.lng))) {
+                        let cLat = Number(c.lat);
+                        let cLng = Number(c.lng);
+                        if (Math.abs(cLat) < 0.0001 && Math.abs(cLng) < 0.0001) return;
+                        let coordStr = cLat + "," + cLng;
                         if (!stopsMap[coordStr]) stopsMap[coordStr] = [];
                         stopsMap[coordStr].push(c);
-                        latlngs.push([c.lat, c.lng]);
-                        allLats.push(c.lat);
-                        allLngs.push(c.lng);
+                        latlngs.push([cLat, cLng]);
+                        allLats.push(cLat);
+                        allLngs.push(cLng);
                     }
                 });
 
@@ -1498,13 +1562,23 @@
                 dirUrl += waypoints.join('|');
                 stopsListHtml += '</div>';
 
-                let distVal = (grp.distance_m != null && grp.distance_m > 0)
+                let metricsStatus = grp.metrics_status || null;
+                let distVal = (grp.distance_m != null)
                     ? grp.distance_m
-                    : ((data.route_distances && data.route_distances.length > i) ? data.route_distances[i] : 0);
-                let distStr = `<span style="display:flex;align-items:center;gap:4px;"><i class="fa-solid fa-road" style="color:var(--text-muted);"></i> -</span>`;
-                if (distVal > 0) {
-                    let distanceKm = (distVal / 1000).toFixed(1);
+                    : ((data.route_distances && data.route_distances.length > i && data.route_distances[i] > 0) ? data.route_distances[i] : null);
+                let timeVal = (grp.duration_s != null)
+                    ? grp.duration_s
+                    : ((data.route_times && data.route_times.length > i && data.route_times[i] > 0) ? data.route_times[i] : null);
+
+                let metricErrTitle = grp.metrics_error ? ` title="${escapeHtml(grp.metrics_error)}"` : '';
+                let distStr = `<span${metricErrTitle} style="display:flex;align-items:center;gap:4px;"><i class="fa-solid fa-road" style="color:var(--text-muted);"></i> Unavailable</span>`;
+                let timeStr = `<span${metricErrTitle} style="display:flex;align-items:center;gap:4px;"><i class="fa-solid fa-clock" style="color:var(--text-muted);"></i> Unavailable</span>`;
+                if (metricsStatus !== 'UNAVAILABLE' && distVal != null && (metricsStatus === 'OK' || distVal > 0)) {
+                    let distanceKm = (Number(distVal) / 1000).toFixed(1);
                     distStr = `<span style="display:flex;align-items:center;gap:4px;"><i class="fa-solid fa-road" style="color:var(--text-muted);"></i> ${distanceKm} km</span>`;
+                }
+                if (metricsStatus !== 'UNAVAILABLE' && timeVal != null && (metricsStatus === 'OK' || timeVal > 0)) {
+                    timeStr = `<span style="display:flex;align-items:center;gap:4px;"><i class="fa-solid fa-clock" style="color:var(--text-muted);"></i> ${formatRouteDuration(timeVal)}</span>`;
                 }
 
                 let assignedDriver = isAssigned
@@ -1538,6 +1612,7 @@
 
                         <div class="truck-meta">
                             ${distStr}
+                            ${timeStr}
                             <span style="font-size:12px; font-weight:600; padding:2px 8px; border-radius:12px; background:#f1f5f9; color:var(--text-main);">${info.confirmed} confirmed &middot; ${info.realCount - info.confirmed - info.cancelled} not &middot; ${info.cancelled} cancelled</span>
                         </div>
 

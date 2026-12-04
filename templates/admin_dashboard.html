@@ -34,14 +34,50 @@
         .section-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
         .section-header h2 { margin: 0; font-family: 'Manrope', sans-serif; font-size: 20px; color: var(--text-main); font-weight: 700; }
         
-        .driver-list { background: var(--card-bg); border-radius: 16px; border: 1px solid var(--border); overflow: hidden; box-shadow: var(--shadow-soft); transition: background 0.25s ease, border-color 0.25s ease; }
-        .driver-item { display: flex; justify-content: space-between; align-items: center; padding: 16px 24px; border-bottom: 1px solid var(--border); background: var(--card-bg); }
+        .driver-list { background: var(--card-bg); border-radius: 16px; border: 1px solid var(--border); overflow: hidden; box-shadow: var(--shadow-soft); }
+        .driver-item { display: flex; justify-content: space-between; align-items: center; padding: 18px 22px; border-bottom: 1px solid var(--border); background: #ffffff; gap: 14px; flex-wrap: wrap; transition: background-color 0.15s ease; }
+        .driver-item:hover { background: #f8fafc; }
         .driver-item:last-child { border-bottom: none; }
-        .driver-info { display: flex; align-items: center; gap: 16px; }
-        .driver-avatar { width: 40px; height: 40px; border-radius: 50%; background: var(--bg-subtle); display: flex; align-items: center; justify-content: center; color: var(--primary); font-weight: 600; flex-shrink: 0; }
-        .driver-details h4 { margin: 0 0 4px 0; font-size: 15px; color: var(--text-main); font-weight: 600; }
-        .driver-details p { margin: 0; font-size: 13px; color: var(--text-muted); }
-        .driver-badge { background: var(--success-subtle); color: var(--success-text); padding: 4px 10px; border-radius: 20px; font-size: 12px; font-weight: 600; }
+        .driver-info { display: flex; align-items: center; gap: 14px; min-width: 0; flex: 1 1 260px; }
+        .driver-avatar { width: 42px; height: 42px; border-radius: 12px; background: #eff6ff; border: 1px solid #dbeafe; display: flex; align-items: center; justify-content: center; color: var(--primary); font-weight: 700; flex-shrink: 0; font-size: 16px; }
+        .driver-details { min-width: 0; flex: 1; }
+        .driver-details h4 { margin: 0 0 5px 0; font-size: 15px; color: #0f172a; font-weight: 700; line-height: 1.35; overflow-wrap: anywhere; word-break: break-word; }
+        .driver-details p { margin: 0; font-size: 13px; color: #475569; }
+        .driver-meta-row { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; font-size: 13px; color: #475569; }
+        .driver-meta-chip { display: inline-flex; align-items: center; gap: 5px; color: #475569; font-weight: 500; overflow-wrap: anywhere; word-break: break-word; }
+        .driver-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; flex-shrink: 0; }
+        .driver-actions .btn-sm { padding: 7px 12px; font-size: 12.5px; border-radius: 8px; white-space: nowrap; }
+        .btn-driver-delete { background: #ffffff; border: 1px solid #fecaca; color: #dc2626; padding: 7px 11px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px; transition: all 0.15s ease; }
+        .btn-driver-delete:hover { background: #fef2f2; border-color: #f87171; color: #b91c1c; }
+        .driver-badge { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; padding: 5px 11px; border-radius: 999px; font-size: 12.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+        .driver-badge-unassigned { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
+        .driver-badge-conflict { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+
+        /* Form layout inside driver & fleet modals */
+        .driver-modal-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+        .driver-modal-header h3 { margin: 0; font-family: 'Manrope', sans-serif; font-size: 20px; font-weight: 700; color: #0f172a; line-height: 1.25; }
+        .driver-modal-close { background: #f8fafc; border: 1px solid var(--border); color: #64748b; width: 32px; height: 32px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; font-size: 16px; flex-shrink: 0; transition: all 0.15s ease; }
+        .driver-modal-close:hover { background: #f1f5f9; color: #0f172a; }
+        .driver-modal-subtitle { color: #475569; font-size: 13.5px; line-height: 1.5; margin: 0 0 18px 0; }
+        .driver-form-group { margin-bottom: 15px; }
+        .driver-form-label { display: block; font-size: 13px; font-weight: 600; color: #1e293b; margin-bottom: 6px; }
+        .driver-form-required { color: #dc2626; margin-left: 2px; }
+        .driver-form-control { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 10px; font-family: 'Inter', sans-serif; font-size: 14px; line-height: 1.4; color: #0f172a; background: #ffffff; transition: border-color 0.15s ease, box-shadow 0.15s ease; }
+        .driver-form-control::placeholder { color: #94a3b8; }
+        .driver-form-control.is-invalid { border-color: #ef4444 !important; background: #fffafa !important; }
+        .driver-form-help { font-size: 12px; color: #64748b; margin: 5px 0 0 0; line-height: 1.4; }
+        .driver-field-error { display: none; font-size: 12px; color: #dc2626; font-weight: 500; margin: 5px 0 0 0; line-height: 1.35; }
+        .driver-password-wrap { position: relative; display: flex; align-items: center; width: 100%; }
+        .driver-password-wrap .driver-form-control { padding-right: 42px; }
+        .driver-password-toggle { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); background: transparent; border: none; color: #64748b; width: 30px; height: 30px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; }
+        .driver-password-toggle:hover { background: #f1f5f9; color: #0f172a; }
+        .driver-form-alert { display: none; padding: 10px 12px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 10px; color: #b91c1c; font-size: 13px; font-weight: 500; line-height: 1.45; margin-bottom: 16px; }
+        .driver-modal-actions { display: flex; gap: 10px; margin-top: 20px; }
+        .driver-modal-actions .btn { flex: 1; justify-content: center; padding: 11px 16px; font-size: 14px; }
+        .fleet-truck-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; padding: 5px 11px; border-radius: 999px; }
+        .fleet-truck-chip.available { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+        .fleet-truck-chip.occupied { background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; }
+        .fleet-truck-chip.conflict { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }
         
         .btn { padding: 9px 18px; border-radius: 10px; font-weight: 600; font-size: 14px; cursor: pointer; text-decoration: none; border: none; font-family: 'Inter', sans-serif; display: inline-flex; align-items: center; gap: 8px; transition: all 0.2s ease; }
         .btn-primary { background: var(--primary); color: white; box-shadow: var(--shadow-glow); }
@@ -52,7 +88,7 @@
         /* Modal */
         #add-driver-modal, .modal-backdrop { display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:var(--modal-backdrop); z-index:9999; align-items:center; justify-content:center; backdrop-filter: blur(4px); }
         * { box-sizing: border-box; }
-        .modal-content { background:var(--card-bg); color:var(--text-main); padding:32px; border-radius:20px; border:1px solid var(--border); max-width:400px; width:90%; box-sizing: border-box; box-shadow: var(--shadow-lg); }
+        .modal-content { background:#ffffff; color:#0f172a; padding:28px; border-radius:20px; border:1px solid var(--border); max-width:460px; width:calc(100% - 24px); max-height:90vh; overflow-y:auto; box-sizing: border-box; box-shadow: var(--shadow-lg); }
         .modal-content-lg { background:var(--card-bg); color:var(--text-main); padding:32px; border-radius:20px; border:1px solid var(--border); max-width:520px; width:90%; box-shadow: var(--shadow-lg); max-height: 90vh; overflow-y: auto; box-sizing: border-box; }
         .modal-content-xl { background:var(--card-bg); color:var(--text-main); padding:32px; border-radius:20px; border:1px solid var(--border); max-width:820px; width:95%; box-shadow: var(--shadow-lg); max-height: 90vh; overflow-y: auto; box-sizing: border-box; }
         .modal-content input, .modal-content-lg input, .modal-content-xl input,
@@ -220,6 +256,7 @@
             }
             .driver-item > div:first-child {
                 width: 100% !important;
+                flex: none !important;
                 display: flex !important;
                 align-items: flex-start !important;
                 gap: 12px !important;
@@ -230,11 +267,16 @@
                 width: 100% !important;
                 display: flex !important;
                 flex-wrap: wrap !important;
+                justify-content: flex-start !important;
                 gap: 8px !important;
                 margin-left: 0 !important;
                 padding-top: 8px !important;
-                border-top: 1px dashed #f1f5f9 !important;
+                border-top: 1px dashed #e2e8f0 !important;
                 align-items: center !important;
+            }
+            .driver-actions .btn-driver-delete {
+                flex: 0 0 auto !important;
+                padding: 8px 11px !important;
             }
             .cust-actions .btn,
             .driver-actions .btn,
@@ -537,11 +579,23 @@
         window.getCsrfToken = getCsrfToken;
         window.refreshCsrfToken = refreshCsrfToken;
         const origFetch = window.fetch;
+        function isSameOriginFetchUrl(url) {
+            try {
+                const rawUrl = (typeof Request !== 'undefined' && url instanceof Request) ? url.url : url;
+                if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+                return new URL(rawUrl, window.location.origin).origin === window.location.origin;
+            } catch (e) {
+                return typeof url === 'string' && url.startsWith('/') && !url.startsWith('//');
+            }
+        }
         window.fetch = async function(url, opts) {
+            if (!isSameOriginFetchUrl(url)) {
+                return origFetch.call(this, url, opts);
+            }
             opts = opts || {};
             opts.headers = opts.headers || {};
             const activeAdminToken = window.currentAdminToken || t;
-            if (activeAdminToken && typeof url === 'string' && (url.startsWith('/') || url.includes(window.location.origin))) {
+            if (activeAdminToken) {
                 if (opts.headers instanceof Headers) {
                     if (!opts.headers.has('X-Admin-Token')) opts.headers.append('X-Admin-Token', activeAdminToken);
                 } else if (Array.isArray(opts.headers)) {
@@ -826,10 +880,11 @@
                 <div class="section-header" style="flex-wrap:wrap; gap:12px;">
                     <div>
                         <h2>Driver Management</h2>
+                        <p style="margin:4px 0 0 0; color:var(--text-muted); font-size:13px;">Create driver accounts, review assigned fleet trucks, and manage truck availability.</p>
                     </div>
                     <div class="section-header-actions" style="display:flex; gap:10px; flex-wrap:wrap;">
-                        <button id="btn-add-truck" onclick="openAddTruckModal()" class="btn btn-outline"><i class="fa-solid fa-truck"></i> Add Truck</button>
-                        <button id="btn-add-driver" onclick="openAddDriverModal()" class="btn btn-primary"><i class="fa-solid fa-user-plus"></i> Add New Driver</button>
+                        <button id="btn-add-truck" type="button" onclick="openAddTruckModal()" class="btn btn-outline"><i class="fa-solid fa-truck"></i> Add Truck</button>
+                        <button id="btn-add-driver" type="button" onclick="openAddDriverModal()" class="btn btn-primary"><i class="fa-solid fa-user-plus"></i> Add New Driver</button>
                     </div>
                 </div>
 
@@ -892,56 +947,106 @@
     </div> <!-- Close #pane-users -->
     </div> <!-- Close .container -->
 
-    <!-- Modal -->
-    <div id="add-driver-modal">
-        <div class="modal-content">
-            <h3 style="margin-top:0; font-family:'Manrope', sans-serif;">Create Driver Account</h3>
-            <p style="color:var(--text-muted); font-size:14px; margin-bottom:16px;">The driver will use these credentials to log into the mobile app.</p>
-            <div id="add-driver-error" style="display:none; padding:10px 14px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#b91c1c; font-size:13px; margin-bottom:14px;"></div>
-            <input type="text" id="new-driver-name" placeholder="Driver Full Name">
-            <input type="text" id="new-driver-phone" placeholder="Driver Mobile Number">
-            <input type="text" id="new-driver-pass" placeholder="Assign Password">
-            <label for="new-driver-truck" style="display:block; font-size:13px; font-weight:600; margin-bottom:6px;">Assign Truck (Optional)</label>
-            <select id="new-driver-truck" style="width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid var(--border); border-radius:10px; font-family:'Inter', sans-serif; margin-bottom:8px; background:white;">
-                <option value="">Unassigned (No Truck Assigned)</option>
-            </select>
-            <p id="new-driver-truck-hint" style="display:none; font-size:12px; color:#b45309; margin:0 0 16px 0;"></p>
-            <div style="display:flex; gap:12px; margin-top:12px;">
-                <button class="btn btn-primary" id="btn-submit-driver" onclick="submitNewDriver()" style="flex:1; justify-content:center;">Create</button>
-                <button class="btn btn-outline" onclick="document.getElementById('add-driver-modal').style.display='none'" style="flex:1; justify-content:center;">Cancel</button>
+    <!-- Create Driver Modal -->
+    <div id="add-driver-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="add-driver-modal-title">
+        <div class="modal-content" style="max-width:480px;">
+            <div class="driver-modal-header">
+                <div>
+                    <h3 id="add-driver-modal-title">Create Driver Account</h3>
+                </div>
+                <button type="button" class="driver-modal-close" onclick="closeAddDriverModal()" aria-label="Close Create Driver modal" title="Close">&times;</button>
             </div>
+            <p class="driver-modal-subtitle">Enter the driver's name, mobile number, and mobile app password. Only unoccupied fleet trucks are available for assignment.</p>
+
+            <div id="add-driver-error" class="driver-form-alert" role="alert"></div>
+
+            <form id="add-driver-form" onsubmit="event.preventDefault(); submitNewDriver();" novalidate>
+                <div class="driver-form-group">
+                    <label for="new-driver-name" class="driver-form-label">Driver Full Name <span class="driver-form-required">*</span></label>
+                    <input type="text" id="new-driver-name" class="driver-form-control" placeholder="e.g. Ramesh Patel" autocomplete="name" maxlength="100" oninput="clearDriverFieldError('new-driver-name', 'err-new-driver-name')">
+                    <p id="err-new-driver-name" class="driver-field-error"></p>
+                </div>
+
+                <div class="driver-form-group">
+                    <label for="new-driver-phone" class="driver-form-label">Mobile Number <span class="driver-form-required">*</span></label>
+                    <input type="tel" id="new-driver-phone" class="driver-form-control" placeholder="e.g. 9876543210" autocomplete="tel" inputmode="tel" maxlength="25" oninput="clearDriverFieldError('new-driver-phone', 'err-new-driver-phone')">
+                    <p class="driver-form-help">Used as the driver's login username in the Driver app.</p>
+                    <p id="err-new-driver-phone" class="driver-field-error"></p>
+                </div>
+
+                <div class="driver-form-group">
+                    <label for="new-driver-pass" class="driver-form-label">Password <span class="driver-form-required">*</span></label>
+                    <div class="driver-password-wrap">
+                        <input type="password" id="new-driver-pass" class="driver-form-control" placeholder="Assign login password" autocomplete="new-password" oninput="clearDriverFieldError('new-driver-pass', 'err-new-driver-pass')">
+                        <button type="button" id="btn-toggle-driver-pass" class="driver-password-toggle" onclick="toggleNewDriverPasswordVisibility()" aria-label="Show password" title="Show or hide password">
+                            <i class="fa-solid fa-eye"></i>
+                        </button>
+                    </div>
+                    <p class="driver-form-help">Minimum 4 characters. Passwords are stored securely hashed.</p>
+                    <p id="err-new-driver-pass" class="driver-field-error"></p>
+                </div>
+
+                <div class="driver-form-group" style="margin-bottom:8px;">
+                    <label for="new-driver-truck" class="driver-form-label">Assign Truck (Optional)</label>
+                    <select id="new-driver-truck" class="driver-form-control" onchange="validateNewDriverTruckSelection()">
+                        <option value="">Unassigned (No Truck Assigned)</option>
+                    </select>
+                    <p id="new-driver-truck-hint" style="display:none; font-size:12px; color:#b45309; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; padding:7px 10px; margin:8px 0 0 0; line-height:1.4;"></p>
+                    <p id="new-driver-occupied-info" class="driver-form-help" style="display:none;"></p>
+                </div>
+
+                <div class="driver-modal-actions">
+                    <button type="button" class="btn btn-outline" onclick="closeAddDriverModal()">Cancel</button>
+                    <button type="submit" class="btn btn-primary" id="btn-submit-driver"><i class="fa-solid fa-user-plus"></i> Create Driver</button>
+                </div>
+            </form>
         </div>
     </div>
 
     <!-- Edit / Assign Driver Truck Modal -->
-    <div id="edit-driver-truck-modal" class="modal-backdrop">
-        <div class="modal-content" style="max-width:440px;">
-            <h3 style="margin-top:0; font-family:'Manrope', sans-serif;">Assign / Change Driver Truck</h3>
-            <p id="edit-driver-truck-subtitle" style="color:var(--text-muted); font-size:14px; margin-bottom:16px;"></p>
-            <div id="edit-driver-truck-error" style="display:none; padding:10px 14px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#b91c1c; font-size:13px; margin-bottom:14px;"></div>
+    <div id="edit-driver-truck-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="edit-driver-truck-title">
+        <div class="modal-content" style="max-width:450px;">
+            <div class="driver-modal-header">
+                <div>
+                    <h3 id="edit-driver-truck-title">Assign / Change Driver Truck</h3>
+                </div>
+                <button type="button" class="driver-modal-close" onclick="document.getElementById('edit-driver-truck-modal').style.display='none'" aria-label="Close modal">&times;</button>
+            </div>
+            <p id="edit-driver-truck-subtitle" class="driver-modal-subtitle"></p>
+            <div id="edit-driver-truck-error" class="driver-form-alert" role="alert"></div>
             <input type="hidden" id="edit-driver-truck-id" value="">
-            <label for="edit-driver-truck-select" style="display:block; font-size:13px; font-weight:600; margin-bottom:6px;">Truck Assignment</label>
-            <select id="edit-driver-truck-select" style="width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid var(--border); border-radius:10px; font-family:'Inter', sans-serif; margin-bottom:18px; background:white;">
-                <option value="">Unassigned (Release Truck)</option>
-            </select>
-            <div style="display:flex; gap:12px;">
-                <button class="btn btn-primary" id="btn-save-driver-truck" onclick="submitEditDriverTruck()" style="flex:1; justify-content:center;">Save Assignment</button>
-                <button class="btn btn-outline" onclick="document.getElementById('edit-driver-truck-modal').style.display='none'" style="flex:1; justify-content:center;">Cancel</button>
+            <div class="driver-form-group">
+                <label for="edit-driver-truck-select" class="driver-form-label">Available Truck Assignment</label>
+                <select id="edit-driver-truck-select" class="driver-form-control" onchange="validateEditDriverTruckSelection()">
+                    <option value="">Unassigned (Release Truck)</option>
+                </select>
+                <p class="driver-form-help">Each truck can have at most one active driver at a time.</p>
+            </div>
+            <div class="driver-modal-actions">
+                <button type="button" class="btn btn-outline" onclick="document.getElementById('edit-driver-truck-modal').style.display='none'">Cancel</button>
+                <button type="button" class="btn btn-primary" id="btn-save-driver-truck" onclick="submitEditDriverTruck()">Save Assignment</button>
             </div>
         </div>
     </div>
 
     <!-- Add Fleet Truck Modal -->
-    <div id="add-truck-modal" class="modal-backdrop">
-        <div class="modal-content" style="max-width:400px;">
-            <h3 style="margin-top:0; font-family:'Manrope', sans-serif;">Add Fleet Truck</h3>
-            <p style="color:var(--text-muted); font-size:14px; margin-bottom:16px;">Register an available truck in your fleet before assigning it to a driver.</p>
-            <div id="add-truck-error" style="display:none; padding:10px 14px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#b91c1c; font-size:13px; margin-bottom:14px;"></div>
-            <label for="new-truck-number" style="display:block; font-size:13px; font-weight:600; margin-bottom:6px;">Truck Number (Optional)</label>
-            <input type="number" min="1" id="new-truck-number" placeholder="Auto-pick next number or enter e.g. 2" style="width:100%; box-sizing:border-box; padding:10px 12px; margin-bottom:14px; border:1px solid var(--border); border-radius:10px; font-family:'Inter', sans-serif;">
-            <div style="display:flex; gap:12px;">
-                <button class="btn btn-primary" id="btn-submit-truck" onclick="submitNewTruck()" style="flex:1; justify-content:center;">Add Truck</button>
-                <button class="btn btn-outline" onclick="document.getElementById('add-truck-modal').style.display='none'" style="flex:1; justify-content:center;">Cancel</button>
+    <div id="add-truck-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="add-truck-title">
+        <div class="modal-content" style="max-width:420px;">
+            <div class="driver-modal-header">
+                <div>
+                    <h3 id="add-truck-title">Add Fleet Truck</h3>
+                </div>
+                <button type="button" class="driver-modal-close" onclick="document.getElementById('add-truck-modal').style.display='none'" aria-label="Close modal">&times;</button>
+            </div>
+            <p class="driver-modal-subtitle">Register an available truck in your fleet before assigning it to a driver.</p>
+            <div id="add-truck-error" class="driver-form-alert" role="alert"></div>
+            <div class="driver-form-group">
+                <label for="new-truck-number" class="driver-form-label">Truck Number (Optional)</label>
+                <input type="number" min="1" id="new-truck-number" class="driver-form-control" placeholder="Auto-pick next number or enter e.g. 2">
+            </div>
+            <div class="driver-modal-actions">
+                <button type="button" class="btn btn-outline" onclick="document.getElementById('add-truck-modal').style.display='none'">Cancel</button>
+                <button type="button" class="btn btn-primary" id="btn-submit-truck" onclick="submitNewTruck()">Add Truck</button>
             </div>
         </div>
     </div>
@@ -1836,11 +1941,11 @@
                             let tHtml = `<span style="font-size:12px; font-weight:700; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.04em; margin-right:4px;">Fleet Trucks:</span>`;
                             currentTrucks.forEach(t => {
                                 if (t.has_conflict) {
-                                    tHtml += `<span style="display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; padding:5px 10px; border-radius:999px; background:#fef2f2; color:#b91c1c; border:1px solid #fecaca;"><i class="fa-solid fa-triangle-exclamation"></i> Truck ${t.id} &bull; Conflict</span>`;
+                                    tHtml += `<span class="fleet-truck-chip conflict"><i class="fa-solid fa-triangle-exclamation"></i> Truck ${t.id} &bull; Conflict</span>`;
                                 } else if (t.is_available) {
-                                    tHtml += `<span style="display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; padding:5px 10px; border-radius:999px; background:#ecfdf5; color:#047857; border:1px solid #a7f3d0;">Truck ${t.id} &bull; Available ${canDeleteTruck ? `<button type="button" onclick="deleteFleetTruck(${t.id})" title="Remove unassigned Truck ${t.id}" style="background:none; border:none; color:#047857; cursor:pointer; padding:0 2px; font-size:12px;">&times;</button>` : ''}</span>`;
+                                    tHtml += `<span class="fleet-truck-chip available">Truck ${t.id} &bull; Available ${canDeleteTruck ? `<button type="button" onclick="deleteFleetTruck(${t.id})" title="Remove unassigned Truck ${t.id}" aria-label="Remove unassigned Truck ${t.id}" style="background:none; border:none; color:#047857; cursor:pointer; padding:0 2px; font-size:13px; line-height:1;">&times;</button>` : ''}</span>`;
                                 } else {
-                                    tHtml += `<span style="display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; padding:5px 10px; border-radius:999px; background:#f1f5f9; color:#334155; border:1px solid #cbd5e1;">Truck ${t.id} &bull; ${escapeHtml(t.assigned_driver_name || 'Assigned')}</span>`;
+                                    tHtml += `<span class="fleet-truck-chip occupied">Truck ${t.id} &bull; ${escapeHtml(t.assigned_driver_name || 'Assigned')}</span>`;
                                 }
                             });
                             trucksBar.innerHTML = tHtml;
@@ -1849,35 +1954,42 @@
 
                     let html = '';
                     if (currentDrivers.length === 0) {
-                        html = '<div style="padding: 24px; text-align: center; color: var(--text-muted);">No drivers created yet.</div>';
+                        html = '<div style="padding: 28px 20px; text-align: center; color: var(--text-muted);">No drivers created yet. Click <strong>Add New Driver</strong> above to create one.</div>';
                     } else {
                         currentDrivers.forEach(d => {
                             const hasTruck = (d.truck_id !== null && d.truck_id !== undefined && d.truck_id !== '');
                             const badgeHtml = hasTruck
-                                ? `<div class="driver-badge"${d.has_conflict ? ' style="background:#fef3c7; color:#92400e; border:1px solid #fcd34d;"' : ''}><i class="fa-solid fa-truck" style="margin-right:4px;"></i> Truck ${d.truck_id}${d.has_conflict ? ' (Conflict)' : ''}</div>`
-                                : `<div class="driver-badge driver-badge-unassigned" style="background:#f1f5f9; color:#475569; border:1px solid #cbd5e1;"><i class="fa-solid fa-user-clock" style="margin-right:4px;"></i> Unassigned</div>`;
+                                ? `<div class="driver-badge${d.has_conflict ? ' driver-badge-conflict' : ''}"><i class="fa-solid fa-truck"></i> Truck ${d.truck_id}${d.has_conflict ? ' (Conflict)' : ''}</div>`
+                                : `<div class="driver-badge driver-badge-unassigned"><i class="fa-solid fa-user-clock"></i> Unassigned</div>`;
 
                             let actionsHtml = '';
                             if (canAssignTruck) {
-                                actionsHtml += `<button type="button" onclick="openEditDriverTruckModal(${d.id})" class="btn btn-outline" style="padding:5px 10px; font-size:12px;">${hasTruck ? 'Change Truck' : 'Assign Truck'}</button>`;
+                                actionsHtml += `<button type="button" onclick="openEditDriverTruckModal(${d.id})" class="btn btn-outline btn-sm">${hasTruck ? 'Change Truck' : 'Assign Truck'}</button>`;
                                 if (hasTruck) {
-                                    actionsHtml += `<button type="button" onclick="releaseDriverTruck(${d.id}, ${d.truck_id})" class="btn btn-outline" style="padding:5px 10px; font-size:12px; color:#b45309; border-color:#fde68a;">Release</button>`;
+                                    actionsHtml += `<button type="button" onclick="releaseDriverTruck(${d.id}, ${d.truck_id})" class="btn btn-outline btn-sm" style="color:#b45309; border-color:#fde68a;">Release</button>`;
                                 }
                             }
                             if (canDeleteDriver) {
-                                actionsHtml += `<button type="button" onclick="deleteDriver(${d.id})" style="background:none; border:none; color:var(--red, #ef4444); cursor:pointer; font-size:16px; padding:4px;" title="Delete Driver"><i class="fa-solid fa-trash-can"></i></button>`;
+                                actionsHtml += `<button type="button" onclick="deleteDriver(${d.id})" class="btn-driver-delete" title="Delete Driver" aria-label="Delete ${escapeHtml(d.name || d.username)}"><i class="fa-solid fa-trash-can"></i></button>`;
                             }
 
+                            const routeInfoHtml = (d.assigned_template_id && d.assigned_template_name && d.assigned_template_name !== 'No Route Assigned')
+                                ? `<span class="driver-meta-chip"><i class="fa-solid fa-route" style="color:#64748b;"></i> ${escapeHtml(d.assigned_template_name)}</span>`
+                                : '';
+
                             html += `
-                                <div class="driver-item" data-driver-id="${d.id}" style="flex-wrap:wrap; gap:10px;">
+                                <div class="driver-item" data-driver-id="${d.id}">
                                     <div class="driver-info">
                                         <div class="driver-avatar"><i class="fa-solid fa-user"></i></div>
                                         <div class="driver-details">
-                                            <h4>${escapeHtml(d.name || 'Unknown Driver')} <span style="font-size:13px; font-weight:normal; color:var(--text-muted); padding-left:4px;">(${escapeHtml(d.username)})</span></h4>
-                                            <p>Password: ${d.password_hash === 'redacted' ? '********' : 'Stored securely'}</p>
+                                            <h4>${escapeHtml(d.name || 'Unknown Driver')}</h4>
+                                            <div class="driver-meta-row">
+                                                <span class="driver-meta-chip"><i class="fa-solid fa-phone" style="color:#64748b; font-size:11.5px;"></i> ${escapeHtml(d.username)}</span>
+                                                ${routeInfoHtml}
+                                            </div>
                                         </div>
                                     </div>
-                                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                                    <div class="driver-actions">
                                         ${badgeHtml}
                                         ${actionsHtml}
                                     </div>
@@ -1908,20 +2020,140 @@
             });
         }
 
+        window.setDriverFieldError = function(inputId, errId, message) {
+            const inp = document.getElementById(inputId);
+            const errEl = document.getElementById(errId);
+            if (inp) {
+                if (message) inp.classList.add('is-invalid');
+                else inp.classList.remove('is-invalid');
+            }
+            if (errEl) {
+                if (message) {
+                    errEl.textContent = message;
+                    errEl.style.display = 'block';
+                } else {
+                    errEl.textContent = '';
+                    errEl.style.display = 'none';
+                }
+            }
+        };
+
+        window.clearDriverFieldError = function(inputId, errId) {
+            setDriverFieldError(inputId, errId, '');
+            const topErr = document.getElementById('add-driver-error');
+            if (topErr && topErr.style.display !== 'none') {
+                topErr.style.display = 'none';
+                topErr.textContent = '';
+            }
+        };
+
+        window.toggleNewDriverPasswordVisibility = function() {
+            const passInput = document.getElementById('new-driver-pass');
+            const toggleBtn = document.getElementById('btn-toggle-driver-pass');
+            if (!passInput || !toggleBtn) return;
+            const show = (passInput.type === 'password');
+            passInput.type = show ? 'text' : 'password';
+            toggleBtn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+            toggleBtn.innerHTML = show ? '<i class="fa-solid fa-eye-slash"></i>' : '<i class="fa-solid fa-eye"></i>';
+        };
+
+        function _findOccupiedTruckConflict(truckId, excludeDriverId = null) {
+            if (truckId === null || truckId === undefined || truckId === '') return null;
+            const tidNum = parseInt(truckId, 10);
+            if (isNaN(tidNum)) return null;
+            const truckMeta = (currentTrucks || []).find(t => Number(t.id) === tidNum);
+            if (truckMeta && !truckMeta.is_available && Number(truckMeta.assigned_driver_id) !== Number(excludeDriverId)) {
+                return truckMeta;
+            }
+            const driverHolder = (currentDrivers || []).find(
+                d => d.truck_id != null && Number(d.truck_id) === tidNum && Number(d.id) !== Number(excludeDriverId)
+            );
+            if (driverHolder) {
+                return { id: tidNum, assigned_driver_name: driverHolder.name || driverHolder.username };
+            }
+            return null;
+        }
+
+        window.validateNewDriverTruckSelection = function() {
+            const sel = document.getElementById('new-driver-truck');
+            const errEl = document.getElementById('add-driver-error');
+            if (!sel) return true;
+            const conflict = _findOccupiedTruckConflict(sel.value, null);
+            if (conflict) {
+                if (errEl) {
+                    errEl.textContent = `Truck ${conflict.id} is already assigned to ${conflict.assigned_driver_name || 'another active driver'}. Please select an available truck or Unassigned.`;
+                    errEl.style.display = 'block';
+                }
+                return false;
+            }
+            if (errEl && errEl.textContent && errEl.textContent.includes('already assigned')) {
+                errEl.style.display = 'none';
+                errEl.textContent = '';
+            }
+            return true;
+        };
+
+        window.validateEditDriverTruckSelection = function() {
+            const sel = document.getElementById('edit-driver-truck-select');
+            const driverId = document.getElementById('edit-driver-truck-id').value;
+            const errEl = document.getElementById('edit-driver-truck-error');
+            if (!sel) return true;
+            const conflict = _findOccupiedTruckConflict(sel.value, driverId ? parseInt(driverId, 10) : null);
+            if (conflict) {
+                if (errEl) {
+                    errEl.textContent = `Truck ${conflict.id} is already assigned to ${conflict.assigned_driver_name || 'another active driver'}. Please choose another truck or release it first.`;
+                    errEl.style.display = 'block';
+                }
+                return false;
+            }
+            if (errEl && errEl.textContent && errEl.textContent.includes('already assigned')) {
+                errEl.style.display = 'none';
+                errEl.textContent = '';
+            }
+            return true;
+        };
+
+        window.closeAddDriverModal = function() {
+            const modal = document.getElementById('add-driver-modal');
+            if (modal) modal.style.display = 'none';
+        };
+
         window.openAddDriverModal = async function() {
             const errEl = document.getElementById('add-driver-error');
             if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+            clearDriverFieldError('new-driver-name', 'err-new-driver-name');
+            clearDriverFieldError('new-driver-phone', 'err-new-driver-phone');
+            clearDriverFieldError('new-driver-pass', 'err-new-driver-pass');
+            const passInput = document.getElementById('new-driver-pass');
+            const toggleBtn = document.getElementById('btn-toggle-driver-pass');
+            if (passInput) passInput.type = 'password';
+            if (toggleBtn) {
+                toggleBtn.setAttribute('aria-label', 'Show password');
+                toggleBtn.innerHTML = '<i class="fa-solid fa-eye"></i>';
+            }
             try { await loadDrivers(); } catch(e) {}
             const sel = document.getElementById('new-driver-truck');
             const hint = document.getElementById('new-driver-truck-hint');
+            const occupiedInfo = document.getElementById('new-driver-occupied-info');
             _populateAvailableTruckOptions(sel, null, 'Unassigned (No Truck Assigned)');
+            const availCount = (currentAvailableTrucks || []).length;
+            const occupiedCount = (currentTrucks || []).filter(t => !t.is_available).length;
             if (hint) {
-                if ((currentAvailableTrucks || []).length === 0) {
+                if (availCount === 0) {
                     hint.textContent = 'No unassigned trucks are currently available. This driver will be created as Unassigned.';
                     hint.style.display = 'block';
                 } else {
                     hint.textContent = '';
                     hint.style.display = 'none';
+                }
+            }
+            if (occupiedInfo) {
+                if (availCount > 0 && occupiedCount > 0) {
+                    occupiedInfo.textContent = `${occupiedCount} occupied truck${occupiedCount > 1 ? 's are' : ' is'} hidden to prevent duplicate assignments.`;
+                    occupiedInfo.style.display = 'block';
+                } else {
+                    occupiedInfo.textContent = '';
+                    occupiedInfo.style.display = 'none';
                 }
             }
             document.getElementById('add-driver-modal').style.display = 'flex';
@@ -1947,8 +2179,9 @@
             const errEl = document.getElementById('edit-driver-truck-error');
             const btn = document.getElementById('btn-save-driver-truck');
             if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+            if (!validateEditDriverTruckSelection()) return;
             btn.disabled = true;
-            btn.textContent = 'Saving...';
+            btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin"></i> Saving...';
             try {
                 const res = await fetch('/api/admin_set_driver_truck', {
                     method: 'POST',
@@ -2116,24 +2349,48 @@
         };
 
         window.submitNewDriver = async function() {
-            const name = document.getElementById('new-driver-name').value;
-            const phone = document.getElementById('new-driver-phone').value;
-            const pass = document.getElementById('new-driver-pass').value;
+            const nameEl = document.getElementById('new-driver-name');
+            const phoneEl = document.getElementById('new-driver-phone');
+            const passEl = document.getElementById('new-driver-pass');
+            const name = (nameEl ? nameEl.value : '').trim();
+            const phone = (phoneEl ? phoneEl.value : '').trim();
+            const pass = passEl ? passEl.value : '';
             const truckSel = document.getElementById('new-driver-truck');
             const selectedTruck = truckSel && truckSel.value ? parseInt(truckSel.value, 10) : null;
             const errEl = document.getElementById('add-driver-error');
             const btn = document.getElementById('btn-submit-driver');
 
             if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
-            if(!name || !phone || !pass) {
-                if (errEl) { errEl.textContent = 'Please fill all required fields'; errEl.style.display = 'block'; }
-                else alert("Please fill all fields");
+            clearDriverFieldError('new-driver-name', 'err-new-driver-name');
+            clearDriverFieldError('new-driver-phone', 'err-new-driver-phone');
+            clearDriverFieldError('new-driver-pass', 'err-new-driver-pass');
+
+            let hasError = false;
+            if (!name || name.length < 2) {
+                setDriverFieldError('new-driver-name', 'err-new-driver-name', 'Please enter the driver\'s full name (at least 2 characters).');
+                hasError = true;
+            }
+            const phoneDigits = phone.replace(/[\s\-+()]/g, '');
+            if (!phone || !/^[0-9+\-\s()]+$/.test(phone) || phoneDigits.length < 6) {
+                setDriverFieldError('new-driver-phone', 'err-new-driver-phone', 'Please enter a valid mobile number (at least 6 digits).');
+                hasError = true;
+            }
+            if (!pass || pass.trim().length < 4) {
+                setDriverFieldError('new-driver-pass', 'err-new-driver-pass', 'Please assign a password with at least 4 characters.');
+                hasError = true;
+            }
+            if (hasError) {
+                if (errEl) {
+                    errEl.textContent = 'Please fix the highlighted fields below before creating the driver.';
+                    errEl.style.display = 'block';
+                }
                 return;
             }
-            
+            if (!validateNewDriverTruckSelection()) return;
+
             btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin"></i> Creating...';
             btn.disabled = true;
-            
+
             try {
                 let res = await fetch('/api/admin_create_driver', {
                     method: 'POST',
@@ -2143,9 +2400,9 @@
                 let data = await res.json();
                 if(res.ok && data.success) {
                     document.getElementById('add-driver-modal').style.display = 'none';
-                    document.getElementById('new-driver-name').value = '';
-                    document.getElementById('new-driver-phone').value = '';
-                    document.getElementById('new-driver-pass').value = '';
+                    if (nameEl) nameEl.value = '';
+                    if (phoneEl) phoneEl.value = '';
+                    if (passEl) passEl.value = '';
                     if (truckSel) truckSel.value = '';
                     await loadDrivers(); // Refresh list
                 } else {
@@ -2154,10 +2411,10 @@
                     else alert("Error: " + msg);
                 }
             } catch(e) {
-                if (errEl) { errEl.textContent = 'An error occurred'; errEl.style.display = 'block'; }
+                if (errEl) { errEl.textContent = 'Network error while creating driver. Please try again.'; errEl.style.display = 'block'; }
                 else alert("An error occurred");
             }
-            btn.innerHTML = 'Create';
+            btn.innerHTML = '<i class="fa-solid fa-user-plus"></i> Create Driver';
             btn.disabled = false;
         };
 

@@ -2724,25 +2724,29 @@ def create_firebase_custom_token(user):
     Generates a cryptographically signed Firebase Custom Token containing verified server-side claims.
     Never trusts client-supplied parameters - always derives claims directly from the authenticated User database record.
     """
+    if not user or not getattr(user, 'is_active', True):
+        raise ValueError("Unauthorized or inactive user account")
+
     admin_app = get_firebase_admin_app()
     if not admin_app:
         return None, {}
-        
+
     from firebase_admin import auth as fb_auth
-    
+
+    role_upper = (getattr(user, 'role', '') or '').strip().upper()
     uid = f"user_{user.id}"
     claims = {}
-    if user.role == 'ADMIN':
+    if role_upper == 'ADMIN':
         claims['role'] = 'ADMIN'
         claims['admin_id'] = str(user.id)
-    elif user.role == 'DRIVER':
+    elif role_upper == 'DRIVER':
         claims['role'] = 'DRIVER'
         claims['driver_id'] = str(user.id)
         # Token issuance must NEVER auto-assign an unassigned driver
         claims['truck_id'] = str(user.truck_id) if user.truck_id is not None else None
     else:
         raise ValueError(f"Unauthorized role '{user.role}' for Firebase access")
-        
+
     token_bytes = fb_auth.create_custom_token(uid, developer_claims=claims, app=admin_app)
     token_str = token_bytes.decode('utf-8') if isinstance(token_bytes, bytes) else token_bytes
     return token_str, claims
@@ -3578,21 +3582,24 @@ def api_firebase_custom_token():
     if auth_header.startswith('Bearer '):
         token = auth_header[7:].strip()
     token = token or request.headers.get('X-Driver-Token') or request.headers.get('X-Admin-Token') or request.args.get('token')
-    
+
     user = None
     if token:
         user = verify_auth_token(token)
-    elif session.get('user_id'):
-        user = db.session.get(User, session.get('user_id'))
-        
+    else:
+        user = get_authenticated_identity()
+
     if not user:
         return jsonify({'error': 'Unauthorized: Valid authentication token required'}), 401
-        
+    if not getattr(user, 'is_active', True):
+        return jsonify({'error': 'Forbidden: Account is deactivated'}), 403
+
     try:
-        if user.role == 'DRIVER':
+        role_upper = (getattr(user, 'role', '') or '').strip().upper()
+        if role_upper == 'DRIVER':
             with assignment_coordination_guard():
                 driver = db.session.get(User, user.id)
-                if not driver or driver.role != 'DRIVER':
+                if not driver or (driver.role or '').strip().upper() != 'DRIVER':
                     return jsonify({'error': 'Driver record not found'}), 404
 
                 target_truck = driver.truck_id
@@ -3617,9 +3624,11 @@ def api_firebase_custom_token():
                     'success': True,
                     'firebase_custom_token': custom_token,
                     'uid': f"user_{driver.id}",
-                    'claims': claims
+                    'claims': claims,
+                    'project_id': 'wasteroutelive',
+                    'expires_in': 3600
                 })
-        else:
+        elif role_upper == 'ADMIN':
             custom_token, claims = create_firebase_custom_token(user)
             if not custom_token:
                 diag = get_firebase_admin_diagnostic()
@@ -3632,11 +3641,15 @@ def api_firebase_custom_token():
                 'success': True,
                 'firebase_custom_token': custom_token,
                 'uid': f"user_{user.id}",
-                'claims': claims
+                'claims': claims,
+                'project_id': 'wasteroutelive',
+                'expires_in': 3600
             })
+        else:
+            return jsonify({'error': 'Forbidden: Unauthorized role for Firebase access'}), 403
     except Exception as e:
         app.logger.error(f"Error generating Firebase custom token: {e}")
-        return jsonify({'error': 'Failed to generate Firebase custom token', 'details': str(e)}), 500
+        return jsonify({'error': 'Failed to generate Firebase custom token'}), 500
 
 PERMISSION_MODULES = [
     {
@@ -3977,107 +3990,367 @@ def allocate_customer_id(raw_id, is_depot, truck_id, existing_ids, max_id_tracke
         existing_ids.add(cid)
         return cid
 
-def _compute_metrics_for_stops(stops, start_coord_str, end_coord_str=None):
+def _route_metrics_cache_load():
+    try:
+        row = Metadata.query.filter_by(key='route_metrics_cache').first()
+        if row and row.value:
+            data = json.loads(row.value)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _route_metrics_cache_save(cache_dict):
+    try:
+        if len(cache_dict) > 50:
+            sorted_items = sorted(
+                cache_dict.items(),
+                key=lambda kv: (kv[1].get('computed_at', 0) if isinstance(kv[1], dict) else 0),
+                reverse=True
+            )[:50]
+            cache_dict = dict(sorted_items)
+        row = Metadata.query.filter_by(key='route_metrics_cache').first()
+        if not row:
+            row = Metadata(key='route_metrics_cache')
+            db.session.add(row)
+        row.value = json.dumps(cache_dict)
+    except Exception as cache_err:
+        app.logger.warning(f"[ROUTE METRICS] Cache save skipped: {cache_err}")
+
+
+def _parse_metric_coord(coord_str):
+    """Parse 'lat, lng' into (lat, lng) if valid, else None."""
+    if not coord_str:
+        return None
+    try:
+        parts = [p.strip() for p in str(coord_str).split(',')]
+        if len(parts) < 2:
+            return None
+        ok, la, ln = _is_valid_coord_pair(parts[0], parts[1])
+        return (la, ln) if ok else None
+    except Exception:
+        return None
+
+
+def _compute_chunk_google_directions(chunk, gmaps_key, route_key=None):
+    """Calculate road distance (m) and driving duration (s) for ordered chunk using Google Maps Directions API."""
+    if not gmaps_key or len(chunk) < 2:
+        return False, 0.0, 0.0, 'missing_key'
+    params = {
+        'origin': f"{chunk[0][0]},{chunk[0][1]}",
+        'destination': f"{chunk[-1][0]},{chunk[-1][1]}",
+        'mode': 'driving',
+        'key': gmaps_key
+    }
+    if len(chunk) > 2:
+        params['waypoints'] = "|".join(f"{p[0]},{p[1]}" for p in chunk[1:-1])
+    try:
+        resp = requests.get("https://maps.googleapis.com/maps/api/directions/json", params=params, timeout=8)
+        if resp.status_code != 200:
+            app.logger.warning(f"[ROUTE METRICS] provider=google_maps route={route_key} status=HTTP_{resp.status_code} reason=non_200")
+            return False, 0.0, 0.0, f"HTTP_{resp.status_code}"
+        data = resp.json()
+        g_status = data.get('status')
+        routes = data.get('routes') or []
+        if g_status != 'OK' or not routes:
+            reason = data.get('error_message') or g_status or 'empty_routes'
+            app.logger.warning(f"[ROUTE METRICS] provider=google_maps route={route_key} status={g_status} reason={reason}")
+            return False, 0.0, 0.0, str(reason)
+        legs = routes[0].get('legs') or []
+        if len(legs) != len(chunk) - 1:
+            app.logger.warning(f"[ROUTE METRICS] provider=google_maps route={route_key} status=LEG_MISMATCH expected={len(chunk)-1} got={len(legs)}")
+            return False, 0.0, 0.0, 'leg_count_mismatch'
+
+        total_d = 0.0
+        total_t = 0.0
+        for idx, leg in enumerate(legs):
+            dist_val = (leg.get('distance') or {}).get('value')
+            dur_obj = leg.get('duration_in_traffic') or leg.get('duration') or {}
+            dur_val = dur_obj.get('value')
+            if dist_val is None or dur_val is None:
+                return False, 0.0, 0.0, 'missing_leg_values'
+            d_f = float(dist_val)
+            t_f = float(dur_val)
+            c1, c2 = chunk[idx], chunk[idx + 1]
+            key = ((round(c1[0], 5), round(c1[1], 5)), (round(c2[0], 5), round(c2[1], 5)))
+            leg_cache[key] = (t_f, d_f)
+            total_d += d_f
+            total_t += t_f
+        return True, total_t, total_d, None
+    except Exception as exc:
+        app.logger.warning(f"[ROUTE METRICS] provider=google_maps route={route_key} status=EXCEPTION reason={type(exc).__name__}")
+        return False, 0.0, 0.0, type(exc).__name__
+
+
+def _compute_chunk_osrm(chunk, route_key=None):
+    """Calculate road distance (m) and driving duration (s) for ordered chunk using OSRM Driving API."""
+    if len(chunk) < 2:
+        return False, 0.0, 0.0, 'insufficient_waypoints'
+    coords_str = ";".join(f"{lon},{lat}" for lat, lon in chunk)
+    osrm_url = f"https://router.project-osrm.org/route/v1/driving/{coords_str}?overview=false"
+    try:
+        resp = requests.get(osrm_url, headers={'User-Agent': 'TrashTrekyx-Optimizer/2.0'}, timeout=6)
+        if resp.status_code != 200:
+            app.logger.warning(f"[ROUTE METRICS] provider=osrm route={route_key} status=HTTP_{resp.status_code} reason=non_200")
+            return False, 0.0, 0.0, f"HTTP_{resp.status_code}"
+        data = resp.json()
+        code = data.get('code')
+        routes = data.get('routes') or []
+        if code != 'Ok' or not routes:
+            reason = data.get('message') or code or 'empty_routes'
+            app.logger.warning(f"[ROUTE METRICS] provider=osrm route={route_key} status={code} reason={reason}")
+            return False, 0.0, 0.0, str(reason)
+        legs = routes[0].get('legs') or []
+        if len(legs) != len(chunk) - 1:
+            app.logger.warning(f"[ROUTE METRICS] provider=osrm route={route_key} status=LEG_MISMATCH expected={len(chunk)-1} got={len(legs)}")
+            return False, 0.0, 0.0, 'leg_count_mismatch'
+
+        total_d = 0.0
+        total_t = 0.0
+        for idx, leg in enumerate(legs):
+            d_raw = leg.get('distance')
+            t_raw = leg.get('duration')
+            if d_raw is None or t_raw is None:
+                return False, 0.0, 0.0, 'missing_leg_values'
+            d_f = float(d_raw)
+            t_f = float(t_raw)
+            if not (d_f >= 0 and t_f >= 0):
+                return False, 0.0, 0.0, 'negative_leg_values'
+            c1, c2 = chunk[idx], chunk[idx + 1]
+            key = ((round(c1[0], 5), round(c1[1], 5)), (round(c2[0], 5), round(c2[1], 5)))
+            leg_cache[key] = (t_f, d_f)
+            total_d += d_f
+            total_t += t_f
+        return True, total_t, total_d, None
+    except Exception as exc:
+        app.logger.warning(f"[ROUTE METRICS] provider=osrm route={route_key} status=EXCEPTION reason={type(exc).__name__}")
+        return False, 0.0, 0.0, type(exc).__name__
+
+
+def _compute_metrics_for_stops_detailed(stops, start_coord_str, end_coord_str=None, route_key=None, force_refresh=False):
+    """
+    Compute reliable ordered route distance (meters) and duration (seconds: drive + 300s/stop service)
+    with priority: Google Maps Directions -> OSRM Driving -> Geodesic fallback.
+    Persists route-sequence cached results in Metadata['route_metrics_cache'].
+    """
+    import hashlib
     from geopy.distance import geodesic
+
     if not stops:
-        return 0, 0
-    depots = [s for s in stops if (s.id <= -1000 or s.name == 'End Location / Depot') and s.lat is not None and s.lng is not None]
-    real_stops = [
+        return {
+            'status': 'OK',
+            'distance_m': 0,
+            'duration_s': 0,
+            'drive_duration_s': 0,
+            'service_duration_s': 0,
+            'provider': 'none',
+            'error': None,
+            'stop_count': 0,
+            'valid_stop_count': 0,
+            'cached': False,
+            'sig': None
+        }
+
+    depots = [
+        s for s in stops
+        if (s.id <= -1000 or s.name == 'End Location / Depot') and _is_valid_coord_pair(s.lat, s.lng)[0]
+    ]
+    non_cancelled_real = [
         s for s in stops
         if s.id > -1000 and s.name != 'End Location / Depot'
         and not (s.confirmation == 'CANCELLED' and not getattr(s, 'deliver_bag', False))
-        and s.lat is not None and s.lng is not None
     ]
-    depot_stop = depots[-1] if depots and depots[-1].lat is not None and depots[-1].lng is not None else None
+    real_stops = []
+    for s in non_cancelled_real:
+        ok, la, ln = _is_valid_coord_pair(s.lat, s.lng)
+        if ok:
+            real_stops.append((s, la, ln))
+
+    if len(non_cancelled_real) == 0:
+        return {
+            'status': 'OK',
+            'distance_m': 0,
+            'duration_s': 0,
+            'drive_duration_s': 0,
+            'service_duration_s': 0,
+            'provider': 'none',
+            'error': None,
+            'stop_count': 0,
+            'valid_stop_count': 0,
+            'cached': False,
+            'sig': None
+        }
+
     if len(real_stops) == 0:
-        return 0, 0
+        app.logger.warning(f"[ROUTE METRICS] route={route_key} status=UNAVAILABLE reason=missing_valid_stop_coordinates stops={len(non_cancelled_real)}")
+        return {
+            'status': 'UNAVAILABLE',
+            'distance_m': None,
+            'duration_s': None,
+            'drive_duration_s': None,
+            'service_duration_s': 0,
+            'provider': 'none',
+            'error': 'Missing or invalid coordinates on all customer stops.',
+            'stop_count': len(non_cancelled_real),
+            'valid_stop_count': 0,
+            'cached': False,
+            'sig': None
+        }
 
-    try:
-        slat, slng = map(float, str(start_coord_str).split(','))
-    except Exception:
-        slat, slng = real_stops[0].lat, real_stops[0].lng
-
-    waypoints = [(slat, slng)]
-    for s in real_stops:
-        waypoints.append((s.lat, s.lng))
-    if depot_stop:
-        waypoints.append((depot_stop.lat, depot_stop.lng))
+    start_pt = _parse_metric_coord(start_coord_str)
+    depot_stop = depots[-1] if depots else None
+    end_pt = None
+    if depot_stop is not None:
+        _, ela, eln = _is_valid_coord_pair(depot_stop.lat, depot_stop.lng)
+        end_pt = (ela, eln)
     elif end_coord_str:
-        try:
-            elat, elng = map(float, str(end_coord_str).split(','))
-            waypoints.append((elat, elng))
-        except Exception:
-            pass
+        end_pt = _parse_metric_coord(end_coord_str)
 
-    truck_dist = 0
-    truck_time = 300 * len(real_stops)
+    waypoints = []
+    if start_pt is not None:
+        waypoints.append(start_pt)
+    for _, la, ln in real_stops:
+        waypoints.append((la, ln))
+    if end_pt is not None:
+        waypoints.append(end_pt)
+
+    if len(waypoints) < 2:
+        app.logger.warning(f"[ROUTE METRICS] route={route_key} status=UNAVAILABLE reason=insufficient_waypoints valid_stops={len(real_stops)}")
+        return {
+            'status': 'UNAVAILABLE',
+            'distance_m': None,
+            'duration_s': None,
+            'drive_duration_s': None,
+            'service_duration_s': 300 * len(real_stops),
+            'provider': 'none',
+            'error': 'Insufficient valid coordinates to calculate route distance and time.',
+            'stop_count': len(non_cancelled_real),
+            'valid_stop_count': len(real_stops),
+            'cached': False,
+            'sig': None
+        }
+
     gmaps_key = os.environ.get('GMAPS_API_KEY')
-    chunk_size = 90
+    provider_mode = 'gmaps' if gmaps_key else 'osrm'
+    sig_str = f"v2:{provider_mode}:s{len(real_stops)}:" + "|".join(f"{pt[0]:.5f},{pt[1]:.5f}" for pt in waypoints)
+    sig = hashlib.md5(sig_str.encode('utf-8')).hexdigest()
+
+    cache_dict = _route_metrics_cache_load()
+    if not force_refresh and sig in cache_dict:
+        cached = cache_dict[sig]
+        if isinstance(cached, dict) and cached.get('status') == 'OK':
+            c_prov = cached.get('provider', 'none')
+            age_s = time.time() - float(cached.get('computed_at', 0) or 0)
+            # Reuse geodesic fallback for up to 5 min; reuse road providers indefinitely until sequence changes
+            if c_prov in ('google_maps', 'osrm', 'mixed') or age_s < 300:
+                res = dict(cached)
+                res['cached'] = True
+                res['sig'] = sig
+                return res
+
+    total_dist_m = 0.0
+    total_drive_s = 0.0
+    service_duration_s = 300 * len(real_stops)
+    providers_used = set()
+    failure_reasons = []
+
+    chunk_size = 25
     for i in range(0, len(waypoints) - 1, chunk_size - 1):
         chunk = waypoints[i:i + chunk_size]
         if len(chunk) < 2:
             break
-        success = False
+        chunk_ok = False
+
         if gmaps_key:
-            try:
-                for j in range(len(chunk) - 1):
-                    c1, c2 = chunk[j], chunk[j + 1]
-                    key = ((round(c1[0], 5), round(c1[1], 5)), (round(c2[0], 5), round(c2[1], 5)))
-                    if key in leg_cache:
-                        t, d = leg_cache[key]
-                    else:
-                        url = f"https://maps.googleapis.com/maps/api/distancematrix/json?origins={c1[0]},{c1[1]}&destinations={c2[0]},{c2[1]}&key={gmaps_key}"
-                        resp = requests.get(url, timeout=8).json()
-                        row = resp.get('rows', [{}])[0].get('elements', [{}])[0]
-                        if row.get('status') == 'OK':
-                            d = row['distance']['value']
-                            t = row['duration']['value']
-                            leg_cache[key] = (t, d)
-                        else:
-                            raise Exception("GMAPS fail")
-                    truck_dist += d
-                    truck_time += t
-                success = True
-            except Exception as e:
-                print(f"GMAPS Error in recompute: {e}")
+            ok_g, ch_t, ch_d, g_err = _compute_chunk_google_directions(chunk, gmaps_key, route_key=route_key)
+            if ok_g:
+                total_dist_m += ch_d
+                total_drive_s += ch_t
+                providers_used.add('google_maps')
+                chunk_ok = True
+            elif g_err:
+                failure_reasons.append(f"gmaps:{g_err}")
 
-        if not success and not gmaps_key:
-            coords_str = ";".join([f"{lon},{lat}" for lat, lon in chunk])
-            osrm_url = f"https://router.project-osrm.org/route/v1/driving/{coords_str}?overview=false"
-            try:
-                resp = requests.get(osrm_url, timeout=8)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if data.get('code') == 'Ok' and data.get('routes'):
-                        legs = data['routes'][0].get('legs', [])
-                        if len(legs) == len(chunk) - 1:
-                            for leg in legs:
-                                truck_dist += leg['distance']
-                                truck_time += leg['duration']
-                            success = True
-            except Exception as e:
-                print(f"OSRM Error in recompute: {e}")
+        if not chunk_ok:
+            ok_o, ch_t, ch_d, o_err = _compute_chunk_osrm(chunk, route_key=route_key)
+            if ok_o:
+                total_dist_m += ch_d
+                total_drive_s += ch_t
+                providers_used.add('osrm')
+                chunk_ok = True
+            elif o_err:
+                failure_reasons.append(f"osrm:{o_err}")
 
-        if not success:
+        if not chunk_ok:
             for j in range(len(chunk) - 1):
                 c1, c2 = chunk[j], chunk[j + 1]
                 key = ((round(c1[0], 5), round(c1[1], 5)), (round(c2[0], 5), round(c2[1], 5)))
                 if key not in leg_cache:
-                    dist_m = geodesic(c1, c2).meters
+                    dist_m = float(geodesic(c1, c2).meters)
                     leg_cache[key] = (dist_m / 10.0, dist_m)
                 t, d = leg_cache[key]
-                truck_dist += d
-                truck_time += t
-    return int(truck_time), int(truck_dist)
+                total_dist_m += float(d)
+                total_drive_s += float(t)
+            providers_used.add('geodesic')
+
+    if len(providers_used) == 1:
+        provider_label = next(iter(providers_used))
+    elif len(providers_used) > 1:
+        provider_label = 'mixed'
+    else:
+        provider_label = 'none'
+
+    dist_int = int(round(total_dist_m))
+    drive_int = int(round(total_drive_s))
+    total_int = drive_int + service_duration_s
+    now_ts = int(time.time())
+    err_note = '; '.join(dict.fromkeys(failure_reasons)) if failure_reasons and provider_label == 'geodesic' else None
+
+    result = {
+        'status': 'OK',
+        'distance_m': dist_int,
+        'duration_s': total_int,
+        'drive_duration_s': drive_int,
+        'service_duration_s': service_duration_s,
+        'provider': provider_label,
+        'error': err_note,
+        'stop_count': len(non_cancelled_real),
+        'valid_stop_count': len(real_stops),
+        'cached': False,
+        'sig': sig,
+        'computed_at': now_ts
+    }
+    cache_dict[sig] = dict(result)
+    _route_metrics_cache_save(cache_dict)
+
+    app.logger.info(
+        f"[ROUTE METRICS] route={route_key} provider={provider_label} dist_m={dist_int} "
+        f"drive_s={drive_int} service_s={service_duration_s} total_s={total_int} "
+        f"stops={len(real_stops)}/{len(non_cancelled_real)} status=OK"
+        + (f" fallback_reason={err_note}" if err_note else "")
+    )
+    return result
 
 
-def recompute_route_metrics():
+def _compute_metrics_for_stops(stops, start_coord_str, end_coord_str=None):
+    detailed = _compute_metrics_for_stops_detailed(stops, start_coord_str, end_coord_str=end_coord_str)
+    if detailed.get('status') != 'OK' or detailed.get('distance_m') is None or detailed.get('duration_s') is None:
+        return 0, 0
+    return int(detailed['duration_s']), int(detailed['distance_m'])
+
+
+def recompute_route_metrics(force_refresh=False):
     import json
     try:
         start_meta = Metadata.query.filter_by(key='start_coords').first()
         start_coords = json.loads(start_meta.value) if (start_meta and start_meta.value) else ['23.0225, 72.5714']
         if not start_coords:
             start_coords = ['23.0225, 72.5714']
+
+        end_meta = Metadata.query.filter_by(key='end_coords').first()
+        end_coords = json.loads(end_meta.value) if (end_meta and end_meta.value) else []
 
         ws_meta = Metadata.query.filter_by(key='workspace_truck_ids').first()
         ws_trucks = None
@@ -4089,22 +4362,33 @@ def recompute_route_metrics():
 
         route_times = []
         route_distances = []
+        assigned_metrics_map = {}
 
-        # 1. Assigned workspace trucks
-        if ws_trucks is None or len(ws_trucks) > 0:
-            q = Customer.query.filter(Customer.truck_id != None)
-            if ws_trucks:
-                q = q.filter(Customer.truck_id.in_(ws_trucks))
-            customers = q.order_by(Customer.truck_id, Customer.stop_number).all()
-            truck_map = {}
-            for c in customers:
-                truck_map.setdefault(c.truck_id, []).append(c)
+        # 1. Compute metrics for ALL assigned trucks, keyed by truck_id
+        assigned_customers = Customer.query.filter(Customer.truck_id != None).order_by(Customer.truck_id, Customer.stop_number).all()
+        truck_map = {}
+        for c in assigned_customers:
+            truck_map.setdefault(int(c.truck_id), []).append(c)
 
-            for idx, truck_id in enumerate(sorted(truck_map.keys())):
-                start_idx = min(idx, len(start_coords) - 1)
-                t_s, d_m = _compute_metrics_for_stops(truck_map[truck_id], start_coords[start_idx])
-                route_times.append(t_s)
-                route_distances.append(d_m)
+        for idx, truck_id in enumerate(sorted(truck_map.keys())):
+            s_coord = start_coords[min(idx, len(start_coords) - 1)]
+            e_coord = end_coords[min(idx, len(end_coords) - 1)] if end_coords else None
+            det = _compute_metrics_for_stops_detailed(
+                truck_map[truck_id], s_coord, end_coord_str=e_coord,
+                route_key=f"truck_{truck_id}", force_refresh=force_refresh
+            )
+            assigned_metrics_map[str(truck_id)] = det
+
+        if ws_trucks and len(ws_trucks) > 0:
+            ws_tids = [int(t) for t in ws_trucks if t is not None and int(t) in truck_map]
+            target_tids = sorted(ws_tids) if ws_tids else sorted(truck_map.keys())
+        else:
+            target_tids = sorted(truck_map.keys())
+
+        for tid in target_tids:
+            det = assigned_metrics_map.get(str(tid), {})
+            route_times.append(int(det.get('duration_s') or 0) if det.get('status') == 'OK' else 0)
+            route_distances.append(int(det.get('distance_m') or 0) if det.get('status') == 'OK' else 0)
 
         # 2. Unassigned deployed routes
         unassigned_stops = Customer.query.filter(Customer.truck_id.is_(None)).order_by(Customer.stop_number.asc()).all()
@@ -4117,27 +4401,38 @@ def recompute_route_metrics():
             ua_list = json.loads(ua_meta_row.value) if (ua_meta_row and ua_meta_row.value) else []
             ua_by_key = {u.get('route_key'): u for u in ua_list if isinstance(u, dict) and u.get('route_key')}
             for rk, stops in unassigned_map.items():
-                ua_entry = ua_by_key.get(rk, {})
+                ua_entry = ua_by_key.get(rk)
+                if ua_entry is None:
+                    ua_entry = {'route_key': rk, 'start_coord': start_coords[0], 'end_coord': end_coords[0] if end_coords else None}
+                    ua_list.append(ua_entry)
+                    ua_by_key[rk] = ua_entry
                 s_coord = ua_entry.get('start_coord') or start_coords[0]
-                e_coord = ua_entry.get('end_coord')
-                t_s, d_m = _compute_metrics_for_stops(stops, s_coord, e_coord)
-                if rk in ua_by_key:
-                    ua_by_key[rk]['duration_s'] = t_s
-                    ua_by_key[rk]['distance_m'] = d_m
-            if ua_meta_row:
-                ua_meta_row.value = json.dumps(ua_list)
+                e_coord = ua_entry.get('end_coord') or (end_coords[0] if end_coords else None)
+                det = _compute_metrics_for_stops_detailed(
+                    stops, s_coord, end_coord_str=e_coord, route_key=rk, force_refresh=force_refresh
+                )
+                ua_entry['duration_s'] = det.get('duration_s')
+                ua_entry['distance_m'] = det.get('distance_m')
+                ua_entry['drive_duration_s'] = det.get('drive_duration_s')
+                ua_entry['service_duration_s'] = det.get('service_duration_s')
+                ua_entry['metrics_provider'] = det.get('provider')
+                ua_entry['metrics_status'] = det.get('status')
+                ua_entry['metrics_error'] = det.get('error')
+            if not ua_meta_row:
+                ua_meta_row = Metadata(key='unassigned_routes')
+                db.session.add(ua_meta_row)
+            ua_meta_row.value = json.dumps(ua_list)
 
-        meta_times = Metadata.query.filter_by(key='route_times').first()
-        if not meta_times:
-            meta_times = Metadata(key='route_times')
-            db.session.add(meta_times)
-        meta_times.value = json.dumps(route_times)
-
-        meta_dists = Metadata.query.filter_by(key='route_distances').first()
-        if not meta_dists:
-            meta_dists = Metadata(key='route_distances')
-            db.session.add(meta_dists)
-        meta_dists.value = json.dumps(route_distances)
+        for k_meta, v_meta in [
+            ('assigned_route_metrics', json.dumps(assigned_metrics_map)),
+            ('route_times', json.dumps(route_times)),
+            ('route_distances', json.dumps(route_distances))
+        ]:
+            m_row = Metadata.query.filter_by(key=k_meta).first()
+            if not m_row:
+                m_row = Metadata(key=k_meta)
+                db.session.add(m_row)
+            m_row.value = v_meta
 
         db.session.commit()
     except Exception as e:
@@ -4145,7 +4440,7 @@ def recompute_route_metrics():
             db.session.rollback()
         except Exception:
             pass
-        print(f"Error recomputing route metrics: {e}")
+        app.logger.error(f"Error recomputing route metrics: {e}")
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
@@ -6267,6 +6562,11 @@ def assign_driver():
         db.session.rollback()
         app.logger.error(f"Final commit failed in assign_driver: {e}")
         return jsonify({'success': False, 'error': f"Failed to persist route assignment: {str(e)}"}), 500
+
+    try:
+        recompute_route_metrics()
+    except Exception as e:
+        app.logger.warning(f"recompute_route_metrics failed after assign_driver: {e}")
     
     return jsonify({
         'success': True,
@@ -6547,9 +6847,20 @@ def get_data():
         if isinstance(u, dict) and u.get('route_key')
     }
 
+    raw_end_coords = []
+    if 'end_coords' in metadata and metadata['end_coords']:
+        try:
+            raw_end_coords = json.loads(metadata['end_coords'])
+        except Exception:
+            raw_end_coords = []
+    elif 'end_coord' in metadata and metadata['end_coord']:
+        raw_end_coords = [metadata['end_coord']]
+
     customers = []
     assigned_routes_dict = {}
     unassigned_routes_dict = {}
+    cust_objs_by_truck = {}
+    ua_cust_objs = {}
 
     for r in customers_db:
         r_key = None if r.truck_id is not None else (getattr(r, 'deployed_route_key', None) or 'unassigned_default')
@@ -6566,12 +6877,24 @@ def get_data():
             'is_manually_corrected': getattr(r, 'is_manually_corrected', False) or False
         })
         if r.truck_id is not None:
-            assigned_routes_dict.setdefault(r.truck_id, []).append(r.id)
+            tid_int = int(r.truck_id)
+            assigned_routes_dict.setdefault(tid_int, []).append(r.id)
+            cust_objs_by_truck.setdefault(tid_int, []).append(r)
         else:
             unassigned_routes_dict.setdefault(r_key, []).append(r.id)
+            ua_cust_objs.setdefault(r_key, []).append(r)
 
-    assigned_times = json.loads(metadata['route_times']) if 'route_times' in metadata else []
-    assigned_distances = json.loads(metadata['route_distances']) if 'route_distances' in metadata else []
+    assigned_metrics_map = {}
+    if metadata.get('assigned_route_metrics'):
+        try:
+            parsed_am = json.loads(metadata['assigned_route_metrics'])
+            if isinstance(parsed_am, dict):
+                assigned_metrics_map = parsed_am
+        except Exception:
+            assigned_metrics_map = {}
+
+    metrics_dirty = False
+    ua_metrics_dirty = False
 
     routes = []
     route_groups = []
@@ -6582,10 +6905,23 @@ def get_data():
     for idx, t_id in enumerate(sorted_assigned_tids):
         routes.append(assigned_routes_dict[t_id])
         drv = driver_by_truck.get(int(t_id))
-        t_dist = assigned_distances[idx] if idx < len(assigned_distances) else 0
-        t_time = assigned_times[idx] if idx < len(assigned_times) else 0
-        route_distances.append(t_dist)
-        route_times.append(t_time)
+        s_coord = start_coords[min(idx, len(start_coords) - 1)] if start_coords else '23.0225, 72.5714'
+        e_coord = raw_end_coords[min(idx, len(raw_end_coords) - 1)] if raw_end_coords else None
+        t_stops = cust_objs_by_truck.get(int(t_id), [])
+
+        prev_det = assigned_metrics_map.get(str(t_id))
+        det = _compute_metrics_for_stops_detailed(
+            t_stops, s_coord, end_coord_str=e_coord, route_key=f"truck_{t_id}"
+        )
+        if not isinstance(prev_det, dict) or prev_det.get('sig') != det.get('sig') or prev_det.get('status') != det.get('status') or prev_det.get('distance_m') != det.get('distance_m') or prev_det.get('duration_s') != det.get('duration_s'):
+            assigned_metrics_map[str(t_id)] = det
+            metrics_dirty = True
+
+        m_status = det.get('status', 'UNAVAILABLE')
+        t_dist = det.get('distance_m') if m_status == 'OK' else None
+        t_time = det.get('duration_s') if m_status == 'OK' else None
+        route_distances.append(int(t_dist) if t_dist is not None else 0)
+        route_times.append(int(t_time) if t_time is not None else 0)
         route_groups.append({
             'route_key': f"truck_{t_id}",
             'is_assigned': True,
@@ -6595,10 +6931,15 @@ def get_data():
             'driver_name': drv.get('name') or drv.get('username') if drv else None,
             'template_id': drv.get('assigned_template_id') if drv else None,
             'template_name': (drv.get('assigned_template_name') if drv else None) or metadata.get('current_template_name'),
-            'distance_m': t_dist,
-            'duration_s': t_time,
-            'start_coord': start_coords[min(idx, len(start_coords) - 1)] if start_coords else '23.0225, 72.5714',
-            'end_coord': end_coords[min(idx, len(end_coords) - 1)] if end_coords else '23.0225, 72.5714'
+            'distance_m': int(t_dist) if t_dist is not None else None,
+            'duration_s': int(t_time) if t_time is not None else None,
+            'drive_duration_s': det.get('drive_duration_s'),
+            'service_duration_s': det.get('service_duration_s'),
+            'metrics_provider': det.get('provider'),
+            'metrics_status': m_status,
+            'metrics_error': det.get('error'),
+            'start_coord': s_coord,
+            'end_coord': e_coord or (end_coords[min(idx, len(end_coords) - 1)] if end_coords else '23.0225, 72.5714')
         })
 
     # Append unassigned deployed routes (ordered cleanly using Metadata ordering first)
@@ -6608,12 +6949,44 @@ def get_data():
             ordered_ua_keys.append(rk)
 
     for rk in ordered_ua_keys:
-        ua_meta = unassigned_meta_by_key.get(rk, {})
+        ua_meta = unassigned_meta_by_key.get(rk)
+        if ua_meta is None:
+            ua_meta = {
+                'route_key': rk,
+                'start_coord': start_coords[0] if start_coords else '23.0225, 72.5714',
+                'end_coord': raw_end_coords[0] if raw_end_coords else None
+            }
+            unassigned_meta_list.append(ua_meta)
+            unassigned_meta_by_key[rk] = ua_meta
+            ua_metrics_dirty = True
+
+        s_coord = ua_meta.get('start_coord') or (start_coords[0] if start_coords else '23.0225, 72.5714')
+        e_coord = ua_meta.get('end_coord') or (raw_end_coords[0] if raw_end_coords else None)
+        u_stops = ua_cust_objs.get(rk, [])
+        det = _compute_metrics_for_stops_detailed(
+            u_stops, s_coord, end_coord_str=e_coord, route_key=rk
+        )
+        if (
+            ua_meta.get('metrics_status') != det.get('status')
+            or ua_meta.get('distance_m') != det.get('distance_m')
+            or ua_meta.get('duration_s') != det.get('duration_s')
+            or ua_meta.get('metrics_provider') != det.get('provider')
+        ):
+            ua_meta['distance_m'] = det.get('distance_m')
+            ua_meta['duration_s'] = det.get('duration_s')
+            ua_meta['drive_duration_s'] = det.get('drive_duration_s')
+            ua_meta['service_duration_s'] = det.get('service_duration_s')
+            ua_meta['metrics_provider'] = det.get('provider')
+            ua_meta['metrics_status'] = det.get('status')
+            ua_meta['metrics_error'] = det.get('error')
+            ua_metrics_dirty = True
+
         routes.append(unassigned_routes_dict[rk])
-        ua_dist = int(ua_meta.get('distance_m') or 0)
-        ua_time = int(ua_meta.get('duration_s') or 0)
-        route_distances.append(ua_dist)
-        route_times.append(ua_time)
+        m_status = det.get('status', 'UNAVAILABLE')
+        ua_dist = det.get('distance_m') if m_status == 'OK' else None
+        ua_time = det.get('duration_s') if m_status == 'OK' else None
+        route_distances.append(int(ua_dist) if ua_dist is not None else 0)
+        route_times.append(int(ua_time) if ua_time is not None else 0)
         route_groups.append({
             'route_key': rk,
             'is_assigned': False,
@@ -6623,11 +6996,75 @@ def get_data():
             'driver_name': None,
             'template_id': ua_meta.get('template_id') or metadata.get('current_template_id'),
             'template_name': ua_meta.get('template_name') or metadata.get('current_template_name') or 'Deployed Route',
-            'distance_m': ua_dist,
-            'duration_s': ua_time,
-            'start_coord': ua_meta.get('start_coord') or (start_coords[0] if start_coords else '23.0225, 72.5714'),
-            'end_coord': ua_meta.get('end_coord') or (end_coords[0] if end_coords else '23.0225, 72.5714')
+            'distance_m': int(ua_dist) if ua_dist is not None else None,
+            'duration_s': int(ua_time) if ua_time is not None else None,
+            'drive_duration_s': det.get('drive_duration_s'),
+            'service_duration_s': det.get('service_duration_s'),
+            'metrics_provider': det.get('provider'),
+            'metrics_status': m_status,
+            'metrics_error': det.get('error'),
+            'start_coord': s_coord,
+            'end_coord': e_coord or (end_coords[0] if end_coords else '23.0225, 72.5714')
         })
+
+    if metrics_dirty or ua_metrics_dirty:
+        try:
+            if metrics_dirty:
+                am_row = Metadata.query.filter_by(key='assigned_route_metrics').first()
+                if not am_row:
+                    am_row = Metadata(key='assigned_route_metrics')
+                    db.session.add(am_row)
+                am_row.value = json.dumps(assigned_metrics_map)
+
+                if not req_truck_id and not template_id:
+                    assigned_only_times = [
+                        int(g['duration_s'] or 0) if g.get('metrics_status') == 'OK' else 0
+                        for g in route_groups if g.get('is_assigned')
+                    ]
+                    assigned_only_dists = [
+                        int(g['distance_m'] or 0) if g.get('metrics_status') == 'OK' else 0
+                        for g in route_groups if g.get('is_assigned')
+                    ]
+                    for k_m, v_m in [('route_times', json.dumps(assigned_only_times)), ('route_distances', json.dumps(assigned_only_dists))]:
+                        row_m = Metadata.query.filter_by(key=k_m).first()
+                        if not row_m:
+                            row_m = Metadata(key=k_m)
+                            db.session.add(row_m)
+                        row_m.value = v_m
+            if ua_metrics_dirty:
+                ua_row = Metadata.query.filter_by(key='unassigned_routes').first()
+                if not ua_row:
+                    ua_row = Metadata(key='unassigned_routes')
+                    db.session.add(ua_row)
+                ua_row.value = json.dumps(unassigned_meta_list)
+            db.session.commit()
+        except Exception as persist_err:
+            db.session.rollback()
+            app.logger.warning(f"Failed to persist healed route metrics in /api/data: {persist_err}")
+
+    ok_groups = [g for g in route_groups if g.get('metrics_status') == 'OK' and g.get('distance_m') is not None and g.get('duration_s') is not None]
+    unavail_groups = [g for g in route_groups if g.get('metrics_status') == 'UNAVAILABLE']
+    if not route_groups:
+        summary_status = 'EMPTY'
+    elif not ok_groups and unavail_groups:
+        summary_status = 'UNAVAILABLE'
+    elif ok_groups and unavail_groups:
+        summary_status = 'PARTIAL'
+    else:
+        summary_status = 'OK'
+
+    metrics_summary = {
+        'status': summary_status,
+        'total_distance_m': sum(int(g['distance_m']) for g in ok_groups) if ok_groups else None,
+        'avg_duration_s': int(round(sum(int(g['duration_s']) for g in ok_groups) / len(ok_groups))) if ok_groups else None,
+        'total_drive_duration_s': sum(int(g.get('drive_duration_s') or 0) for g in ok_groups) if ok_groups else None,
+        'total_service_duration_s': sum(int(g.get('service_duration_s') or 0) for g in ok_groups) if ok_groups else None,
+        'route_count': len(route_groups),
+        'calculated_count': len(ok_groups),
+        'unavailable_count': len(unavail_groups),
+        'providers': sorted({g.get('metrics_provider') for g in route_groups if g.get('metrics_provider') and g.get('metrics_provider') != 'none'}),
+        'error': next((g.get('metrics_error') for g in unavail_groups if g.get('metrics_error')), None)
+    }
 
     driver_tokens = {}
     if 'driver_tokens' in metadata:
@@ -6659,6 +7096,7 @@ def get_data():
         'route_groups': route_groups,
         'route_times': route_times,
         'route_distances': route_distances,
+        'metrics_summary': metrics_summary,
         'start_coords': start_coords,
         'end_coords': end_coords,
         'driver_tokens': driver_tokens,
@@ -8572,6 +9010,144 @@ def live_fleet_status():
             'fleet_telemetry': filtered
         })
     return jsonify({'error': 'Forbidden: Access denied'}), 403
+
+
+def _is_valid_rtdb_key(k):
+    if not isinstance(k, str) or not (1 <= len(k) <= 128):
+        return False
+    return not any(ch in k for ch in '.#$[]/')
+
+
+@app.route('/api/admin/chat/<int:truck_id>', methods=['GET'])
+@permission_required('tracking.driver_chat')
+def api_admin_chat_history(truck_id):
+    if truck_id <= 0:
+        return jsonify({'success': False, 'error': 'Invalid truck_id'}), 400
+    id_token = get_firebase_token()
+    if not id_token:
+        return jsonify({'success': False, 'error': 'Firebase Admin authentication unavailable'}), 503
+    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+    try:
+        resp = _fb_http_get(
+            f"{firebase_url}/trucks/{truck_id}/messages.json?{get_firebase_auth_param(id_token)}",
+            timeout=6
+        )
+        if resp.status_code != 200:
+            return jsonify({'success': False, 'error': f'Firebase read failed (HTTP {resp.status_code})'}), 502
+        data = resp.json()
+        return jsonify({'success': True, 'truck_id': truck_id, 'messages': data if isinstance(data, dict) else {}})
+    except Exception as exc:
+        app.logger.warning(f"Admin chat read failed for truck {truck_id}: {exc}")
+        return jsonify({'success': False, 'error': 'Failed to load chat history from Firebase'}), 502
+
+
+@app.route('/api/admin/chat/send', methods=['POST'])
+@permission_required('tracking.driver_chat')
+def api_admin_chat_send():
+    caller = get_authenticated_identity()
+    if not caller or (caller.role or '').strip().upper() != 'ADMIN' or not getattr(caller, 'is_active', True):
+        return jsonify({'success': False, 'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    raw_tid = payload.get('truck_id')
+    try:
+        truck_id = int(raw_tid)
+        if truck_id <= 0:
+            raise ValueError()
+    except Exception:
+        return jsonify({'success': False, 'error': 'Valid positive truck_id required'}), 400
+
+    text_val = str(payload.get('text') or '').strip()
+    if not text_val or len(text_val) > 1000:
+        return jsonify({'success': False, 'error': 'Message text must be between 1 and 1000 characters'}), 400
+
+    id_token = get_firebase_token()
+    if not id_token:
+        return jsonify({'success': False, 'error': 'Firebase Admin authentication unavailable'}), 503
+
+    ts_ms = int(time.time() * 1000)
+    msg_key = f"-{ts_ms}_{_secrets.token_hex(4)}"
+    sender_name = ((caller.name or caller.username or 'Dispatch').strip()[:100]) or 'Dispatch'
+    new_msg = {
+        'sender': 'admin',
+        'senderName': sender_name,
+        'text': text_val,
+        'timestamp': ts_ms,
+        'read': False
+    }
+    latest_alert = {
+        'msgKey': msg_key,
+        'sender': 'admin',
+        'senderName': sender_name,
+        'text': text_val,
+        'timestamp': ts_ms,
+        'read': False
+    }
+
+    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+    try:
+        resp = _fb_http_patch(
+            f"{firebase_url}/trucks/{truck_id}.json?{get_firebase_auth_param(id_token)}",
+            json={
+                f"messages/{msg_key}": new_msg,
+                "latest_alert": latest_alert
+            },
+            timeout=6
+        )
+        if resp.status_code != 200:
+            return jsonify({'success': False, 'error': f'Firebase write rejected (HTTP {resp.status_code})'}), 502
+        return jsonify({
+            'success': True,
+            'truck_id': truck_id,
+            'message_id': msg_key,
+            'message': new_msg
+        })
+    except Exception as exc:
+        app.logger.warning(f"Admin chat write failed for truck {truck_id}: {exc}")
+        return jsonify({'success': False, 'error': 'Failed to send message to Firebase'}), 502
+
+
+@app.route('/api/admin/chat/mark_read', methods=['POST'])
+@permission_required('tracking.driver_chat')
+def api_admin_chat_mark_read():
+    caller = get_authenticated_identity()
+    if not caller or (caller.role or '').strip().upper() != 'ADMIN' or not getattr(caller, 'is_active', True):
+        return jsonify({'success': False, 'error': 'Unauthorized'}), 401
+
+    payload = request.get_json(silent=True) or {}
+    try:
+        truck_id = int(payload.get('truck_id'))
+        if truck_id <= 0:
+            raise ValueError()
+    except Exception:
+        return jsonify({'success': False, 'error': 'Valid positive truck_id required'}), 400
+
+    msg_ids = payload.get('message_ids') or []
+    if not isinstance(msg_ids, list):
+        return jsonify({'success': False, 'error': 'message_ids must be a list'}), 400
+
+    clean_ids = [m for m in msg_ids if _is_valid_rtdb_key(m)]
+    if not clean_ids:
+        return jsonify({'success': True, 'updated': 0})
+
+    id_token = get_firebase_token()
+    if not id_token:
+        return jsonify({'success': False, 'error': 'Firebase Admin authentication unavailable'}), 503
+
+    patch_body = {f"messages/{mid}/read": True for mid in clean_ids}
+    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+    try:
+        resp = _fb_http_patch(
+            f"{firebase_url}/trucks/{truck_id}.json?{get_firebase_auth_param(id_token)}",
+            json=patch_body,
+            timeout=6
+        )
+        if resp.status_code != 200:
+            return jsonify({'success': False, 'error': f'Firebase mark_read rejected (HTTP {resp.status_code})'}), 502
+        return jsonify({'success': True, 'updated': len(clean_ids)})
+    except Exception as exc:
+        app.logger.warning(f"Admin chat mark_read failed for truck {truck_id}: {exc}")
+        return jsonify({'success': False, 'error': 'Failed to update read receipts'}), 502
 
 
 def haversine_distance_m(lat1, lon1, lat2, lon2):

@@ -547,11 +547,23 @@
         window.getCsrfToken = getCsrfToken;
         window.refreshCsrfToken = refreshCsrfToken;
         const origFetch = window.fetch;
+        function isSameOriginFetchUrl(url) {
+            try {
+                const rawUrl = (typeof Request !== 'undefined' && url instanceof Request) ? url.url : url;
+                if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+                return new URL(rawUrl, window.location.origin).origin === window.location.origin;
+            } catch (e) {
+                return typeof url === 'string' && url.startsWith('/') && !url.startsWith('//');
+            }
+        }
         window.fetch = async function(url, opts) {
+            if (!isSameOriginFetchUrl(url)) {
+                return origFetch.call(this, url, opts);
+            }
             opts = opts || {};
             opts.headers = opts.headers || {};
             const activeAdminToken = window.currentAdminToken || t;
-            if (activeAdminToken && typeof url === 'string' && (url.startsWith('/') || url.includes(window.location.origin))) {
+            if (activeAdminToken) {
                 if (opts.headers instanceof Headers) {
                     if (!opts.headers.has('X-Admin-Token')) opts.headers.append('X-Admin-Token', activeAdminToken);
                 } else if (Array.isArray(opts.headers)) {
@@ -642,6 +654,11 @@
         </div>
     </div>
     
+    <div id="firebase-auth-banner" style="display:none; background:#fef2f2; border-bottom:1px solid #fecaca; color:#991b1b; padding:8px 20px; font-size:12.5px; font-weight:600; align-items:center; justify-content:space-between; gap:12px; flex-shrink:0;">
+        <span id="firebase-auth-banner-text">Firebase authentication error.</span>
+        <button type="button" onclick="retryFirebaseAuthManual()" style="background:#dc2626; color:white; border:none; border-radius:6px; padding:4px 10px; font-size:12px; font-weight:600; cursor:pointer;">Retry Auth</button>
+    </div>
+
     <div class="main-content">
         <div id="map"></div>
         <div id="progress-panel" class="progress-panel">
@@ -748,14 +765,16 @@
             appId: "1:141692937729:web:66398f74c16562c5d58200"
         };
         let db = null;
+        let fbAuth = null;
         try {
             if (typeof firebase !== 'undefined' && firebase.initializeApp) {
                 firebase.initializeApp(firebaseConfig);
                 db = firebase.database();
+                if (firebase.auth) fbAuth = firebase.auth();
             }
         } catch(e) { console.warn("[FIREBASE] Live tracking init warning:", e); }
         if (!db) {
-            const noopRef = { on: () => {}, once: () => Promise.resolve({ val: () => null }), update: () => Promise.resolve(), push: () => ({ key: 'offline' }) };
+            const noopRef = { on: () => {}, off: () => {}, once: () => Promise.resolve({ val: () => null }), update: () => Promise.resolve(), push: () => ({ key: 'offline' }) };
             db = { ref: () => noopRef };
         }
         const GPS_FRESHNESS_THRESHOLD_MS = 120000;      // 2 minutes: consistent fresh GPS & heartbeat window
@@ -930,8 +949,8 @@
         window.activeFirebaseListeners = window.activeFirebaseListeners || {};
         function registerFirebaseListener(key, ref, eventType, callback, errCallback) {
             if (window.activeFirebaseListeners[key]) return;
-            ref.on(eventType, callback, errCallback);
             window.activeFirebaseListeners[key] = { ref: ref, eventType: eventType, callback: callback };
+            ref.on(eventType, callback, errCallback);
         }
         window.registerFirebaseListener = registerFirebaseListener;
 
@@ -944,73 +963,241 @@
         }
         window.unregisterFirebaseListener = unregisterFirebaseListener;
 
+        function unregisterAllProtectedListeners() {
+            if (window.activeFirebaseListeners) {
+                Object.keys(window.activeFirebaseListeners).forEach(k => {
+                    if (k !== 'info_connected') unregisterFirebaseListener(k);
+                });
+            }
+            if (typeof routeListeners !== 'undefined') {
+                Object.keys(routeListeners).forEach(k => { delete routeListeners[k]; });
+            }
+            if (typeof adminMessageListeners !== 'undefined') {
+                Object.keys(adminMessageListeners).forEach(k => { delete adminMessageListeners[k]; });
+            }
+            usingFallback = false;
+            window.usingFallback = false;
+        }
+        window.unregisterAllProtectedListeners = unregisterAllProtectedListeners;
+
+        window._firebaseAuthReady = false;
+        window._firebaseAuthUid = null;
+        window._firebaseAuthRole = null;
+        window._firebaseAuthClaims = null;
+        window._firebaseAuthError = null;
+        window._firebaseAuthEpoch = 0;
+        window._firebaseAuthInFlight = false;
         window._firebaseAuthRetryCount = 0;
         window._firebaseAuthRetryTimer = null;
+        window._failedFirebasePaths = {};
         window._lastHttpTelemetryOkAt = 0;
         let isFirebaseConnected = false;
 
+        function isFirebaseAuthConfirmed() {
+            const roleStr = String(window._firebaseAuthRole || '').trim().toUpperCase();
+            if (!window._firebaseAuthReady || roleStr !== 'ADMIN') return false;
+            if (fbAuth && !fbAuth.currentUser) return false;
+            return true;
+        }
+        window.isFirebaseAuthConfirmed = isFirebaseAuthConfirmed;
+
+        function setFirebaseAuthBanner(visible, text) {
+            const banner = document.getElementById('firebase-auth-banner');
+            const msgEl = document.getElementById('firebase-auth-banner-text');
+            if (!banner || !msgEl) return;
+            if (visible) {
+                msgEl.textContent = text || 'Live Firebase authentication unavailable; using server HTTP sync.';
+                banner.style.display = 'flex';
+            } else {
+                banner.style.display = 'none';
+            }
+        }
+
+        function markFirebasePathFailed(pathKey) {
+            window._failedFirebasePaths[pathKey] = window._firebaseAuthEpoch;
+        }
+
+        function isFirebasePathFailed(pathKey) {
+            return window._failedFirebasePaths[pathKey] === window._firebaseAuthEpoch;
+        }
+
+        function attachConnectionWatchdog() {
+            registerFirebaseListener('info_connected', db.ref('.info/connected'), 'value', snap => {
+                isFirebaseConnected = (snap.val() === true);
+                if (isFirebaseConnected) {
+                    console.log("[FIREBASE] Realtime Database socket connected");
+                } else {
+                    console.warn("[FIREBASE] Disconnected from Realtime Database - scheduling reconnect");
+                    setTimeout(() => {
+                        try { if (typeof firebase !== 'undefined' && firebase.database) firebase.database().goOnline(); } catch(e){}
+                    }, 2000);
+                }
+                updateGlobalLiveIndicator();
+            });
+        }
+
         function attachTelemetryFirebaseListeners() {
+            if (!isFirebaseAuthConfirmed()) return;
+
             // 1. Listen to driver_locations root node
-            registerFirebaseListener('driver_locations_root', db.ref('driver_locations'), 'value', snap => {
-                let locs = snap.val() || {};
-                for (let k in locs) {
-                    if (locs[k]) {
-                        mergeLocationData(window.driverLocations, k, locs[k]);
-                        if (locs[k].truckId) {
-                            mergeLocationData(window.liveTrucks, String(locs[k].truckId), locs[k]);
+            if (!isFirebasePathFailed('driver_locations_root')) {
+                registerFirebaseListener('driver_locations_root', db.ref('driver_locations'), 'value', snap => {
+                    let locs = snap.val() || {};
+                    for (let k in locs) {
+                        if (locs[k]) {
+                            mergeLocationData(window.driverLocations, k, locs[k]);
+                            if (locs[k].truckId) {
+                                mergeLocationData(window.liveTrucks, String(locs[k].truckId), locs[k]);
+                            }
                         }
                     }
-                }
-                scheduleRender();
-            }, err => {
-                console.warn("driver_locations root read failed, using individual fallback.", err);
-                unregisterFirebaseListener('driver_locations_root');
-                usingFallback = true;
-                fallbackToIndividualListeners();
-            });
+                    scheduleRender();
+                }, err => {
+                    console.warn("[FIREBASE] driver_locations root read denied/failed:", err && err.code ? err.code : err);
+                    unregisterFirebaseListener('driver_locations_root');
+                    markFirebasePathFailed('driver_locations_root');
+                    if (isFirebaseAuthConfirmed()) {
+                        usingFallback = true;
+                        window.usingFallback = true;
+                        fallbackToIndividualListeners();
+                    }
+                });
+            }
 
             // 2. Listen to trucks root node
-            registerFirebaseListener('trucks_root', db.ref('trucks'), 'value', snap => {
-                let tData = snap.val() || {};
-                for (let tId in tData) {
-                    if (tData[tId]) {
-                        mergeLocationData(window.liveTrucks, String(tId), tData[tId]);
+            if (!isFirebasePathFailed('trucks_root')) {
+                registerFirebaseListener('trucks_root', db.ref('trucks'), 'value', snap => {
+                    let tData = snap.val() || {};
+                    for (let tId in tData) {
+                        if (tData[tId]) {
+                            mergeLocationData(window.liveTrucks, String(tId), tData[tId]);
+                        }
                     }
-                }
-                scheduleRender();
-            }, err => {
-                console.warn("trucks root read failed, using individual fallback.", err);
-                unregisterFirebaseListener('trucks_root');
-                usingFallback = true;
-                fallbackToIndividualListeners();
-            });
+                    scheduleRender();
+                }, err => {
+                    console.warn("[FIREBASE] trucks root read denied/failed:", err && err.code ? err.code : err);
+                    unregisterFirebaseListener('trucks_root');
+                    markFirebasePathFailed('trucks_root');
+                    if (isFirebaseAuthConfirmed()) {
+                        usingFallback = true;
+                        window.usingFallback = true;
+                        fallbackToIndividualListeners();
+                    }
+                });
+            }
 
             attachRoutesListener();
         }
 
-        function initFirebaseAuthAndListeners(isRetry) {
-            fetch('/api/firebase_custom_token')
-                .then(r => r.json().then(d => ({ ok: r.ok, status: r.status, body: d })))
-                .then(async ({ ok, status, body }) => {
-                    if (ok && body && body.firebase_custom_token && typeof firebase !== 'undefined' && firebase.auth) {
-                        try {
-                            await firebase.auth().signInWithCustomToken(body.firebase_custom_token);
-                            window._firebaseAuthReady = true;
-                            window._firebaseAuthRetryCount = 0;
-                            // Re-attach any root listeners that previously failed before auth succeeded
-                            attachTelemetryFirebaseListeners();
-                            return;
-                        } catch (signErr) {
-                            console.warn("[FIREBASE] Custom token signIn warning:", signErr);
-                        }
-                    } else {
-                        console.warn("[FIREBASE] Admin custom token unavailable (HTTP " + status + "); relying on HTTP telemetry & scheduling retry.");
+        function attachAllAuthorizedListenersAfterAuth() {
+            if (!isFirebaseAuthConfirmed()) return;
+            attachTelemetryFirebaseListeners();
+            const knownTruckIds = new Set();
+            if (typeof getAllTrackableTruckIds === 'function') {
+                try { getAllTrackableTruckIds().forEach(id => knownTruckIds.add(String(id))); } catch(e) {}
+            }
+            Object.keys(driverMap || {}).forEach(id => knownTruckIds.add(String(id)));
+            knownTruckIds.forEach(tId => ensureTruckRouteListener(tId));
+            if (typeof getAllTruckIdsForChat === 'function') {
+                getAllTruckIdsForChat().forEach(tId => ensureAdminTruckMessageListener(tId));
+            }
+            if (typeof updateAdminBadges === 'function') updateAdminBadges();
+            scheduleRender();
+        }
+
+        if (fbAuth && typeof fbAuth.onAuthStateChanged === 'function') {
+            fbAuth.onAuthStateChanged(fbUser => {
+                if (window._firebaseAuthReady && !fbUser) {
+                    console.warn("[FIREBASE] Auth session cleared or expired; detaching listeners and re-authenticating.");
+                    window._firebaseAuthReady = false;
+                    window._firebaseAuthUid = null;
+                    window._firebaseAuthRole = null;
+                    unregisterAllProtectedListeners();
+                    if (!window._firebaseAuthInFlight && window._firebaseAuthRetryCount < 5) {
+                        initFirebaseAuthAndListeners(true);
                     }
-                    throw new Error('Firebase custom token auth pending');
+                }
+            });
+        }
+
+        function retryFirebaseAuthManual() {
+            window._firebaseAuthRetryCount = 0;
+            if (window._firebaseAuthRetryTimer) {
+                clearTimeout(window._firebaseAuthRetryTimer);
+                window._firebaseAuthRetryTimer = null;
+            }
+            initFirebaseAuthAndListeners(false);
+        }
+        window.retryFirebaseAuthManual = retryFirebaseAuthManual;
+
+        function initFirebaseAuthAndListeners(isRetry) {
+            if (window._firebaseAuthInFlight) return;
+            if (window._firebaseAuthRetryTimer && !isRetry) {
+                clearTimeout(window._firebaseAuthRetryTimer);
+                window._firebaseAuthRetryTimer = null;
+            }
+            window._firebaseAuthInFlight = true;
+
+            fetch('/api/firebase_custom_token', { cache: 'no-store' })
+                .then(r => r.json().then(d => ({ ok: r.ok, status: r.status, body: d })).catch(() => ({ ok: r.ok, status: r.status, body: {} })))
+                .then(async ({ ok, status, body }) => {
+                    if (!ok || !body || !body.firebase_custom_token) {
+                        const err = new Error((body && body.error) || ('Custom token endpoint failed (HTTP ' + status + ')'));
+                        err.httpStatus = status;
+                        err.permanent = (status === 401 || status === 403 || status === 404);
+                        throw err;
+                    }
+                    if (!fbAuth || typeof fbAuth.signInWithCustomToken !== 'function') {
+                        const err = new Error('Firebase Auth SDK unavailable');
+                        err.permanent = true;
+                        throw err;
+                    }
+                    const cred = await fbAuth.signInWithCustomToken(body.firebase_custom_token);
+                    const fbUser = cred && cred.user ? cred.user : fbAuth.currentUser;
+                    if (!fbUser || !fbUser.uid) {
+                        const err = new Error('Firebase signIn succeeded without an authenticated UID');
+                        err.permanent = true;
+                        throw err;
+                    }
+                    const tokenResult = await fbUser.getIdTokenResult();
+                    const claims = (tokenResult && tokenResult.claims) || {};
+                    const claimRole = String(claims.role || '').trim().toUpperCase();
+                    if (claimRole !== 'ADMIN') {
+                        const err = new Error('Authenticated Firebase user lacks required ADMIN claim');
+                        err.permanent = true;
+                        throw err;
+                    }
+
+                    window._firebaseAuthReady = true;
+                    window._firebaseAuthUid = fbUser.uid;
+                    window._firebaseAuthRole = claimRole;
+                    window._firebaseAuthClaims = claims;
+                    window._firebaseAuthError = null;
+                    window._firebaseAuthRetryCount = 0;
+                    window._firebaseAuthEpoch += 1;
+                    window._failedFirebasePaths = {};
+
+                    setFirebaseAuthBanner(false);
+                    unregisterAllProtectedListeners();
+                    attachAllAuthorizedListenersAfterAuth();
                 })
-                .catch(() => {
-                    attachTelemetryFirebaseListeners();
-                    if (window._firebaseAuthRetryCount < 6 && !window._firebaseAuthRetryTimer) {
+                .catch(err => {
+                    window._firebaseAuthReady = false;
+                    window._firebaseAuthUid = null;
+                    window._firebaseAuthRole = null;
+                    window._firebaseAuthClaims = null;
+                    unregisterAllProtectedListeners();
+
+                    const errCode = (err && err.code) ? String(err.code) : '';
+                    const httpStatus = (err && err.httpStatus) ? Number(err.httpStatus) : 0;
+                    const isPermanent = Boolean(err && err.permanent) || errCode === 'auth/invalid-custom-token' || errCode === 'auth/custom-token-mismatch';
+                    const reasonLabel = errCode || (httpStatus ? ('HTTP ' + httpStatus) : (err && err.message ? err.message : 'auth_failed'));
+                    window._firebaseAuthError = reasonLabel;
+
+                    console.warn("[FIREBASE] Admin authentication failed (" + reasonLabel + "); protected RTDB listeners halted, using authenticated HTTP fleet sync.");
+                    setFirebaseAuthBanner(true, "Firebase live auth failed (" + reasonLabel + "). Protected listeners paused; using server HTTP telemetry sync.");
+
+                    if (!isPermanent && window._firebaseAuthRetryCount < 5 && !window._firebaseAuthRetryTimer) {
                         const delay = Math.min(30000, 3000 * Math.pow(2, window._firebaseAuthRetryCount));
                         window._firebaseAuthRetryCount += 1;
                         window._firebaseAuthRetryTimer = setTimeout(() => {
@@ -1018,10 +1205,13 @@
                             initFirebaseAuthAndListeners(true);
                         }, delay);
                     }
+                })
+                .finally(() => {
+                    window._firebaseAuthInFlight = false;
                 });
         }
 
-        attachTelemetryFirebaseListeners();
+        attachConnectionWatchdog();
         fetchDrivers();
         initFirebaseAuthAndListeners(false);
 
@@ -1032,13 +1222,16 @@
             let nextTruckToDriver = {};
             let nextAssignedRoutes = {};
             let nextAssignedNames = {};
+            const authConfirmed = isFirebaseAuthConfirmed();
             drvs.forEach(d => {
                 if (d.truck_id) {
                     nextDriverMap[d.truck_id] = d.name || d.username;
                     nextTruckToDriver[d.truck_id] = d.id;
                     nextAssignedRoutes[d.truck_id] = d.assigned_template_id || null;
                     nextAssignedNames[d.truck_id] = d.assigned_template_name || null;
-                    ensureTruckRouteListener(d.truck_id);
+                    if (authConfirmed) {
+                        ensureTruckRouteListener(d.truck_id);
+                    }
                 }
             });
             // Clear stale cached location if a truck changed driver or lost its driver
@@ -1066,7 +1259,7 @@
             window.driverAssignedTemplateNames = driverAssignedTemplateNames;
             driversLoaded = true;
             window.driversLoaded = true;
-            if (usingFallback) fallbackToIndividualListeners();
+            if (usingFallback && isFirebaseAuthConfirmed()) fallbackToIndividualListeners();
         }
         window.applyDriversPayload = applyDriversPayload;
 
@@ -1149,13 +1342,15 @@
 
         let routeListeners = {};
         function ensureTruckRouteListener(tId) {
+            if (!isFirebaseAuthConfirmed()) return;
             if (!tId || isNaN(parseInt(tId))) return;
             let strId = String(tId);
-            if (routeListeners['route_' + strId]) return;
+            const pathKey = 'route_stops_' + strId;
+            if (routeListeners['route_' + strId] || isFirebasePathFailed(pathKey)) return;
             routeListeners['route_' + strId] = true;
             
             // Direct listener to the truck's stops node for instant zero-delay updates
-            registerFirebaseListener('route_stops_' + strId, db.ref('routes/route_' + strId + '/stops'), 'value', snap => {
+            registerFirebaseListener(pathKey, db.ref('routes/route_' + strId + '/stops'), 'value', snap => {
                 let val = snap.val();
                 if (val) {
                     if (!routesData['route_' + strId]) routesData['route_' + strId] = {};
@@ -1164,7 +1359,10 @@
                     scheduleRender();
                 }
             }, err => {
-                console.warn("Direct stops listener warning for truck", strId, err);
+                console.warn("[FIREBASE] Direct stops listener warning for truck", strId, err && err.code ? err.code : err);
+                delete routeListeners['route_' + strId];
+                unregisterFirebaseListener(pathKey);
+                markFirebasePathFailed(pathKey);
             });
         }
 
@@ -1349,19 +1547,7 @@
         }
 
         function attachRoutesListener() {
-            // Watchdog for connection status to auto-reconnect if socket was suspended/idle
-            registerFirebaseListener('info_connected', db.ref('.info/connected'), 'value', snap => {
-                isFirebaseConnected = (snap.val() === true);
-                if (isFirebaseConnected) {
-                    console.log("[FIREBASE] Connected to Realtime Database");
-                } else {
-                    console.warn("[FIREBASE] Disconnected from Realtime Database - scheduling reconnect");
-                    setTimeout(() => {
-                        try { firebase.database().goOnline(); } catch(e){}
-                    }, 2000);
-                }
-                updateGlobalLiveIndicator();
-            });
+            if (!isFirebaseAuthConfirmed() || isFirebasePathFailed('routes_root')) return;
 
             registerFirebaseListener('routes_root', db.ref('routes'), 'value', snap => {
                 let val = snap.val() || {};
@@ -1374,14 +1560,19 @@
                 window._routesNeedRender = true;
                 scheduleRender();
             }, err => {
-                console.warn("Permission denied reading 'routes'. Falling back to individual trucks.", err);
-                usingFallback = true;
-                fallbackToIndividualListeners();
+                console.warn("[FIREBASE] Permission denied reading 'routes'. Falling back to authorized individual listeners.", err && err.code ? err.code : err);
+                unregisterFirebaseListener('routes_root');
+                markFirebasePathFailed('routes_root');
+                if (isFirebaseAuthConfirmed()) {
+                    usingFallback = true;
+                    window.usingFallback = true;
+                    fallbackToIndividualListeners();
+                }
             });
         }
 
         function fallbackToIndividualListeners() {
-            if (!usingFallback) return;
+            if (!usingFallback || !isFirebaseAuthConfirmed()) return;
             if (!window.liveTrucks) window.liveTrucks = {};
             if (!window.driverLocations) window.driverLocations = {};
             let keys = Object.keys(driverMap);
@@ -1396,25 +1587,37 @@
 
                 ensureTruckRouteListener(tId);
 
-                // Listen to individual trucks/{tId} directly!
-                registerFirebaseListener('ind_truck_' + tId, db.ref('trucks/' + tId), 'value', snap => {
-                    let tData = snap.val();
-                    if (tData) {
-                        mergeLocationData(window.liveTrucks, String(tId), tData);
-                        scheduleRender();
-                    }
-                });
-
-                // Listen to individual driver_locations/{driverId}
-                if (driverId) {
-                    registerFirebaseListener('ind_drv_' + driverId, db.ref('driver_locations/' + driverId), 'value', snap => {
+                const truckKey = 'ind_truck_' + tId;
+                if (!isFirebasePathFailed(truckKey)) {
+                    registerFirebaseListener(truckKey, db.ref('trucks/' + tId), 'value', snap => {
                         let tData = snap.val();
                         if (tData) {
-                            mergeLocationData(window.driverLocations, String(driverId), tData);
                             mergeLocationData(window.liveTrucks, String(tId), tData);
                             scheduleRender();
                         }
+                    }, err => {
+                        console.warn("[FIREBASE] Fallback truck listener failed for truck", tId, err && err.code ? err.code : err);
+                        unregisterFirebaseListener(truckKey);
+                        markFirebasePathFailed(truckKey);
                     });
+                }
+
+                if (driverId) {
+                    const drvKey = 'ind_drv_' + driverId;
+                    if (!isFirebasePathFailed(drvKey)) {
+                        registerFirebaseListener(drvKey, db.ref('driver_locations/' + driverId), 'value', snap => {
+                            let tData = snap.val();
+                            if (tData) {
+                                mergeLocationData(window.driverLocations, String(driverId), tData);
+                                mergeLocationData(window.liveTrucks, String(tId), tData);
+                                scheduleRender();
+                            }
+                        }, err => {
+                            console.warn("[FIREBASE] Fallback driver_locations listener failed for driver", driverId, err && err.code ? err.code : err);
+                            unregisterFirebaseListener(drvKey);
+                            markFirebasePathFailed(drvKey);
+                        });
+                    }
                 }
             });
         }
@@ -3764,10 +3967,13 @@
             <button onclick="sendAdminCanned('👍 Message received, acknowledged.')" class="admin-quick-chip">👍 Acknowledged</button>
         </div>
         
+        <!-- Error Alert inside Chat Widget -->
+        <div id="admin-chat-error" style="display:none; background:#fef2f2; border-top:1px solid #fecaca; color:#b91c1c; padding:6px 12px; font-size:12px; font-weight:600;"></div>
+
         <!-- Input Form -->
         <form onsubmit="event.preventDefault(); sendAdminChat();" style="display:flex; gap:8px; padding:12px 14px; background:white; border-top:1px solid #e2e8f0; align-items:center;">
             <input type="text" id="admin-chat-input" placeholder="Type message to driver..." autocomplete="off" style="flex:1; padding:10px 14px; border:1px solid #cbd5e1; border-radius:24px; font-size:13px; font-family:inherit; outline:none; transition:border-color 0.2s;" onfocus="this.style.borderColor='#2563eb'" onblur="this.style.borderColor='#cbd5e1'">
-            <button type="submit" style="width:38px; height:38px; border-radius:50%; background:#2563eb; color:white; border:none; cursor:pointer; display:flex; align-items:center; justify-content:center; box-shadow:0 3px 10px rgba(37,99,235,0.3); flex-shrink:0;">
+            <button type="submit" id="admin-chat-send-btn" style="width:38px; height:38px; border-radius:50%; background:#2563eb; color:white; border:none; cursor:pointer; display:flex; align-items:center; justify-content:center; box-shadow:0 3px 10px rgba(37,99,235,0.3); flex-shrink:0;">
                 <i class="fa-solid fa-paper-plane" style="font-size:13px; margin-left:2px;"></i>
             </button>
         </form>
@@ -3891,21 +4097,49 @@
             return count;
         }
 
+        function loadAdminChatHistoryHttp(tId) {
+            if (!tId || isNaN(parseInt(tId))) return;
+            fetch('/api/admin/chat/' + encodeURIComponent(String(tId)), { cache: 'no-store' })
+                .then(r => r.json().then(d => ({ ok: r.ok, d })))
+                .then(({ ok, d }) => {
+                    if (ok && d && d.success && d.messages) {
+                        adminTruckMessages[String(tId)] = d.messages;
+                        updateAdminBadges();
+                        if (adminChatWidgetOpen && String(adminActiveTruckId) === String(tId)) {
+                            renderAdminChatMessages();
+                        }
+                    }
+                })
+                .catch(e => console.warn("[CHAT] HTTP history fallback failed:", e));
+        }
+
         function ensureAdminTruckMessageListener(tId) {
+            if (!isFirebaseAuthConfirmed()) return;
             if (!tId || isNaN(parseInt(tId))) return;
             tId = String(tId);
-            if (adminMessageListeners[tId]) return;
+            const chatFailKey = 'chat_' + tId;
+            if (adminMessageListeners[tId] || isFirebasePathFailed(chatFailKey)) return;
             adminMessageListeners[tId] = true;
             if (!adminTruckMessages[tId]) adminTruckMessages[tId] = {};
-            
+
             const msgRef = db.ref(`trucks/${tId}/messages`);
-            
-            msgRef.on('child_added', snapshot => {
+            const addedKey = 'chat_added_' + tId;
+            const valKey = 'chat_val_' + tId;
+
+            const handleChatErr = (kind, err) => {
+                console.warn("[CHAT]", kind, "listener deferred for truck", tId, err && err.code ? err.code : err);
+                adminMessageListeners[tId] = false;
+                unregisterFirebaseListener(addedKey);
+                unregisterFirebaseListener(valKey);
+                markFirebasePathFailed(chatFailKey);
+            };
+
+            registerFirebaseListener(addedKey, msgRef, 'child_added', snapshot => {
                 const msg = snapshot.val();
                 if (!msg) return;
                 adminTruckMessages[tId] = adminTruckMessages[tId] || {};
                 adminTruckMessages[tId][snapshot.key] = msg;
-                
+
                 if (adminInitialLoadDone[tId] && msg.sender === 'driver' && !msg.read) {
                     playAdminNotificationSound();
                     let dName = (getGlobalDriverMap()[tId]) || ('Driver (Truck ' + tId + ')');
@@ -3913,36 +4147,23 @@
                         showAdminMessageToast(tId, dName, msg.text || '');
                     }
                 }
-                
+
                 updateAdminBadges();
-                
+
                 if (adminChatWidgetOpen && String(adminActiveTruckId) === String(tId)) {
                     renderAdminChatMessages();
                     markDriverMessagesRead(tId);
                 }
-            }, err => {
-                adminMessageListeners[tId] = false;
-                console.warn("[CHAT] child_added listener deferred for truck", tId, err && err.code ? err.code : err);
-            });
+            }, err => handleChatErr('child_added', err));
 
-            msgRef.on('value', snapshot => {
+            registerFirebaseListener(valKey, msgRef, 'value', snapshot => {
                 adminTruckMessages[tId] = snapshot.val() || {};
+                adminInitialLoadDone[tId] = true;
                 updateAdminBadges();
                 if (adminChatWidgetOpen && String(adminActiveTruckId) === String(tId)) {
                     renderAdminChatMessages();
                 }
-            }, err => {
-                adminMessageListeners[tId] = false;
-                console.warn("[CHAT] value listener deferred for truck", tId, err && err.code ? err.code : err);
-            });
-
-            msgRef.once('value').then(() => {
-                setTimeout(() => {
-                    adminInitialLoadDone[tId] = true;
-                }, 1200);
-            }).catch(() => {
-                adminInitialLoadDone[tId] = true;
-            });
+            }, err => handleChatErr('value', err));
         }
 
         function updateAdminBadges() {
@@ -4039,7 +4260,11 @@
                 return;
             }
             
-            ensureAdminTruckMessageListener(adminActiveTruckId);
+            if (isFirebaseAuthConfirmed()) {
+                ensureAdminTruckMessageListener(adminActiveTruckId);
+            } else {
+                loadAdminChatHistoryHttp(adminActiveTruckId);
+            }
             
             const widget = document.getElementById('admin-chat-widget');
             if (widget) {
@@ -4077,7 +4302,11 @@
         function switchAdminChatTruck(tId, driverName) {
             if (!tId) return;
             adminActiveTruckId = String(tId);
-            ensureAdminTruckMessageListener(adminActiveTruckId);
+            if (isFirebaseAuthConfirmed()) {
+                ensureAdminTruckMessageListener(adminActiveTruckId);
+            } else {
+                loadAdminChatHistoryHttp(adminActiveTruckId);
+            }
             updateAdminChatHeader(adminActiveTruckId, driverName);
             renderAdminChatMessages();
             markDriverMessagesRead(adminActiveTruckId);
@@ -4142,48 +4371,98 @@
             container.scrollTop = container.scrollHeight;
         }
 
-        function sendAdminChat() {
+        function setAdminChatError(msg) {
+            const errEl = document.getElementById('admin-chat-error');
+            if (!errEl) return;
+            if (msg) {
+                errEl.textContent = msg;
+                errEl.style.display = 'block';
+            } else {
+                errEl.textContent = '';
+                errEl.style.display = 'none';
+            }
+        }
+
+        async function sendAdminChatViaHttp(tId, text) {
+            const res = await fetch('/api/admin/chat/send', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ truck_id: Number(tId), text: text })
+            });
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok || !body || !body.success) {
+                throw new Error((body && body.error) || ('HTTP ' + res.status));
+            }
+            adminTruckMessages[tId] = adminTruckMessages[tId] || {};
+            if (body.message_id && body.message) {
+                adminTruckMessages[tId][body.message_id] = body.message;
+                renderAdminChatMessages();
+            }
+            return body;
+        }
+
+        async function sendAdminChat() {
             const input = document.getElementById('admin-chat-input');
+            const sendBtn = document.getElementById('admin-chat-send-btn');
             if (!input) return;
             const text = input.value.trim();
             if (!text) return;
-            
+
             if (!adminActiveTruckId) {
-                alert("Please select a truck to send a message to.");
+                setAdminChatError("Please select a truck to send a message to.");
                 return;
             }
-            
-            input.value = '';
-            
-            const newMsg = {
-                sender: 'admin',
-                senderName: 'Dispatch',
-                text: text,
-                timestamp: Date.now(),
-                read: false
-            };
-            
-            const msgKey = db.ref(`trucks/${adminActiveTruckId}/messages`).push().key;
-            const updates = {};
-            updates[`trucks/${adminActiveTruckId}/messages/${msgKey}`] = newMsg;
-            updates[`trucks/${adminActiveTruckId}/latest_alert`] = {
-                msgKey: msgKey,
-                sender: 'admin',
-                senderName: 'Dispatch',
-                text: text,
-                timestamp: Date.now(),
-                read: false
-            };
+            if (window._adminChatSending) return;
 
-            db.ref().update(updates).catch(err => {
-                console.error("Failed to send admin message:", err);
-                alert("Error sending message to driver. Please check connection.");
-            });
-            
-            setTimeout(() => {
+            const targetTruckId = String(adminActiveTruckId);
+            window._adminChatSending = true;
+            if (sendBtn) sendBtn.disabled = true;
+            setAdminChatError(null);
+
+            try {
+                let sentViaRtdb = false;
+                if (isFirebaseAuthConfirmed()) {
+                    const nowTs = Date.now();
+                    const newMsg = {
+                        sender: 'admin',
+                        senderName: 'Dispatch',
+                        text: text,
+                        timestamp: nowTs,
+                        read: false
+                    };
+                    const msgKey = db.ref(`trucks/${targetTruckId}/messages`).push().key;
+                    const updates = {};
+                    updates[`trucks/${targetTruckId}/messages/${msgKey}`] = newMsg;
+                    updates[`trucks/${targetTruckId}/latest_alert`] = {
+                        msgKey: msgKey,
+                        sender: 'admin',
+                        senderName: 'Dispatch',
+                        text: text,
+                        timestamp: nowTs,
+                        read: false
+                    };
+                    try {
+                        await db.ref().update(updates);
+                        sentViaRtdb = true;
+                    } catch (rtdbErr) {
+                        console.warn("[CHAT] Direct RTDB write rejected, using secure admin API:", rtdbErr && rtdbErr.code ? rtdbErr.code : rtdbErr);
+                    }
+                }
+
+                if (!sentViaRtdb) {
+                    await sendAdminChatViaHttp(targetTruckId, text);
+                }
+
+                input.value = '';
                 const box = document.getElementById('admin-chat-messages');
                 if (box) box.scrollTop = box.scrollHeight;
-            }, 60);
+            } catch (err) {
+                console.error("Failed to send admin message:", err);
+                setAdminChatError("Message not sent: " + (err && err.message ? err.message : "Permission denied or connection error"));
+            } finally {
+                window._adminChatSending = false;
+                if (sendBtn) sendBtn.disabled = false;
+            }
         }
 
         function sendAdminCanned(text) {
@@ -4192,29 +4471,64 @@
             sendAdminChat();
         }
 
-        function markDriverMessagesRead(tId) {
+        async function markDriverMessagesRead(tId) {
             if (!tId || !adminTruckMessages[tId]) return;
             const updates = {};
+            const msgIds = [];
             for (let k in adminTruckMessages[tId]) {
                 if (adminTruckMessages[tId][k] && adminTruckMessages[tId][k].sender === 'driver' && !adminTruckMessages[tId][k].read) {
                     updates[`trucks/${tId}/messages/${k}/read`] = true;
-                    adminTruckMessages[tId][k].read = true;
+                    msgIds.push(k);
                 }
             }
-            if (Object.keys(updates).length > 0) {
-                db.ref().update(updates).catch(e => console.warn("Failed marking driver messages read:", e));
+            if (msgIds.length === 0) return;
+
+            let marked = false;
+            if (isFirebaseAuthConfirmed()) {
+                try {
+                    await db.ref().update(updates);
+                    marked = true;
+                } catch (e) {
+                    console.warn("[CHAT] RTDB mark_read rejected, falling back to admin API:", e && e.code ? e.code : e);
+                }
             }
-            updateAdminBadges();
+            if (!marked) {
+                try {
+                    const res = await fetch('/api/admin/chat/mark_read', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ truck_id: Number(tId), message_ids: msgIds })
+                    });
+                    if (res.ok) marked = true;
+                } catch (e) {
+                    console.warn("Failed marking driver messages read:", e);
+                }
+            }
+            if (marked && adminTruckMessages[tId]) {
+                msgIds.forEach(k => {
+                    if (adminTruckMessages[tId][k]) adminTruckMessages[tId][k].read = true;
+                });
+                updateAdminBadges();
+            }
         }
 
-        // Initialize listeners as trucks become known
-        setInterval(() => {
+        // Initialize listeners only after Firebase auth succeeds
+        window._chatPollIntervalId = setInterval(() => {
+            if (!isFirebaseAuthConfirmed()) return;
             getAllTruckIdsForChat().forEach(id => ensureAdminTruckMessageListener(id));
         }, 15000);
 
         // Page lifecycle cleanup for listeners, animation frames, and route retry timers
         window.cleanupLiveTracking = function() {
             window._fleetSyncStopped = true;
+            if (window._firebaseAuthRetryTimer) {
+                clearTimeout(window._firebaseAuthRetryTimer);
+                window._firebaseAuthRetryTimer = null;
+            }
+            if (window._chatPollIntervalId) {
+                clearInterval(window._chatPollIntervalId);
+                window._chatPollIntervalId = null;
+            }
             if (window._fleetSyncTimer) {
                 clearTimeout(window._fleetSyncTimer);
                 window._fleetSyncTimer = null;
