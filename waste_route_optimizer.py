@@ -21,6 +21,7 @@ import time
 import datetime
 import uuid
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.exc import IntegrityError
 from flask_cors import CORS
 
 
@@ -342,6 +343,17 @@ class User(db.Model):
     last_login = db.Column(db.DateTime, nullable=True)
     created_at = db.Column(db.DateTime, server_default=db.func.now())
 
+    def set_password(self, password):
+        from werkzeug.security import generate_password_hash
+        self.password_hash = generate_password_hash(password)
+
+class Truck(db.Model):
+    __tablename__ = 'trucks'
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(64), nullable=False)
+    is_active = db.Column(db.Boolean, default=True, nullable=False)
+    created_at = db.Column(db.DateTime, server_default=db.func.now())
+
 class UserPermission(db.Model):
     __tablename__ = 'user_permissions'
     id = db.Column(db.Integer, primary_key=True)
@@ -424,7 +436,7 @@ class UrlCoordinateCache(db.Model):
 
 class Customer(db.Model):
     __tablename__ = 'customers'
-    id = db.Column(db.BigInteger, primary_key=True)
+    id = db.Column(db.BigInteger().with_variant(db.Integer, "sqlite"), primary_key=True)
     name = db.Column(db.String(255))
     phone = db.Column(db.String(50))
     address = db.Column(db.Text)
@@ -937,7 +949,11 @@ def build_fleet_telemetry_snapshot(now_ms=None):
     """Return latest verified telemetry & presence per active assigned truck from SQL."""
     ref_now = int(now_ms if now_ms is not None else time.time() * 1000)
     snapshot = {}
-    drivers = User.query.filter(User.role == 'DRIVER', User.truck_id != None).all()
+    drivers = User.query.filter(
+        User.role == 'DRIVER',
+        User.is_active == True,
+        User.truck_id != None
+    ).all()
     driver_by_id = {d.id: d for d in drivers}
 
     try:
@@ -958,6 +974,203 @@ def build_fleet_telemetry_snapshot(now_ms=None):
             snapshot[tid_str] = row
 
     return snapshot
+
+
+def _parse_optional_truck_id(raw_val):
+    """Parse optional truck_id into None (unassigned) or a positive integer ID."""
+    if raw_val is None or isinstance(raw_val, bool):
+        if isinstance(raw_val, bool):
+            raise ValueError('Truck ID must be a positive integer')
+        return None, False
+    s = str(raw_val).strip()
+    if s == '' or s.lower() in ('none', 'null', 'unassigned'):
+        return None, False
+    tid = int(s)
+    if tid <= 0:
+        raise ValueError('Truck ID must be a positive integer')
+    return tid, True
+
+
+def _find_conflicting_active_drivers(truck_id, exclude_driver_id=None):
+    """Return active DRIVER accounts currently holding truck_id (excluding exclude_driver_id)."""
+    q = User.query.filter(
+        User.role == 'DRIVER',
+        User.is_active == True,
+        User.truck_id == int(truck_id)
+    )
+    if exclude_driver_id is not None:
+        q = q.filter(User.id != int(exclude_driver_id))
+    return q.order_by(User.id.asc()).all()
+
+
+def detect_truck_assignment_conflicts():
+    """Inspect active driver-to-truck assignments and report duplicate truck_id holders without altering rows."""
+    drivers = User.query.filter(
+        User.role == 'DRIVER',
+        User.is_active == True,
+        User.truck_id.isnot(None)
+    ).order_by(User.truck_id.asc(), User.id.asc()).all()
+    grouped = {}
+    for d in drivers:
+        grouped.setdefault(int(d.truck_id), []).append(d)
+
+    conflicts = []
+    for tid, holders in sorted(grouped.items()):
+        if len(holders) > 1:
+            conflicts.append({
+                'truck_id': tid,
+                'drivers': [
+                    {
+                        'id': h.id,
+                        'name': h.name or h.username,
+                        'username': h.username,
+                        'assigned_template_id': getattr(h, 'assigned_template_id', None)
+                    }
+                    for h in holders
+                ]
+            })
+    return conflicts
+
+
+def _truck_conflict_error_response(truck_id, conflicts, prefix=None):
+    holder_names = ', '.join(f"{c.name or c.username} (#{c.id})" for c in conflicts)
+    msg = prefix or f"Truck {truck_id} is already assigned to {holder_names}. Release the existing assignment first."
+    return jsonify({
+        'success': False,
+        'error': msg,
+        'conflict': True,
+        'truck_id': int(truck_id),
+        'conflicting_drivers': [
+            {'id': c.id, 'name': c.name or c.username, 'username': c.username}
+            for c in conflicts
+        ]
+    }), 409
+
+
+def _ensure_driver_truck_unique_index():
+    """Install DB partial unique index for active driver truck assignments when no duplicates exist."""
+    from sqlalchemy import text
+    conflicts = detect_truck_assignment_conflicts()
+    if conflicts:
+        app.logger.warning(
+            "Duplicate active driver-to-truck assignments detected (%s); unique index deferred until Admin resolves conflicts.",
+            conflicts
+        )
+        return False, conflicts
+    try:
+        db.session.execute(text(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_active_driver_truck "
+            "ON users (truck_id) WHERE role = 'DRIVER' AND is_active = 1 AND truck_id IS NOT NULL;"
+        ))
+        db.session.commit()
+        return True, []
+    except Exception as idx_err:
+        db.session.rollback()
+        app.logger.warning(f"Could not create uq_users_active_driver_truck index: {idx_err}")
+        return False, conflicts
+
+
+def _ensure_truck_record(truck_id, name=None, commit=False):
+    """Ensure an active Truck record exists for truck_id without inventing unused trucks."""
+    tid = int(truck_id)
+    if tid <= 0:
+        return None
+    trk = db.session.get(Truck, tid)
+    if not trk:
+        trk = Truck(id=tid, name=(name or f"Truck {tid}"), is_active=True)
+        db.session.add(trk)
+    elif not trk.is_active:
+        trk.is_active = True
+        if name:
+            trk.name = name
+    if commit:
+        db.session.commit()
+    return trk
+
+
+def _get_fleet_trucks_payload():
+    """Return structured fleet trucks list, currently available trucks, and unresolved conflicts."""
+    active_drivers = User.query.filter(
+        User.role == 'DRIVER',
+        User.is_active == True,
+        User.truck_id.isnot(None)
+    ).order_by(User.truck_id.asc(), User.id.asc()).all()
+
+    holders_by_tid = {}
+    for d in active_drivers:
+        holders_by_tid.setdefault(int(d.truck_id), []).append(d)
+
+    truck_rows = Truck.query.filter_by(is_active=True).order_by(Truck.id.asc()).all()
+    truck_by_id = {int(t.id): t for t in truck_rows}
+    all_tids = sorted(set(truck_by_id.keys()) | set(holders_by_tid.keys()))
+
+    trucks_list = []
+    available_trucks = []
+    conflicts = []
+
+    for tid in all_tids:
+        t_row = truck_by_id.get(tid)
+        t_name = t_row.name if t_row else f"Truck {tid}"
+        holders = holders_by_tid.get(tid, [])
+        is_available = (len(holders) == 0)
+        has_conflict = (len(holders) > 1)
+        item = {
+            'id': tid,
+            'name': t_name,
+            'is_available': is_available,
+            'has_conflict': has_conflict,
+            'assigned_driver_id': holders[0].id if len(holders) == 1 else None,
+            'assigned_driver_name': (holders[0].name or holders[0].username) if len(holders) == 1 else None,
+            'assigned_drivers': [
+                {
+                    'id': h.id,
+                    'name': h.name or h.username,
+                    'username': h.username,
+                    'assigned_template_id': getattr(h, 'assigned_template_id', None)
+                }
+                for h in holders
+            ]
+        }
+        trucks_list.append(item)
+        if is_available:
+            available_trucks.append({'id': tid, 'name': t_name})
+        if has_conflict:
+            conflicts.append({'truck_id': tid, 'drivers': item['assigned_drivers']})
+
+    return trucks_list, available_trucks, conflicts
+
+
+def _clear_firebase_truck_stale_gps(truck_id, id_token=None, clear_driver_meta=False):
+    """Clear stale live GPS fields on Firebase /trucks/{truck_id} upon driver release or reassignment."""
+    if truck_id is None:
+        return
+    if app.config.get('TESTING') and not app.config.get('ENABLE_RTDB_SYNC_IN_TESTS', False):
+        return
+    try:
+        tok = id_token or get_firebase_token()
+        if not tok:
+            return
+        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        patch = {
+            "currentLat": None,
+            "currentLng": None,
+            "speed": 0,
+            "heading": 0,
+            "accuracy": None,
+            "gpsTimestamp": None,
+            "timestamp": None,
+            "locationUpdatedAt": None,
+            "lastUpdated": None,
+            "locationAvailable": False,
+            "status": "offline"
+        }
+        if clear_driver_meta:
+            patch["driverName"] = None
+            patch["driverId"] = None
+        requests.patch(f"{firebase_url}/trucks/{int(truck_id)}.json?{get_firebase_auth_param(tok)}", json=patch, timeout=4)
+    except Exception as fb_err:
+        app.logger.warning(f"Failed clearing stale GPS for truck {truck_id}: {fb_err}")
+
 
 
 with app.app_context():
@@ -1444,6 +1657,32 @@ with app.app_context():
     except Exception as seed_e:
         print("One-time template seed error:", seed_e)
         db.session.rollback()
+
+    # Sync real existing trucks from assigned drivers/routes into Fleet registry & enforce partial unique index
+    try:
+        real_tids = set()
+        for (tid,) in db.session.query(User.truck_id).filter(User.role == 'DRIVER', User.truck_id.isnot(None)).all():
+            if tid and int(tid) > 0:
+                real_tids.add(int(tid))
+        for (tid,) in db.session.query(Customer.truck_id).filter(Customer.truck_id.isnot(None)).all():
+            if tid and int(tid) > 0:
+                real_tids.add(int(tid))
+        ws_row = Metadata.query.filter_by(key='workspace_truck_ids').first()
+        if ws_row and ws_row.value:
+            try:
+                for x in json.loads(ws_row.value):
+                    if int(x) > 0:
+                        real_tids.add(int(x))
+            except Exception:
+                pass
+        for tid in sorted(real_tids):
+            _ensure_truck_record(tid, commit=False)
+        db.session.commit()
+    except Exception as trk_e:
+        db.session.rollback()
+        app.logger.warning(f"Startup truck registry backfill warning: {trk_e}")
+
+    _ensure_driver_truck_unique_index()
 
 import urllib.parse
 
@@ -2309,7 +2548,7 @@ def get_firebase_admin_app():
         _firebase_admin_diagnostic["app_initialized"] = True
         return _firebase_admin_app
         
-    is_prod = bool(os.environ.get('RENDER') or os.environ.get('DATABASE_URL') or os.environ.get('FLASK_ENV') == 'production' or os.environ.get('ENV') == 'production')
+    is_prod = bool(not app.config.get('TESTING') and (os.environ.get('RENDER') or os.environ.get('DATABASE_URL') or os.environ.get('FLASK_ENV') == 'production' or os.environ.get('ENV') == 'production'))
     raw_cred = os.environ.get('FIREBASE_SERVICE_ACCOUNT_JSON')
     _firebase_admin_diagnostic["stage"] = "checking_env_var"
     _firebase_admin_diagnostic["env_var_present"] = bool(raw_cred and raw_cred.strip())
@@ -4041,94 +4280,249 @@ def live_tracking():
 
 def ensure_driver_truck_assignments():
     """
-    Sanitizes driver truck assignments by resolving accidental duplicates ONLY among
-    currently assigned drivers.
-    CRITICAL INVARIANT: Deliberately unassigned or benched drivers (truck_id is None)
-    are NEVER automatically assigned a truck. Routine GET requests and page loads
-    must NEVER invoke this function.
-    Serialized with assignment_sync_lock.
+    Inspect active driver-to-truck assignments and report any duplicate truck_id holders.
+    CRITICAL INVARIANTS:
+    - Deliberately unassigned/benched drivers (truck_id is None) remain untouched.
+    - Existing driver records are NEVER arbitrarily overwritten or deleted to resolve conflicts.
+    - Returns list of unresolved conflicts for explicit Admin resolution.
     """
     with assignment_coordination_guard():
-        try:
-            drivers = User.query.filter_by(role='DRIVER').order_by(User.id.asc()).all()
-            if not drivers:
-                return
-                
-            used_truck_ids = set()
-            colliding_drivers = []
-            
-            # Collect only drivers with an active truck assignment
-            for d in drivers:
-                if d.truck_id is None:
-                    # Deliberately unassigned / benched driver: MUST REMAIN UNTOUCHED
-                    continue
-                if d.truck_id not in used_truck_ids:
-                    used_truck_ids.add(d.truck_id)
-                else:
-                    # Collision: two assigned drivers share the same truck_id
-                    colliding_drivers.append(d)
-                    
-            if not colliding_drivers:
-                return
-
-            # Resolve collisions only
-            next_id = 1
-            for d in colliding_drivers:
-                while next_id in used_truck_ids:
-                    next_id += 1
-                d.truck_id = next_id
-                d.assignment_revision = allocate_next_assignment_revision()
-                used_truck_ids.add(next_id)
-                
-            db.session.commit()
-            for d in colliding_drivers:
-                sync_ok, sync_err = set_driver_rtdb_assignment(d.id, d.truck_id, generation_id=d.generation_id, revision=d.assignment_revision)
-                if not sync_ok:
-                    record_pending_rtdb_assignment(d.id, d.truck_id, last_error=sync_err, commit=True, generation_id=d.generation_id, revision=d.assignment_revision)
-                else:
-                    clear_pending_rtdb_assignment(d.id, generation_id=d.generation_id, revision=d.assignment_revision)
-            
-            # Sync assigned names to Firebase
-            try:
-                import requests
-                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
-                id_token = get_firebase_token()
-                if id_token:
-                    for d in colliding_drivers:
-                        requests.patch(f"{firebase_url}/trucks/{d.truck_id}.json?{get_firebase_auth_param(id_token)}", json={
-                            "driverName": d.name or d.username,
-                            "driverId": d.id
-                        }, timeout=4)
-            except Exception as fb_e:
-                print("Firebase auto-sync truck error:", fb_e)
-        except Exception as e:
-            try:
-                db.session.rollback()
-            except Exception:
-                pass
-            print("ensure_driver_truck_assignments error:", e)
+        conflicts = detect_truck_assignment_conflicts()
+        if conflicts:
+            app.logger.warning(
+                "ensure_driver_truck_assignments detected conflicting truck assignments awaiting manual Admin resolution: %s",
+                conflicts
+            )
+        return conflicts
 
 @app.route('/api/drivers', methods=['GET'])
 @any_permission_required('drivers.view', 'trucks.view')
 def get_drivers():
     drivers = User.query.filter_by(role='DRIVER').order_by(User.truck_id.asc(), User.id.asc()).all()
+    trucks_list, available_trucks, conflicts = _get_fleet_trucks_payload()
+    conflicting_tids = {c['truck_id'] for c in conflicts}
     drivers_data = []
     for d in drivers:
         assigned_name = "No Route Assigned"
         if getattr(d, 'assigned_template_id', None):
             t = db.session.get(SavedTemplate, d.assigned_template_id)
-            if t: assigned_name = t.name
-            
+            if t:
+                assigned_name = t.name
+        is_act = bool(getattr(d, 'is_active', True))
         drivers_data.append({
             'id': d.id,
             'username': d.username,
             'name': d.name,
             'truck_id': d.truck_id,
+            'is_active': is_act,
+            'has_conflict': bool(is_act and d.truck_id is not None and int(d.truck_id) in conflicting_tids),
             'password_hash': 'redacted',
             'assigned_template_id': getattr(d, 'assigned_template_id', None),
             'assigned_template_name': assigned_name
         })
-    return jsonify({'drivers': drivers_data})
+    return jsonify({
+        'drivers': drivers_data,
+        'trucks': trucks_list,
+        'available_trucks': available_trucks,
+        'conflicts': conflicts
+    })
+
+@app.route('/api/trucks', methods=['GET', 'POST'])
+def manage_trucks():
+    caller = get_authenticated_identity()
+    if not caller or not getattr(caller, 'is_active', True) or caller.role != 'ADMIN':
+        return jsonify({'error': 'Unauthorized: Administrator privileges required'}), 401
+
+    if request.method == 'GET':
+        if not (user_has_permission(caller, 'trucks.view') or
+                user_has_permission(caller, 'drivers.view') or
+                user_has_permission(caller, 'routes.view')):
+            return jsonify({'error': 'Forbidden: Insufficient permissions'}), 403
+        trucks_list, available_trucks, conflicts = _get_fleet_trucks_payload()
+        return jsonify({
+            'success': True,
+            'trucks': trucks_list,
+            'available_trucks': available_trucks,
+            'conflicts': conflicts
+        })
+
+    if not user_has_permission(caller, 'trucks.create'):
+        return jsonify({'error': "Forbidden: You do not have permission 'trucks.create'"}), 403
+
+    data = request.get_json(silent=True) or {}
+    raw_tid = data.get('truck_id') if 'truck_id' in data else data.get('id')
+    custom_name = (data.get('name') or '').strip()
+
+    with assignment_coordination_guard():
+        if raw_tid is not None and str(raw_tid).strip() != '':
+            try:
+                tid = int(str(raw_tid).strip())
+                if tid <= 0:
+                    return jsonify({'error': 'Truck ID must be a positive integer'}), 400
+            except (ValueError, TypeError):
+                return jsonify({'error': 'Invalid truck ID'}), 400
+            existing = db.session.get(Truck, tid)
+            if existing and existing.is_active:
+                return jsonify({'error': f'Truck {tid} already exists in fleet'}), 409
+        else:
+            used = {t.id for t in Truck.query.filter_by(is_active=True).all()}
+            used.update(
+                int(u.truck_id) for u in User.query.filter(
+                    User.role == 'DRIVER', User.is_active == True, User.truck_id.isnot(None)
+                ).all()
+            )
+            tid = 1
+            while tid in used:
+                tid += 1
+
+        trk = db.session.get(Truck, tid)
+        if trk:
+            trk.is_active = True
+            trk.name = custom_name or trk.name or f"Truck {tid}"
+        else:
+            trk = Truck(id=tid, name=custom_name or f"Truck {tid}", is_active=True)
+            db.session.add(trk)
+        try:
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            return jsonify({'error': f'Failed to register truck: {e}'}), 500
+
+        trucks_list, available_trucks, conflicts = _get_fleet_trucks_payload()
+        return jsonify({
+            'success': True,
+            'truck': {'id': trk.id, 'name': trk.name},
+            'trucks': trucks_list,
+            'available_trucks': available_trucks,
+            'conflicts': conflicts
+        }), 201
+
+@app.route('/api/trucks/<int:truck_id>', methods=['DELETE'])
+@permission_required('trucks.delete')
+def delete_truck(truck_id):
+    with assignment_coordination_guard():
+        trk = db.session.get(Truck, int(truck_id))
+        if not trk or not trk.is_active:
+            return jsonify({'error': f'Truck {truck_id} not found'}), 404
+        holders = _find_conflicting_active_drivers(truck_id)
+        if holders:
+            return _truck_conflict_error_response(
+                truck_id,
+                holders,
+                prefix=f"Cannot delete Truck {truck_id} while assigned to {', '.join(h.name or h.username for h in holders)}. Release it first."
+            )
+        db.session.delete(trk)
+        try:
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            return jsonify({'error': f'Failed to delete truck: {e}'}), 500
+        trucks_list, available_trucks, conflicts = _get_fleet_trucks_payload()
+        return jsonify({
+            'success': True,
+            'trucks': trucks_list,
+            'available_trucks': available_trucks,
+            'conflicts': conflicts
+        })
+
+@app.route('/api/admin/resolve_truck_conflicts', methods=['POST'])
+@any_permission_required('drivers.assign_truck', 'drivers.edit', 'system.database_repair')
+def resolve_truck_conflicts():
+    """Explicit Admin conflict resolution: retain selected driver (or release all) without deleting accounts."""
+    caller = get_authenticated_identity()
+    data = request.get_json(silent=True) or {}
+    try:
+        tid = int(data.get('truck_id'))
+        if tid <= 0:
+            raise ValueError()
+    except Exception:
+        return jsonify({'error': 'Valid positive truck_id is required'}), 400
+
+    raw_keep_id = data.get('keep_driver_id')
+    keep_driver_id = None
+    if raw_keep_id is not None and str(raw_keep_id).strip() != '':
+        try:
+            keep_driver_id = int(raw_keep_id)
+        except Exception:
+            return jsonify({'error': 'Invalid keep_driver_id'}), 400
+
+    with assignment_coordination_guard():
+        holders = _find_conflicting_active_drivers(tid)
+        if len(holders) <= 1:
+            idx_ok, remaining = _ensure_driver_truck_unique_index()
+            return jsonify({
+                'success': True,
+                'message': f'Truck {tid} has no duplicate driver assignments.',
+                'unique_index_enforced': idx_ok,
+                'conflicts': remaining
+            })
+
+        holder_ids = {h.id for h in holders}
+        if keep_driver_id is not None and keep_driver_id not in holder_ids:
+            return jsonify({'error': 'keep_driver_id must be one of the drivers currently sharing this truck'}), 400
+
+        released = [h for h in holders if keep_driver_id is None or h.id != keep_driver_id]
+        rev_map = {}
+        for r in released:
+            if not r.generation_id:
+                r.generation_id = uuid.uuid4().hex
+            rev_map[r.id] = allocate_next_assignment_revision()
+            rev_ok, rev_err = set_driver_rtdb_assignment(r.id, None)
+            if not rev_ok:
+                return jsonify({'error': f'Failed to revoke live tracking for {r.name or r.username}: {rev_err}'}), 502
+
+        try:
+            _ensure_truck_record(tid, commit=False)
+            for r in released:
+                r.truck_id = None
+                r.assigned_template_id = None
+                r.assignment_revision = rev_map[r.id]
+                led = DriverLifecycleLedger.query.filter_by(generation_id=r.generation_id).first()
+                if led:
+                    led.last_revision = max(led.last_revision or 0, rev_map[r.id])
+                else:
+                    db.session.add(DriverLifecycleLedger(
+                        generation_id=r.generation_id, driver_id=r.id, is_active=True, last_revision=rev_map[r.id]
+                    ))
+                upsert_driver_live_state(r.id, truck_id=None, status='offline', clear_coords=True, commit=False)
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            return jsonify({'error': f'Database error resolving truck conflict: {e}'}), 500
+
+        _clear_firebase_truck_stale_gps(tid, clear_driver_meta=(keep_driver_id is None))
+        if keep_driver_id is not None:
+            keeper = db.session.get(User, keep_driver_id)
+            if keeper and not (app.config.get('TESTING') and not app.config.get('ENABLE_RTDB_SYNC_IN_TESTS', False)):
+                try:
+                    id_token = get_firebase_token()
+                    if id_token:
+                        requests.patch(
+                            f"https://wasteroutelive-default-rtdb.firebaseio.com/trucks/{tid}.json?{get_firebase_auth_param(id_token)}",
+                            json={"driverName": keeper.name or keeper.username, "driverId": keeper.id},
+                            timeout=4
+                        )
+                except Exception:
+                    pass
+
+        idx_ok, remaining = _ensure_driver_truck_unique_index()
+        try:
+            log_admin_action(
+                acting_user=caller,
+                action='RESOLVE_TRUCK_CONFLICT',
+                target_user=(db.session.get(User, keep_driver_id) if keep_driver_id else None),
+                details=f"Resolved Truck {tid} conflict: kept={keep_driver_id}, released={[r.id for r in released]}"
+            )
+        except Exception:
+            pass
+        trucks_list, available_trucks, conflicts = _get_fleet_trucks_payload()
+        return jsonify({
+            'success': True,
+            'unique_index_enforced': idx_ok,
+            'trucks': trucks_list,
+            'available_trucks': available_trucks,
+            'conflicts': conflicts
+        })
 
 @app.route('/upload', methods=['POST'])
 @permission_required('routes.generate_upload')
@@ -4310,7 +4704,10 @@ def upload():
             is_manually_corrected=c.get('is_manually_corrected', False)
         )
         db.session.add(new_cust)
-        
+
+    for _wt in workspace_trucks:
+        if _wt and int(_wt) > 0:
+            _ensure_truck_record(int(_wt), commit=False)
     db.session.commit()
 
     # INSERT TO FIREBASE
@@ -5006,21 +5403,32 @@ def api_admin_get_audit_logs():
 def admin_create_driver():
     with assignment_coordination_guard():
         data = request.get_json(silent=True) or {}
-        username = data.get('username')
-        password = data.get('password')
-        name = data.get('name')
+        username = (data.get('username') or '').strip()
+        password = data.get('password') or ''
+        name = (data.get('name') or '').strip()
         if not username or not password or not name:
             return jsonify({'error': 'Missing fields'}), 400
-        
+
         if User.query.filter_by(username=username).first():
             return jsonify({'error': 'Mobile number already exists'}), 400
-            
+
+        try:
+            selected_tid, has_explicit_tid = _parse_optional_truck_id(data.get('truck_id'))
+        except (ValueError, TypeError):
+            return jsonify({'error': 'Invalid truck ID'}), 400
+
+        if has_explicit_tid:
+            trk = db.session.get(Truck, selected_tid)
+            if not trk or not trk.is_active:
+                return jsonify({
+                    'success': False,
+                    'error': f'Truck {selected_tid} is not an active available fleet truck.'
+                }), 404
+            conflicts = _find_conflicting_active_drivers(selected_tid)
+            if conflicts:
+                return _truck_conflict_error_response(selected_tid, conflicts)
+
         from werkzeug.security import generate_password_hash
-        existing_truck_ids = set(u.truck_id for u in User.query.filter_by(role='DRIVER').all() if u.truck_id is not None)
-        next_truck_id = 1
-        while next_truck_id in existing_truck_ids:
-            next_truck_id += 1
-        
         op_id = uuid.uuid4().hex
         generation_id = uuid.uuid4().hex
         rev = allocate_next_assignment_revision()
@@ -5029,8 +5437,9 @@ def admin_create_driver():
                 username=username,
                 password_hash=generate_password_hash(password),
                 role='DRIVER',
-                truck_id=next_truck_id,
+                truck_id=selected_tid if has_explicit_tid else None,
                 name=name,
+                is_active=True,
                 generation_id=generation_id,
                 assignment_revision=rev
             )
@@ -5045,21 +5454,31 @@ def admin_create_driver():
             )
             db.session.add(led)
 
-            # Atomically stage durable intent in the SAME SQLite transaction
-            stage_ok, stage_err = record_pending_rtdb_assignment(
-                new_driver.id,
-                new_driver.truck_id,
-                commit=False,
-                op_id=op_id,
-                status='COMMITTED',
-                generation_id=generation_id,
-                revision=rev,
-                action='CREATE'
-            )
-            if not stage_ok:
-                raise Exception(f"Failed to stage outbox for new driver {new_driver.id}: {stage_err}")
+            if new_driver.truck_id is not None:
+                stage_ok, stage_err = record_pending_rtdb_assignment(
+                    new_driver.id,
+                    new_driver.truck_id,
+                    commit=False,
+                    op_id=op_id,
+                    status='COMMITTED',
+                    generation_id=generation_id,
+                    revision=rev,
+                    action='CREATE'
+                )
+                if not stage_ok:
+                    raise Exception(f"Failed to stage outbox for new driver {new_driver.id}: {stage_err}")
 
             db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            if has_explicit_tid:
+                return jsonify({
+                    'success': False,
+                    'error': f'Truck {selected_tid} is already assigned to another active driver.',
+                    'conflict': True,
+                    'truck_id': selected_tid
+                }), 409
+            return jsonify({'error': 'Mobile number or driver constraint conflict', 'success': False}), 409
         except Exception as sql_err:
             db.session.rollback()
             app.logger.error(f"Database error during driver creation for username {username}: {sql_err}")
@@ -5068,28 +5487,41 @@ def admin_create_driver():
                 'success': False
             }), 500
 
-        sync_ok, sync_err = set_driver_rtdb_assignment(new_driver.id, new_driver.truck_id)
-        if not sync_ok:
-            rec_ok, rec_err = record_pending_rtdb_assignment(
-                new_driver.id,
-                new_driver.truck_id,
-                last_error=sync_err,
-                commit=True,
-                op_id=op_id,
-                generation_id=generation_id,
-                revision=rev,
-                action='CREATE'
-            )
-            return jsonify({
-                'error': f'Driver created in database, but live tracking activation failed: {sync_err}. Access is temporarily suspended until synchronized.',
-                'success': False,
-                'pending_sync_recorded': rec_ok,
-                'truck_id': new_driver.truck_id
-            }), 502
-        else:
+        if new_driver.truck_id is not None:
+            sync_ok, sync_err = set_driver_rtdb_assignment(new_driver.id, new_driver.truck_id)
+            if not sync_ok:
+                rec_ok, rec_err = record_pending_rtdb_assignment(
+                    new_driver.id,
+                    new_driver.truck_id,
+                    last_error=sync_err,
+                    commit=True,
+                    op_id=op_id,
+                    generation_id=generation_id,
+                    revision=rev,
+                    action='CREATE'
+                )
+                return jsonify({
+                    'error': f'Driver created in database, but live tracking activation failed: {sync_err}. Access is temporarily suspended until synchronized.',
+                    'success': False,
+                    'pending_sync_recorded': rec_ok,
+                    'id': new_driver.id,
+                    'truck_id': new_driver.truck_id
+                }), 502
             complete_assignment_intent(op_id, driver_id=new_driver.id, generation_id=generation_id, revision=rev)
-        
-        return jsonify({'success': True, 'truck_id': new_driver.truck_id})
+            _clear_firebase_truck_stale_gps(new_driver.truck_id, clear_driver_meta=False)
+            if not (app.config.get('TESTING') and not app.config.get('ENABLE_RTDB_SYNC_IN_TESTS', False)):
+                try:
+                    id_token = get_firebase_token()
+                    if id_token:
+                        requests.patch(
+                            f"https://wasteroutelive-default-rtdb.firebaseio.com/trucks/{new_driver.truck_id}.json?{get_firebase_auth_param(id_token)}",
+                            json={"driverName": new_driver.name or new_driver.username, "driverId": new_driver.id},
+                            timeout=4
+                        )
+                except Exception:
+                    pass
+
+        return jsonify({'success': True, 'id': new_driver.id, 'truck_id': new_driver.truck_id})
 
 @app.route('/api/admin_set_driver_truck', methods=['POST'])
 @any_permission_required('drivers.assign_truck', 'drivers.edit', 'trucks.edit')
@@ -5098,41 +5530,30 @@ def admin_set_driver_truck():
         data = request.get_json(silent=True) or {}
         driver_id = data.get('driver_id')
         raw_truck_id = data.get('truck_id')
-        
-        driver = db.session.get(User, int(driver_id)) if driver_id else None
+
+        try:
+            driver = db.session.get(User, int(driver_id)) if driver_id else None
+        except (ValueError, TypeError):
+            driver = None
         if not driver or driver.role != 'DRIVER':
             return jsonify({'error': 'Driver not found'}), 404
-            
-        old_truck = driver.truck_id
-        tid = None
-        evicted_drivers = []
-        if raw_truck_id:
-            try:
-                tid = int(raw_truck_id)
-                evicted_drivers = User.query.filter(User.role == 'DRIVER', User.truck_id == tid, User.id != driver.id).all()
-            except:
-                return jsonify({'error': 'Invalid truck ID'}), 400
 
-        # Monotonic revision and generation allocation
-        ev_revs = {}
-        for ev in evicted_drivers:
-            if not ev.generation_id:
-                ev.generation_id = uuid.uuid4().hex
-            ev_revs[ev.id] = allocate_next_assignment_revision()
+        try:
+            tid, has_tid = _parse_optional_truck_id(raw_truck_id)
+        except (ValueError, TypeError):
+            return jsonify({'error': 'Invalid truck ID'}), 400
+
+        if has_tid:
+            conflicts = _find_conflicting_active_drivers(tid, exclude_driver_id=driver.id)
+            if conflicts:
+                return _truck_conflict_error_response(tid, conflicts)
+
+        old_truck = driver.truck_id
         if not driver.generation_id:
             driver.generation_id = uuid.uuid4().hex
         d_rev = allocate_next_assignment_revision()
 
-        # Track all affected drivers and their original truck IDs for rollback recovery
         affected_drivers = {}
-        for ev in evicted_drivers:
-            affected_drivers[str(ev.id)] = {
-                'old_truck': ev.truck_id,
-                'target_truck': None,
-                'action': 'REVOKE',
-                'generation_id': ev.generation_id,
-                'revision': ev_revs[ev.id]
-            }
         if old_truck != tid:
             affected_drivers[str(driver.id)] = {
                 'old_truck': old_truck,
@@ -5149,16 +5570,7 @@ def admin_set_driver_truck():
         if not stage_ok:
             return jsonify({'error': f'Failed to stage assignment intent: {stage_err}', 'success': False}), 500
 
-        # STEP 2: Pre-Revoke RTDB assignments for all affected drivers BEFORE touching SQLite business records
-        for ev in evicted_drivers:
-            ev_ok, ev_err = set_driver_rtdb_assignment(ev.id, None)
-            if not ev_ok:
-                update_assignment_intent_status(op_id, 'FAILED', last_error=ev_err)
-                return jsonify({
-                    'error': f'Failed to revoke live tracking for colliding driver {ev.id}: {ev_err}',
-                    'success': False
-                }), 502
-
+        # STEP 2: Pre-Revoke RTDB assignment for driver BEFORE touching SQLite business records
         if old_truck != tid:
             d_ok, d_err = set_driver_rtdb_assignment(driver.id, None)
             if not d_ok:
@@ -5172,15 +5584,10 @@ def admin_set_driver_truck():
 
         # STEP 3: Update SQLite business entities & commit
         try:
-            for ev in evicted_drivers:
-                ev.truck_id = None
-                ev.assignment_revision = ev_revs[ev.id]
-                ev_led = DriverLifecycleLedger.query.filter_by(generation_id=ev.generation_id).first()
-                if not ev_led:
-                    ev_led = DriverLifecycleLedger(generation_id=ev.generation_id, driver_id=ev.id, is_active=True, last_revision=ev_revs[ev.id])
-                    db.session.add(ev_led)
-                else:
-                    ev_led.last_revision = max(ev_led.last_revision or 0, ev_revs[ev.id])
+            if old_truck is not None and int(old_truck) > 0:
+                _ensure_truck_record(old_truck, commit=False)
+            if tid is not None:
+                _ensure_truck_record(tid, commit=False)
 
             driver.truck_id = tid
             driver.assignment_revision = d_rev
@@ -5191,20 +5598,23 @@ def admin_set_driver_truck():
             else:
                 d_led.last_revision = max(d_led.last_revision or 0, d_rev)
 
-            # Handle customer stop routing updates
+            # Handle customer stop routing updates safely
             if tid:
                 if old_truck and old_truck != tid:
-                    Customer.query.filter_by(truck_id=old_truck).update({'truck_id': tid})
+                    other_on_old = _find_conflicting_active_drivers(old_truck, exclude_driver_id=driver.id)
+                    if not other_on_old:
+                        Customer.query.filter_by(truck_id=old_truck).update({'truck_id': tid})
                 elif not old_truck and driver.assigned_template_id:
                     t = db.session.get(SavedTemplate, driver.assigned_template_id)
                     if t and t.customers_json:
-                        import json
+                        import json as _json
                         Customer.query.filter_by(truck_id=tid).delete()
                         db.session.flush()
-                        cust_list = json.loads(t.customers_json or '[]')
+                        cust_list = _json.loads(t.customers_json or '[]')
                         existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
                         max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
-                        if max_id < 0: max_id = 0
+                        if max_id < 0:
+                            max_id = 0
                         max_id_tracker = [max_id]
                         for c in cust_list:
                             raw_id = int(c['id'])
@@ -5220,11 +5630,27 @@ def admin_set_driver_truck():
                             )
                             db.session.add(new_cust)
             elif old_truck and not tid:
-                Customer.query.filter_by(truck_id=old_truck).delete()
+                other_on_old = _find_conflicting_active_drivers(old_truck, exclude_driver_id=driver.id)
+                if not other_on_old:
+                    Customer.query.filter_by(truck_id=old_truck).delete()
+                if driver.assigned_template_id:
+                    old_inst = db.session.get(SavedTemplate, driver.assigned_template_id)
+                    if old_inst and getattr(old_inst, 'is_assigned_instance', False):
+                        db.session.delete(old_inst)
+                    driver.assigned_template_id = None
 
-            # Advance intent status to COMMITTED in the SAME transaction
             update_assignment_intent_status(op_id, 'COMMITTED', commit=False)
             db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            if old_truck != tid:
+                set_driver_rtdb_assignment(driver.id, old_truck)
+            return jsonify({
+                'success': False,
+                'error': f'Truck {tid} is already assigned to another active driver.',
+                'conflict': True,
+                'truck_id': tid
+            }), 409
         except Exception as sql_err:
             db.session.rollback()
             restore_errors = []
@@ -5252,8 +5678,11 @@ def admin_set_driver_truck():
 
         try:
             recompute_route_metrics()
-        except:
+        except Exception:
             pass
+
+        # If clearing an earlier duplicate freed the last conflict, enforce DB unique index immediately
+        _ensure_driver_truck_unique_index()
 
         # STEP 4: Grant New RTDB Assignment
         if tid is not None:
@@ -5263,8 +5692,6 @@ def admin_set_driver_truck():
                     driver.id, tid, last_error=grant_err, commit=True, op_id=op_id,
                     generation_id=driver.generation_id, revision=d_rev, action='GRANT'
                 )
-                for ev in evicted_drivers:
-                    complete_assignment_intent(op_id, driver_id=ev.id, generation_id=ev.generation_id, revision=ev_revs[ev.id], commit=True)
                 return jsonify({
                     'error': f'Database updated, but live tracking activation failed: {grant_err}. Access is temporarily suspended until synchronized.',
                     'success': False,
@@ -5276,23 +5703,26 @@ def admin_set_driver_truck():
         else:
             complete_assignment_intent(op_id, commit=True)
 
-        # Legacy Firebase sync
+        # Legacy Firebase sync & stale GPS cleanup
         try:
-            import requests
             firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
             id_token = get_firebase_token()
             if id_token:
                 if old_truck and old_truck != driver.truck_id:
-                    requests.patch(f"{firebase_url}/trucks/{old_truck}.json?{get_firebase_auth_param(id_token)}", json={"driverName": None, "driverId": None}, timeout=4)
-                    requests.delete(f"{firebase_url}/routes/route_{old_truck}.json?{get_firebase_auth_param(id_token)}", timeout=4)
+                    other_on_old = _find_conflicting_active_drivers(old_truck, exclude_driver_id=driver.id)
+                    if not other_on_old:
+                        _clear_firebase_truck_stale_gps(old_truck, id_token=id_token, clear_driver_meta=True)
+                        requests.delete(f"{firebase_url}/routes/route_{old_truck}.json?{get_firebase_auth_param(id_token)}", timeout=4)
                 if driver.truck_id:
+                    if old_truck != driver.truck_id:
+                        _clear_firebase_truck_stale_gps(driver.truck_id, id_token=id_token, clear_driver_meta=False)
                     requests.patch(f"{firebase_url}/trucks/{driver.truck_id}.json?{get_firebase_auth_param(id_token)}", json={
                         "driverName": driver.name or driver.username,
                         "driverId": driver.id
                     }, timeout=4)
                     new_custs = Customer.query.filter_by(truck_id=driver.truck_id).all()
                     if new_custs:
-                        route_key = f"route_{driver.truck_id}"
+                        r_key = f"route_{driver.truck_id}"
                         stops_payload = {}
                         for c in new_custs:
                             stops_payload[str(c.id)] = {
@@ -5307,13 +5737,11 @@ def admin_set_driver_truck():
                                 "deliver_bag": bool(getattr(c, 'deliver_bag', False)),
                                 "customer_status": getattr(c, 'customer_status', 'ACTIVE')
                             }
-                        requests.put(f"{firebase_url}/routes/{route_key}.json?{get_firebase_auth_param(id_token)}", json={"stops": stops_payload}, timeout=4)
+                        requests.put(f"{firebase_url}/routes/{r_key}.json?{get_firebase_auth_param(id_token)}", json={"stops": stops_payload}, timeout=4)
         except Exception as e:
             app.logger.warning(f"Legacy route sync warning: {e}")
 
         try:
-            for ev in evicted_drivers:
-                upsert_driver_live_state(ev.id, truck_id=None, status='offline', clear_coords=True, commit=False)
             upsert_driver_live_state(driver.id, truck_id=driver.truck_id, status='offline', clear_coords=True, commit=True)
         except Exception:
             pass
@@ -5428,6 +5856,10 @@ def admin_delete_driver(driver_id):
 
         # STEP 4: Completion
         complete_assignment_intent(op_id, driver_id=driver_id, generation_id=driver.generation_id, revision=rev, commit=True)
+        if orig_truck_id is not None:
+            _ensure_truck_record(orig_truck_id, commit=True)
+            _clear_firebase_truck_stale_gps(orig_truck_id, clear_driver_meta=True)
+        _ensure_driver_truck_unique_index()
         return jsonify({'success': True})
 
 @app.route('/api/admin_sync_driver_assignments', methods=['POST'])
@@ -5539,28 +5971,16 @@ def assign_driver():
                     return jsonify({'error': 'Unassigned route stops not found'}), 404
 
             old_truck_id = driver.truck_id
-            evicted = User.query.filter(User.role == 'DRIVER', User.truck_id == truck_id, User.id != driver.id).all()
+            conflicts = _find_conflicting_active_drivers(truck_id, exclude_driver_id=driver.id)
+            if conflicts:
+                return _truck_conflict_error_response(truck_id, conflicts)
 
             # Monotonic revision and generation allocation
-            ev_revs = {}
-            for ev in evicted:
-                if not ev.generation_id:
-                    ev.generation_id = uuid.uuid4().hex
-                ev_revs[ev.id] = allocate_next_assignment_revision()
             if not driver.generation_id:
                 driver.generation_id = uuid.uuid4().hex
             d_rev = allocate_next_assignment_revision()
 
-            # Track all affected drivers and their original truck IDs for rollback recovery
             affected_drivers = {}
-            for ev in evicted:
-                affected_drivers[str(ev.id)] = {
-                    'old_truck': ev.truck_id,
-                    'target_truck': None,
-                    'action': 'REVOKE',
-                    'generation_id': ev.generation_id,
-                    'revision': ev_revs[ev.id]
-                }
             if old_truck_id and old_truck_id != truck_id:
                 affected_drivers[str(driver.id)] = {
                     'old_truck': old_truck_id,
@@ -5594,12 +6014,6 @@ def assign_driver():
                 return jsonify({'success': False, 'error': f"Failed to stage assignment intent: {stage_err}"}), 500
 
             # STEP 2: Pre-revocation in RTDB
-            for ev in evicted:
-                ev_ok, ev_err = set_driver_rtdb_assignment(ev.id, None)
-                if not ev_ok:
-                    update_assignment_intent_status(op_id, 'FAILED', last_error=ev_err)
-                    return jsonify({'success': False, 'error': f"Failed to pre-revoke evicted driver {ev.id}: {ev_err}"}), 502
-
             if old_truck_id and old_truck_id != truck_id:
                 old_ok, old_err = set_driver_rtdb_assignment(driver.id, None)
                 if not old_ok:
@@ -5609,17 +6023,7 @@ def assign_driver():
             update_assignment_intent_status(op_id, 'REVOKED', commit=False)
 
             # STEP 3: SQLite modifications & commit
-            for ev in evicted:
-                ev.truck_id = None
-                ev.assigned_template_id = None
-                ev.assignment_revision = ev_revs[ev.id]
-                ev_led = DriverLifecycleLedger.query.filter_by(generation_id=ev.generation_id).first()
-                if not ev_led:
-                    ev_led = DriverLifecycleLedger(generation_id=ev.generation_id, driver_id=ev.id, is_active=True, last_revision=ev_revs[ev.id])
-                    db.session.add(ev_led)
-                else:
-                    ev_led.last_revision = max(ev_led.last_revision or 0, ev_revs[ev.id])
-
+            _ensure_truck_record(truck_id, commit=False)
             driver.truck_id = truck_id
             driver.assignment_revision = d_rev
             d_led = DriverLifecycleLedger.query.filter_by(generation_id=driver.generation_id).first()
@@ -5629,6 +6033,9 @@ def assign_driver():
             else:
                 d_led.last_revision = max(d_led.last_revision or 0, d_rev)
                 d_led.is_active = True
+
+            if old_truck_id != truck_id:
+                upsert_driver_live_state(driver.id, truck_id=truck_id, status='offline', clear_coords=True, commit=False)
 
             # Bind unassigned stops to the driver's actual truck preserving exact stop_number order
             if is_unassigned_route_op and unassigned_to_bind:
@@ -5735,6 +6142,16 @@ def assign_driver():
             update_assignment_intent_status(op_id, 'COMMITTED', commit=False)
             try:
                 db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+                if old_truck_id != truck_id:
+                    set_driver_rtdb_assignment(driver.id, old_truck_id)
+                return jsonify({
+                    'success': False,
+                    'error': f'Truck {truck_id} is already assigned to another active driver.',
+                    'conflict': True,
+                    'truck_id': truck_id
+                }), 409
             except Exception as e:
                 db.session.rollback()
                 restore_errors = []
@@ -5767,8 +6184,6 @@ def assign_driver():
                     driver.id, truck_id, last_error=grant_err, commit=True, op_id=op_id,
                     generation_id=driver.generation_id, revision=d_rev, action='GRANT'
                 )
-                for ev in evicted:
-                    complete_assignment_intent(op_id, driver_id=ev.id, generation_id=ev.generation_id, revision=ev_revs[ev.id], commit=True)
                 return jsonify({
                     'success': False,
                     'error': f"Driver assignment committed to database, but Firebase RTDB sync failed: {grant_err}",
@@ -5776,6 +6191,11 @@ def assign_driver():
                 }), 502
             else:
                 complete_assignment_intent(op_id, commit=True)
+
+            if old_truck_id and old_truck_id != truck_id:
+                _clear_firebase_truck_stale_gps(old_truck_id, clear_driver_meta=True)
+            if old_truck_id != truck_id:
+                _clear_firebase_truck_stale_gps(truck_id, clear_driver_meta=False)
     else:
         customers_on_truck = Customer.query.filter_by(truck_id=truck_id).all()
         _apply_confirmations_and_bags(customers_on_truck)
@@ -5874,8 +6294,8 @@ def driver_view():
     return resp
 
 def build_live_drivers_summary():
-    """Return driver roster and route template assignments in 2 indexed queries (zero N+1 lookups)."""
-    drivers = User.query.filter_by(role='DRIVER').all()
+    """Return active driver roster and route template assignments in 2 indexed queries (zero N+1 lookups)."""
+    drivers = User.query.filter_by(role='DRIVER', is_active=True).order_by(User.truck_id.asc(), User.id.asc()).all()
     tmpl_ids = {d.assigned_template_id for d in drivers if getattr(d, 'assigned_template_id', None)}
     tmpl_names = {}
     if tmpl_ids:
@@ -7362,34 +7782,23 @@ def assign_route():
     if requested_truck_id:
         try:
             truck_id_int = int(requested_truck_id)
+            if truck_id_int <= 0:
+                return jsonify({'error': 'Invalid truck_id'}), 400
         except (ValueError, TypeError):
             return jsonify({'error': 'Invalid truck_id'}), 400
 
         if driver.truck_id != truck_id_int:
             with assignment_coordination_guard():
                 old_truck_id = driver.truck_id
-                colliding = User.query.filter(User.role == 'DRIVER', User.truck_id == truck_id_int, User.id != driver.id).all()
+                conflicts = _find_conflicting_active_drivers(truck_id_int, exclude_driver_id=driver.id)
+                if conflicts:
+                    return _truck_conflict_error_response(truck_id_int, conflicts)
 
-                # Monotonic revision and generation allocation
-                c_revs = {}
-                for c in colliding:
-                    if not c.generation_id:
-                        c.generation_id = uuid.uuid4().hex
-                    c_revs[c.id] = allocate_next_assignment_revision()
                 if not driver.generation_id:
                     driver.generation_id = uuid.uuid4().hex
                 d_rev = allocate_next_assignment_revision()
 
-                # Track all affected drivers and their original truck IDs for rollback recovery
                 affected_drivers = {}
-                for c in colliding:
-                    affected_drivers[str(c.id)] = {
-                        'old_truck': c.truck_id,
-                        'target_truck': None,
-                        'action': 'REVOKE',
-                        'generation_id': c.generation_id,
-                        'revision': c_revs[c.id]
-                    }
                 if old_truck_id and old_truck_id != truck_id_int:
                     affected_drivers[str(driver.id)] = {
                         'old_truck': old_truck_id,
@@ -7415,12 +7824,6 @@ def assign_route():
                     return jsonify({'success': False, 'error': f"Failed to stage assignment intent: {stage_err}"}), 500
 
                 # STEP 2: Pre-revocation in RTDB
-                for c in colliding:
-                    c_ok, c_err = set_driver_rtdb_assignment(c.id, None)
-                    if not c_ok:
-                        update_assignment_intent_status(op_id, 'FAILED', last_error=c_err)
-                        return jsonify({'success': False, 'error': f"Failed to pre-revoke colliding driver {c.id}: {c_err}"}), 502
-
                 if old_truck_id and old_truck_id != truck_id_int:
                     old_ok, old_err = set_driver_rtdb_assignment(driver.id, None)
                     if not old_ok:
@@ -7430,17 +7833,7 @@ def assign_route():
                 update_assignment_intent_status(op_id, 'REVOKED', commit=False)
 
                 # STEP 3: SQLite modification & commit
-                for c in colliding:
-                    c.truck_id = None
-                    c.assigned_template_id = None
-                    c.assignment_revision = c_revs[c.id]
-                    c_led = DriverLifecycleLedger.query.filter_by(generation_id=c.generation_id).first()
-                    if not c_led:
-                        c_led = DriverLifecycleLedger(generation_id=c.generation_id, driver_id=c.id, is_active=True, last_revision=c_revs[c.id])
-                        db.session.add(c_led)
-                    else:
-                        c_led.last_revision = max(c_led.last_revision or 0, c_revs[c.id])
-
+                _ensure_truck_record(truck_id_int, commit=False)
                 driver.truck_id = truck_id_int
                 driver.assignment_revision = d_rev
                 d_led = DriverLifecycleLedger.query.filter_by(generation_id=driver.generation_id).first()
@@ -7451,9 +7844,21 @@ def assign_route():
                     d_led.last_revision = max(d_led.last_revision or 0, d_rev)
                     d_led.is_active = True
 
+                upsert_driver_live_state(driver.id, truck_id=truck_id_int, status='offline', clear_coords=True, commit=False)
+
                 update_assignment_intent_status(op_id, 'COMMITTED', commit=False)
                 try:
                     db.session.commit()
+                except IntegrityError:
+                    db.session.rollback()
+                    if old_truck_id != truck_id_int:
+                        set_driver_rtdb_assignment(driver.id, old_truck_id)
+                    return jsonify({
+                        'success': False,
+                        'error': f'Truck {truck_id_int} is already assigned to another active driver.',
+                        'conflict': True,
+                        'truck_id': truck_id_int
+                    }), 409
                 except Exception as e:
                     db.session.rollback()
                     restore_errors = []
@@ -7486,8 +7891,6 @@ def assign_route():
                         driver.id, truck_id_int, last_error=grant_err, commit=True, op_id=op_id,
                         generation_id=driver.generation_id, revision=d_rev, action='GRANT'
                     )
-                    for c in colliding:
-                        complete_assignment_intent(op_id, driver_id=c.id, generation_id=c.generation_id, revision=c_revs[c.id], commit=True)
                     return jsonify({
                         'success': False,
                         'error': f"Driver assignment committed to database, but Firebase RTDB sync failed: {grant_err}",
@@ -7495,6 +7898,10 @@ def assign_route():
                     }), 502
                 else:
                     complete_assignment_intent(op_id, commit=True)
+
+                if old_truck_id and old_truck_id != truck_id_int:
+                    _clear_firebase_truck_stale_gps(old_truck_id, clear_driver_meta=True)
+                _clear_firebase_truck_stale_gps(truck_id_int, clear_driver_meta=False)
     elif not driver.truck_id:
         return jsonify({'error': 'Driver is unassigned. Please specify a truck_id to assign a route.'}), 400
         

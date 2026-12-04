@@ -40,9 +40,14 @@ class TestBackend500AuditRepairs(unittest.TestCase):
                 db.session.add(cls.driver_user)
                 db.session.commit()
             cls.driver_token = generate_auth_token(cls.driver_user)
+            db.session.refresh(cls.admin_user)
+            cls.admin_id = cls.admin_user.id
+            cls.admin_auth = getattr(cls.admin_user, 'auth_version', 1)
 
     def setUp(self):
-        login_user(self.client, self.admin_user)
+        with self.client.session_transaction() as sess:
+            sess['user_id'] = self.admin_id
+            sess['auth_version'] = self.admin_auth
 
     # 1. Test Request JSON Parsing Safety (No 415/500 on missing Content-Type or empty body)
     def test_repair_database_without_content_type(self):

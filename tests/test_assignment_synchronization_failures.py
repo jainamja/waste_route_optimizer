@@ -7,7 +7,7 @@ from werkzeug.security import generate_password_hash
 
 import waste_route_optimizer as w
 from waste_route_optimizer import (
-    app, db, User, Customer, SavedTemplate, Metadata, AssignmentOutbox,
+    app, db, User, Truck, Customer, SavedTemplate, Metadata, AssignmentOutbox,
     AssignmentGlobalSequence, DriverLifecycleLedger,
     generate_auth_token, verify_auth_token,
     set_driver_rtdb_assignment,
@@ -267,10 +267,19 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
 
         mock_rtdb.side_effect = side_effect
 
-        res = self.client.post(
+        # Occupied truck 102 cannot be overwritten (must return 409 Conflict)
+        conflict_res = self.client.post(
             '/api/admin_set_driver_truck',
             headers=self.headers,
             json={'driver_id': self.driver1_id, 'truck_id': 102}
+        )
+        self.assertEqual(conflict_res.status_code, 409)
+
+        # Releasing driver 2 fails closed with 502 when RTDB revocation fails
+        res = self.client.post(
+            '/api/admin_set_driver_truck',
+            headers=self.headers,
+            json={'driver_id': self.driver2_id, 'truck_id': None}
         )
         self.assertEqual(res.status_code, 502)
 
@@ -567,10 +576,10 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 200)
 
-        # The new driver receives an allocated truck_id
+        # New driver created without selecting a truck starts Unassigned (no fake truck generated)
         new_d = User.query.filter_by(username='sync_test_new_d').first()
         self.assertIsNotNone(new_d)
-        self.assertIsNotNone(new_d.truck_id)
+        self.assertIsNone(new_d.truck_id)
 
         # Benched/unassigned driver must REMAIN unassigned
         du_after = db.session.get(User, self.unassigned_id)
@@ -708,6 +717,11 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
     @patch('waste_route_optimizer.set_driver_rtdb_assignment')
     def test_concurrent_admin_create_driver_allocates_unique_trucks(self, mock_rtdb):
         mock_rtdb.return_value = (True, "OK")
+        for tid in (701, 702):
+            if not db.session.get(Truck, tid):
+                db.session.add(Truck(id=tid, name=f'Truck {tid}', is_active=True))
+        db.session.commit()
+
         results = []
         errors = []
 
@@ -721,7 +735,8 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
                         json={
                             'username': f'sync_test_tmp_concur_{idx}',
                             'password': 'PassWord@123',
-                            'name': f'Concurrent Driver {idx}'
+                            'name': f'Concurrent Driver {idx}',
+                            'truck_id': 700 + idx
                         }
                     )
                     results.append((idx, res.status_code, res.get_json()))
@@ -778,6 +793,9 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
     @patch('waste_route_optimizer.set_driver_rtdb_assignment')
     def test_admin_create_driver_rtdb_failure_fails_closed(self, mock_rtdb):
         mock_rtdb.return_value = (False, "Firebase RTDB timeout during driver create")
+        if not db.session.get(Truck, 703):
+            db.session.add(Truck(id=703, name='Truck 703', is_active=True))
+            db.session.commit()
 
         res = self.client.post(
             '/api/admin_create_driver',
@@ -785,7 +803,8 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
             json={
                 'username': 'sync_test_tmp_rtdb_fail',
                 'password': 'PassWord@123',
-                'name': 'RTDB Fail Driver'
+                'name': 'RTDB Fail Driver',
+                'truck_id': 703
             }
         )
         self.assertEqual(res.status_code, 502)
@@ -1020,25 +1039,23 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
             return orig_commit(db.session, *args, **kwargs)
         mock_commit.side_effect = fail_first
 
+        # Transfer driver1 to unoccupied truck 105; simulated commit error must roll back & restore 101
         res = self.client.post(
             '/api/admin_set_driver_truck',
             headers=self.headers,
-            json={'driver_id': self.driver1_id, 'truck_id': 102}
+            json={'driver_id': self.driver1_id, 'truck_id': 105}
         )
         self.assertEqual(res.status_code, 500)
         data = res.get_json()
         self.assertFalse(data.get('success', True))
 
-        # Check both drivers have original assignments in SQLite
         d1 = db.session.get(User, self.driver1_id)
         d2 = db.session.get(User, self.driver2_id)
         self.assertEqual(d1.truck_id, 101)
         self.assertEqual(d2.truck_id, 102)
 
-        # Check restoration was invoked for both drivers (calls 3 and 4)
-        restored_calls = [(c[0][0], c[0][1]) for c in mock_rtdb.call_args_list[2:]]
+        restored_calls = [(c[0][0], c[0][1]) for c in mock_rtdb.call_args_list]
         self.assertIn((self.driver1_id, 101), restored_calls)
-        self.assertIn((self.driver2_id, 102), restored_calls)
 
     # -------------------------------------------------------------------------
     # TEST 41: Pre-revocation Rollback Partial Failure Queues Outbox
@@ -1047,8 +1064,8 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
     @patch.object(db.session, 'commit')
     def test_admin_set_driver_truck_partial_restore_failure_queues_outbox(self, mock_commit, mock_rtdb):
         def mock_side_effect(did, tid, **kwargs):
-            if did == self.driver2_id and tid == 102:
-                return (False, "Firebase timeout restoring driver 2")
+            if did == self.driver1_id and tid == 101:
+                return (False, "Firebase timeout restoring driver 1")
             return (True, "OK")
 
         mock_rtdb.side_effect = mock_side_effect
@@ -1064,17 +1081,16 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
         res = self.client.post(
             '/api/admin_set_driver_truck',
             headers=self.headers,
-            json={'driver_id': self.driver1_id, 'truck_id': 102}
+            json={'driver_id': self.driver1_id, 'truck_id': 105}
         )
         self.assertEqual(res.status_code, 500)
         data = res.get_json()
         self.assertFalse(data.get('success', True))
         self.assertTrue(data.get('pending_sync_recorded', False))
 
-        # Driver 2 must have durable outbox record queued
-        outbox_d2 = AssignmentOutbox.query.filter_by(driver_id=self.driver2_id).first()
-        self.assertIsNotNone(outbox_d2)
-        self.assertEqual(outbox_d2.target_truck, 102)
+        outbox_d1 = AssignmentOutbox.query.filter_by(driver_id=self.driver1_id).first()
+        self.assertIsNotNone(outbox_d1)
+        self.assertEqual(outbox_d1.target_truck, 101)
 
     # -------------------------------------------------------------------------
     # TEST 42: Duplicate Reconciliation Runs Idempotently
@@ -1121,6 +1137,9 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
         # Call 1 (staging inside commit): succeeds (True, "OK").
         # Call 2 (after RTDB failure update): returns failure (False, "Metadata disk error").
         mock_record.side_effect = [(True, "OK"), (False, "Metadata disk error")]
+        if not db.session.get(Truck, 704):
+            db.session.add(Truck(id=704, name='Truck 704', is_active=True))
+            db.session.commit()
 
         res = self.client.post(
             '/api/admin_create_driver',
@@ -1128,7 +1147,8 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
             json={
                 'username': 'sync_test_tmp_outbox_fail',
                 'password': 'PassWord@123',
-                'name': 'Outbox Fail Driver'
+                'name': 'Outbox Fail Driver',
+                'truck_id': 704
             }
         )
         self.assertEqual(res.status_code, 502)
@@ -1639,35 +1659,47 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
         res1 = self.client.post('/api/admin_set_driver_truck', headers=self.headers, json={'driver_id': self.driver1_id, 'truck_id': 500})
         self.assertEqual(res1.status_code, 200)
 
+        # Attempting to assign occupied truck 500 to driver2 MUST be rejected (409)
         res2 = self.client.post('/api/admin_set_driver_truck', headers=self.headers, json={'driver_id': self.driver2_id, 'truck_id': 500})
-        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.status_code, 409)
 
         d1 = db.session.get(User, self.driver1_id)
         d2 = db.session.get(User, self.driver2_id)
-        self.assertIsNone(d1.truck_id)
-        self.assertEqual(d2.truck_id, 500)
+        self.assertEqual(d1.truck_id, 500)
+        self.assertEqual(d2.truck_id, 102)
 
     # -------------------------------------------------------------------------
-    # TEST 64: Concurrent Driver Creation Allocates Unique Trucks
+    # TEST 64: Driver Creation Leaves Drivers Unassigned Without Explicit Truck; Explicit Duplicate Rejected
     # -------------------------------------------------------------------------
     @patch('waste_route_optimizer.set_driver_rtdb_assignment')
     def test_concurrent_driver_creation_allocates_unique_trucks(self, mock_rtdb):
         mock_rtdb.return_value = (True, "OK")
+        if not db.session.get(Truck, 705):
+            db.session.add(Truck(id=705, name='Truck 705', is_active=True))
+            db.session.commit()
+
         res1 = self.client.post(
             '/api/admin_create_driver',
             headers=self.headers,
-            json={'username': 'sync_test_tmp_uniq_1', 'password': 'Password@1', 'name': 'Unique Driver 1'}
+            json={'username': 'sync_test_tmp_uniq_1', 'password': 'Password@1', 'name': 'Unique Driver 1', 'truck_id': 705}
         )
+        # Second driver trying to use already-occupied truck 705 is rejected (409)
+        res_dup = self.client.post(
+            '/api/admin_create_driver',
+            headers=self.headers,
+            json={'username': 'sync_test_tmp_uniq_dup', 'password': 'Password@1', 'name': 'Dup Driver', 'truck_id': 705}
+        )
+        # Creating second driver without available truck creates it as Unassigned (None)
         res2 = self.client.post(
             '/api/admin_create_driver',
             headers=self.headers,
             json={'username': 'sync_test_tmp_uniq_2', 'password': 'Password@2', 'name': 'Unique Driver 2'}
         )
         self.assertEqual(res1.status_code, 200)
+        self.assertEqual(res_dup.status_code, 409)
         self.assertEqual(res2.status_code, 200)
-        t1 = res1.get_json()['truck_id']
-        t2 = res2.get_json()['truck_id']
-        self.assertNotEqual(t1, t2)
+        self.assertEqual(res1.get_json()['truck_id'], 705)
+        self.assertIsNone(res2.get_json()['truck_id'])
 
     # -------------------------------------------------------------------------
     # TEST 65: Driver Deletion While Older Assignment Operation Remains Pending
@@ -2102,33 +2134,35 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
 
     def test_multi_driver_displacement_compensation_tracking(self):
         """
-        Verifies that when reassigning a truck displaces an existing driver,
-        and the grant phase fails, compensation tracking preserves the evicted driver's intent.
+        Verifies that assigning driver1 to an already-occupied truck 102 is rejected with 409 Conflict,
+        and transferring driver1 to unoccupied truck 105 when Grant fails preserves durable PENDING outbox.
         """
-        # Driver 1 on 101, Driver 2 on 102
-        # Assign Driver 1 to 102 (evicting Driver 2)
-        # Mock RTDB: Pre-revocations succeed, but Grant fails
         with patch('waste_route_optimizer.set_driver_rtdb_assignment') as mock_rtdb:
+            conflict_res = self.client.post(
+                '/api/admin_set_driver_truck',
+                headers=self.headers,
+                json={'driver_id': self.driver1_id, 'truck_id': 102}
+            )
+            self.assertEqual(conflict_res.status_code, 409)
+
             mock_rtdb.side_effect = [
-                (True, "OK"), # Revoke evicted driver 2
                 (True, "OK"), # Revoke driver 1
-                (False, "Simulated network failure on final grant") # Grant driver 1
+                (False, "Simulated network failure on final grant") # Grant driver 1 on truck 105
             ]
 
             res = self.client.post(
                 '/api/admin_set_driver_truck',
                 headers=self.headers,
-                json={'driver_id': self.driver1_id, 'truck_id': 102}
+                json={'driver_id': self.driver1_id, 'truck_id': 105}
             )
             self.assertEqual(res.status_code, 502)
             data = res.get_json()
             self.assertFalse(data.get('success', True))
             self.assertTrue(data.get('pending_sync_recorded', False))
 
-            # Driver 1 outbox record staged with status PENDING for reconciliation
             outbox_d1 = AssignmentOutbox.query.filter_by(driver_id=self.driver1_id).first()
             self.assertIsNotNone(outbox_d1)
-            self.assertEqual(outbox_d1.target_truck, 102)
+            self.assertEqual(outbox_d1.target_truck, 105)
 
 if __name__ == '__main__':
     unittest.main()

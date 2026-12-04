@@ -1621,7 +1621,7 @@
                 data.drivers.forEach(function(d) {
                     let opt = document.createElement('option');
                     opt.value = d.id;
-                    let truckTag = (d.truck_id != null) ? ` (Truck ${d.truck_id})` : '';
+                    let truckTag = (d.truck_id != null) ? ` (Truck ${d.truck_id})` : ' (Unassigned)';
                     opt.text = (d.name || d.username) + truckTag;
                     if (hasTruck && String(d.truck_id) === String(truckId)) opt.selected = true;
                     select.appendChild(opt);
@@ -2308,7 +2308,7 @@
                 let res = await fetch('/api/admin_create_driver', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({username: phone, password: pass})
+                    body: JSON.stringify({username: phone, password: pass, name: phone, truck_id: null})
                 });
                 let data = await res.json();
                 if(data.success) {

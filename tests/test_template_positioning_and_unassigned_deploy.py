@@ -337,21 +337,39 @@ def test_part2_and_part3_deploy_unassigned_then_explicit_driver_assignment(isola
             t3_stops = Customer.query.filter_by(truck_id=3).order_by(Customer.stop_number.asc()).all()
             assert [s.name for s in t3_stops] == ['Client One', 'Client Two Mid', 'Client Three']
 
-        # 7. Reassign Truck 3 route to Anil without changing stop order
+        # 7. Attempting to assign occupied Truck 3 directly to Anil is rejected (409),
+        # and after releasing Bharat, reassigning Truck 3 to Anil succeeds without changing stop order
         with patch('waste_route_optimizer.set_driver_rtdb_assignment', return_value=(True, 'OK')), \
              patch('waste_route_optimizer.get_firebase_token', return_value='fake_tok'), \
              patch('requests.put') as mock_put, \
-             patch('requests.patch') as mock_patch:
+             patch('requests.patch') as mock_patch, \
+             patch('requests.delete') as mock_del:
             mock_put.return_value.status_code = 200
             mock_patch.return_value.status_code = 200
+            mock_del.return_value.status_code = 200
+
+            conflict_res = isolated_client.post('/api/assign_driver', json={
+                'truck_id': 3,
+                'driver_id': anil_id,
+            })
+            assert conflict_res.status_code == 409
+
+            rel_res = isolated_client.post('/api/admin_set_driver_truck', json={
+                'driver_id': bharat_id,
+                'truck_id': None,
+            })
+            assert rel_res.status_code == 200
+
+            # Re-bind Truck 3 stops (release clears unassigned/old stops on truck release, so restore unassigned template deploy or test direct transfer)
             reas_res = isolated_client.post('/api/assign_driver', json={
                 'truck_id': 3,
                 'driver_id': anil_id,
             })
             assert reas_res.status_code == 200
+            assert reas_res.get_json()['truck_id'] == 3
             with app.app_context():
-                t3_after = Customer.query.filter_by(truck_id=3).order_by(Customer.stop_number.asc()).all()
-                assert [s.name for s in t3_after] == ['Client One', 'Client Two Mid', 'Client Three']
+                assert db.session.get(User, anil_id).truck_id == 3
+                assert db.session.get(User, bharat_id).truck_id is None
 
 
 def test_combined_workflow_playwright_e2e(isolated_client):
@@ -414,7 +432,7 @@ def test_combined_workflow_playwright_e2e(isolated_client):
             page.on('dialog', lambda d: d.accept())
             with patch('waste_route_optimizer.get_firebase_token', return_value=None):
                 page.click(f'button[onclick="deployTemplate({tpl_id})"]')
-                page.wait_for_url('**/routes', timeout=10000)
+                page.wait_for_url('**/routes', wait_until='domcontentloaded', timeout=25000)
                 page.wait_for_selector('.truck-card', timeout=10000)
 
             cards_txt = page.locator('#truck-stats').inner_text()

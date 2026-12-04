@@ -42,19 +42,26 @@ def client():
             t5 = SavedTemplate(id=5, name='Tuesday Route', customers_json='[]', is_assigned_instance=False)
             db.session.add(t5)
         else:
+            t5.name = 'Tuesday Route'
             t5.customers_json = '[]'
+            t5.is_assigned_instance = False
             
         t8 = db.session.get(SavedTemplate, 8)
         if not t8:
             t8 = SavedTemplate(id=8, name='Thursday Route', customers_json='[]', is_assigned_instance=False)
             db.session.add(t8)
         else:
+            t8.name = 'Thursday Route'
             t8.customers_json = '[]'
+            t8.is_assigned_instance = False
 
         t9 = db.session.get(SavedTemplate, 9)
         if not t9:
             t9 = SavedTemplate(id=9, name='Wednesday Route', customers_json='[{"id": 901, "name": "Existing Stop 1", "address": "Addr 1", "truck_id": 1, "stop_number": 1}]', is_assigned_instance=False)
             db.session.add(t9)
+        else:
+            t9.name = 'Wednesday Route'
+            t9.is_assigned_instance = False
 
         db.session.commit()
 

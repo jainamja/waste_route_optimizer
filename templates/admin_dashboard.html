@@ -823,15 +823,20 @@
         <!-- Tab Pane 4: Driver Management -->
         <div id="pane-drivers" class="admin-tab-pane" role="tabpanel" aria-labelledby="tab-btn-drivers" style="display:none;">
             <div id="driver-management-section">
-                <div class="section-header">
+                <div class="section-header" style="flex-wrap:wrap; gap:12px;">
                     <div>
                         <h2>Driver Management</h2>
                     </div>
-                    <div class="section-header-actions">
-                        <button id="btn-add-driver" onclick="document.getElementById('add-driver-modal').style.display='flex'" class="btn btn-primary"><i class="fa-solid fa-user-plus"></i> Add New Driver</button>
+                    <div class="section-header-actions" style="display:flex; gap:10px; flex-wrap:wrap;">
+                        <button id="btn-add-truck" onclick="openAddTruckModal()" class="btn btn-outline"><i class="fa-solid fa-truck"></i> Add Truck</button>
+                        <button id="btn-add-driver" onclick="openAddDriverModal()" class="btn btn-primary"><i class="fa-solid fa-user-plus"></i> Add New Driver</button>
                     </div>
                 </div>
-                
+
+                <div id="driver-conflict-banner" style="display:none; background:#fff7ed; border:1px solid #fdba74; border-radius:12px; padding:14px 18px; margin-bottom:16px;"></div>
+
+                <div id="fleet-trucks-bar" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:14px;"></div>
+
                 <div class="driver-list" id="driver-list">
                     <div style="padding: 24px; text-align: center; color: var(--text-muted);">Loading drivers...</div>
                 </div>
@@ -891,13 +896,68 @@
     <div id="add-driver-modal">
         <div class="modal-content">
             <h3 style="margin-top:0; font-family:'Manrope', sans-serif;">Create Driver Account</h3>
-            <p style="color:var(--text-muted); font-size:14px; margin-bottom:24px;">The driver will use these credentials to log into the mobile app.</p>
+            <p style="color:var(--text-muted); font-size:14px; margin-bottom:16px;">The driver will use these credentials to log into the mobile app.</p>
+            <div id="add-driver-error" style="display:none; padding:10px 14px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#b91c1c; font-size:13px; margin-bottom:14px;"></div>
             <input type="text" id="new-driver-name" placeholder="Driver Full Name">
             <input type="text" id="new-driver-phone" placeholder="Driver Mobile Number">
             <input type="text" id="new-driver-pass" placeholder="Assign Password">
-            <div style="display:flex; gap:12px;">
+            <label for="new-driver-truck" style="display:block; font-size:13px; font-weight:600; margin-bottom:6px;">Assign Truck (Optional)</label>
+            <select id="new-driver-truck" style="width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid var(--border); border-radius:10px; font-family:'Inter', sans-serif; margin-bottom:8px; background:white;">
+                <option value="">Unassigned (No Truck Assigned)</option>
+            </select>
+            <p id="new-driver-truck-hint" style="display:none; font-size:12px; color:#b45309; margin:0 0 16px 0;"></p>
+            <div style="display:flex; gap:12px; margin-top:12px;">
                 <button class="btn btn-primary" id="btn-submit-driver" onclick="submitNewDriver()" style="flex:1; justify-content:center;">Create</button>
                 <button class="btn btn-outline" onclick="document.getElementById('add-driver-modal').style.display='none'" style="flex:1; justify-content:center;">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Edit / Assign Driver Truck Modal -->
+    <div id="edit-driver-truck-modal" class="modal-backdrop">
+        <div class="modal-content" style="max-width:440px;">
+            <h3 style="margin-top:0; font-family:'Manrope', sans-serif;">Assign / Change Driver Truck</h3>
+            <p id="edit-driver-truck-subtitle" style="color:var(--text-muted); font-size:14px; margin-bottom:16px;"></p>
+            <div id="edit-driver-truck-error" style="display:none; padding:10px 14px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#b91c1c; font-size:13px; margin-bottom:14px;"></div>
+            <input type="hidden" id="edit-driver-truck-id" value="">
+            <label for="edit-driver-truck-select" style="display:block; font-size:13px; font-weight:600; margin-bottom:6px;">Truck Assignment</label>
+            <select id="edit-driver-truck-select" style="width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid var(--border); border-radius:10px; font-family:'Inter', sans-serif; margin-bottom:18px; background:white;">
+                <option value="">Unassigned (Release Truck)</option>
+            </select>
+            <div style="display:flex; gap:12px;">
+                <button class="btn btn-primary" id="btn-save-driver-truck" onclick="submitEditDriverTruck()" style="flex:1; justify-content:center;">Save Assignment</button>
+                <button class="btn btn-outline" onclick="document.getElementById('edit-driver-truck-modal').style.display='none'" style="flex:1; justify-content:center;">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Add Fleet Truck Modal -->
+    <div id="add-truck-modal" class="modal-backdrop">
+        <div class="modal-content" style="max-width:400px;">
+            <h3 style="margin-top:0; font-family:'Manrope', sans-serif;">Add Fleet Truck</h3>
+            <p style="color:var(--text-muted); font-size:14px; margin-bottom:16px;">Register an available truck in your fleet before assigning it to a driver.</p>
+            <div id="add-truck-error" style="display:none; padding:10px 14px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#b91c1c; font-size:13px; margin-bottom:14px;"></div>
+            <label for="new-truck-number" style="display:block; font-size:13px; font-weight:600; margin-bottom:6px;">Truck Number (Optional)</label>
+            <input type="number" min="1" id="new-truck-number" placeholder="Auto-pick next number or enter e.g. 2" style="width:100%; box-sizing:border-box; padding:10px 12px; margin-bottom:14px; border:1px solid var(--border); border-radius:10px; font-family:'Inter', sans-serif;">
+            <div style="display:flex; gap:12px;">
+                <button class="btn btn-primary" id="btn-submit-truck" onclick="submitNewTruck()" style="flex:1; justify-content:center;">Add Truck</button>
+                <button class="btn btn-outline" onclick="document.getElementById('add-truck-modal').style.display='none'" style="flex:1; justify-content:center;">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Resolve Truck Conflict Modal -->
+    <div id="resolve-conflict-modal" class="modal-backdrop">
+        <div class="modal-content" style="max-width:480px;">
+            <h3 style="margin-top:0; font-family:'Manrope', sans-serif;">Resolve Duplicate Truck Assignment</h3>
+            <p id="resolve-conflict-subtitle" style="color:var(--text-muted); font-size:14px; margin-bottom:14px;"></p>
+            <div id="resolve-conflict-error" style="display:none; padding:10px 14px; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#b91c1c; font-size:13px; margin-bottom:14px;"></div>
+            <input type="hidden" id="resolve-conflict-truck-id" value="">
+            <label for="resolve-conflict-keep-select" style="display:block; font-size:13px; font-weight:600; margin-bottom:6px;">Choose which driver retains this truck (others become Unassigned)</label>
+            <select id="resolve-conflict-keep-select" style="width:100%; box-sizing:border-box; padding:10px 12px; border:1px solid var(--border); border-radius:10px; font-family:'Inter', sans-serif; margin-bottom:18px; background:white;"></select>
+            <div style="display:flex; gap:12px;">
+                <button class="btn btn-primary" id="btn-confirm-resolve-conflict" onclick="submitResolveTruckConflict()" style="flex:1; justify-content:center;">Apply Resolution</button>
+                <button class="btn btn-outline" onclick="document.getElementById('resolve-conflict-modal').style.display='none'" style="flex:1; justify-content:center;">Cancel</button>
             </div>
         </div>
     </div>
@@ -1563,6 +1623,9 @@
 
         let currentTemplates = [];
         let currentDrivers = [];
+        let currentTrucks = [];
+        let currentAvailableTrucks = [];
+        let currentTruckConflicts = [];
         
         function loadTemplates() {
             fetch('/api/templates')
@@ -1729,29 +1792,94 @@
             const isSuper = currentUser && currentUser.is_superadmin;
             const perms = (currentUser && currentUser.permissions) || [];
             const canDeleteDriver = isSuper || perms.includes('drivers.delete');
+            const canAssignTruck = isSuper || perms.includes('drivers.assign_truck') || perms.includes('drivers.edit') || perms.includes('trucks.edit');
+            const canDeleteTruck = isSuper || perms.includes('trucks.delete');
 
-            fetch('/api/drivers')
+            return fetch('/api/drivers')
                 .then(async res => { if (!res.ok) { let text = await res.text(); throw new Error(text); } return res.json(); })
                 .then(data => {
                     currentDrivers = data.drivers || [];
+                    currentTrucks = data.trucks || [];
+                    currentAvailableTrucks = data.available_trucks || [];
+                    currentTruckConflicts = data.conflicts || [];
+
+                    // Render conflict resolution banner when duplicate assignments exist
+                    const conflictBanner = document.getElementById('driver-conflict-banner');
+                    if (conflictBanner) {
+                        if (currentTruckConflicts.length === 0) {
+                            conflictBanner.style.display = 'none';
+                            conflictBanner.innerHTML = '';
+                        } else {
+                            let cHtml = `<div style="display:flex; align-items:flex-start; gap:10px;">
+                                <i class="fa-solid fa-triangle-exclamation" style="color:#ea580c; margin-top:3px;"></i>
+                                <div style="flex:1;">
+                                    <div style="font-weight:700; color:#9a3412; font-size:14px; margin-bottom:6px;">Duplicate Truck Assignment Conflict Detected</div>`;
+                            currentTruckConflicts.forEach(c => {
+                                const names = (c.drivers || []).map(x => `${escapeHtml(x.name || x.username)} (${escapeHtml(x.username)})`).join(', ');
+                                cHtml += `<div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; padding:6px 0; border-top:1px dashed #fed7aa; font-size:13px; color:#7c2d12;">
+                                    <span><strong>Truck ${c.truck_id}</strong> is currently assigned to multiple active drivers: ${names}</span>
+                                    ${canAssignTruck ? `<button type="button" onclick="openResolveConflictModal(${c.truck_id})" class="btn btn-outline" style="padding:4px 10px; font-size:12px; border-color:#f97316; color:#9a3412; background:white;">Resolve Conflict</button>` : ''}
+                                </div>`;
+                            });
+                            cHtml += `</div></div>`;
+                            conflictBanner.innerHTML = cHtml;
+                            conflictBanner.style.display = 'block';
+                        }
+                    }
+
+                    // Render fleet trucks summary chips
+                    const trucksBar = document.getElementById('fleet-trucks-bar');
+                    if (trucksBar) {
+                        if (currentTrucks.length === 0) {
+                            trucksBar.innerHTML = `<span style="font-size:12.5px; color:var(--text-muted); background:#f8fafc; border:1px solid var(--border); padding:6px 12px; border-radius:999px;">No fleet trucks registered yet — drivers created without a truck remain <strong>Unassigned</strong>.</span>`;
+                        } else {
+                            let tHtml = `<span style="font-size:12px; font-weight:700; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.04em; margin-right:4px;">Fleet Trucks:</span>`;
+                            currentTrucks.forEach(t => {
+                                if (t.has_conflict) {
+                                    tHtml += `<span style="display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; padding:5px 10px; border-radius:999px; background:#fef2f2; color:#b91c1c; border:1px solid #fecaca;"><i class="fa-solid fa-triangle-exclamation"></i> Truck ${t.id} &bull; Conflict</span>`;
+                                } else if (t.is_available) {
+                                    tHtml += `<span style="display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; padding:5px 10px; border-radius:999px; background:#ecfdf5; color:#047857; border:1px solid #a7f3d0;">Truck ${t.id} &bull; Available ${canDeleteTruck ? `<button type="button" onclick="deleteFleetTruck(${t.id})" title="Remove unassigned Truck ${t.id}" style="background:none; border:none; color:#047857; cursor:pointer; padding:0 2px; font-size:12px;">&times;</button>` : ''}</span>`;
+                                } else {
+                                    tHtml += `<span style="display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600; padding:5px 10px; border-radius:999px; background:#f1f5f9; color:#334155; border:1px solid #cbd5e1;">Truck ${t.id} &bull; ${escapeHtml(t.assigned_driver_name || 'Assigned')}</span>`;
+                                }
+                            });
+                            trucksBar.innerHTML = tHtml;
+                        }
+                    }
+
                     let html = '';
-                    
                     if (currentDrivers.length === 0) {
                         html = '<div style="padding: 24px; text-align: center; color: var(--text-muted);">No drivers created yet.</div>';
                     } else {
                         currentDrivers.forEach(d => {
+                            const hasTruck = (d.truck_id !== null && d.truck_id !== undefined && d.truck_id !== '');
+                            const badgeHtml = hasTruck
+                                ? `<div class="driver-badge"${d.has_conflict ? ' style="background:#fef3c7; color:#92400e; border:1px solid #fcd34d;"' : ''}><i class="fa-solid fa-truck" style="margin-right:4px;"></i> Truck ${d.truck_id}${d.has_conflict ? ' (Conflict)' : ''}</div>`
+                                : `<div class="driver-badge driver-badge-unassigned" style="background:#f1f5f9; color:#475569; border:1px solid #cbd5e1;"><i class="fa-solid fa-user-clock" style="margin-right:4px;"></i> Unassigned</div>`;
+
+                            let actionsHtml = '';
+                            if (canAssignTruck) {
+                                actionsHtml += `<button type="button" onclick="openEditDriverTruckModal(${d.id})" class="btn btn-outline" style="padding:5px 10px; font-size:12px;">${hasTruck ? 'Change Truck' : 'Assign Truck'}</button>`;
+                                if (hasTruck) {
+                                    actionsHtml += `<button type="button" onclick="releaseDriverTruck(${d.id}, ${d.truck_id})" class="btn btn-outline" style="padding:5px 10px; font-size:12px; color:#b45309; border-color:#fde68a;">Release</button>`;
+                                }
+                            }
+                            if (canDeleteDriver) {
+                                actionsHtml += `<button type="button" onclick="deleteDriver(${d.id})" style="background:none; border:none; color:var(--red, #ef4444); cursor:pointer; font-size:16px; padding:4px;" title="Delete Driver"><i class="fa-solid fa-trash-can"></i></button>`;
+                            }
+
                             html += `
-                                <div class="driver-item">
+                                <div class="driver-item" data-driver-id="${d.id}" style="flex-wrap:wrap; gap:10px;">
                                     <div class="driver-info">
                                         <div class="driver-avatar"><i class="fa-solid fa-user"></i></div>
                                         <div class="driver-details">
-                                            <h4>${d.name || 'Unknown Driver'} <span style="font-size:13px; font-weight:normal; color:var(--text-muted); padding-left:4px;">(${d.username})</span></h4>
+                                            <h4>${escapeHtml(d.name || 'Unknown Driver')} <span style="font-size:13px; font-weight:normal; color:var(--text-muted); padding-left:4px;">(${escapeHtml(d.username)})</span></h4>
                                             <p>Password: ${d.password_hash === 'redacted' ? '********' : 'Stored securely'}</p>
                                         </div>
                                     </div>
-                                    <div style="display:flex; align-items:center; gap:12px;">
-                                        <div class="driver-badge"><i class="fa-solid fa-truck" style="margin-right:4px;"></i> Truck ${d.truck_id || 1}</div>
-                                        ${canDeleteDriver ? `<button onclick="deleteDriver(${d.id})" style="background:none; border:none; color:var(--red, #ef4444); cursor:pointer; font-size:16px; padding:4px;" title="Delete Driver"><i class="fa-solid fa-trash-can"></i></button>` : ''}
+                                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                                        ${badgeHtml}
+                                        ${actionsHtml}
                                     </div>
                                 </div>
                             `;
@@ -1760,6 +1888,215 @@
                     document.getElementById('driver-list').innerHTML = html;
                 });
         }
+
+        function _populateAvailableTruckOptions(selectEl, includeCurrentTruckId = null, emptyOptionText = 'Unassigned (No Truck Assigned)') {
+            if (!selectEl) return;
+            selectEl.innerHTML = `<option value="">${emptyOptionText}</option>`;
+            if (includeCurrentTruckId !== null && includeCurrentTruckId !== undefined && includeCurrentTruckId !== '') {
+                const curOpt = document.createElement('option');
+                curOpt.value = String(includeCurrentTruckId);
+                curOpt.text = `Truck ${includeCurrentTruckId} (Current)`;
+                curOpt.selected = true;
+                selectEl.appendChild(curOpt);
+            }
+            (currentAvailableTrucks || []).forEach(t => {
+                if (includeCurrentTruckId !== null && String(t.id) === String(includeCurrentTruckId)) return;
+                const opt = document.createElement('option');
+                opt.value = String(t.id);
+                opt.text = t.name || `Truck ${t.id}`;
+                selectEl.appendChild(opt);
+            });
+        }
+
+        window.openAddDriverModal = async function() {
+            const errEl = document.getElementById('add-driver-error');
+            if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+            try { await loadDrivers(); } catch(e) {}
+            const sel = document.getElementById('new-driver-truck');
+            const hint = document.getElementById('new-driver-truck-hint');
+            _populateAvailableTruckOptions(sel, null, 'Unassigned (No Truck Assigned)');
+            if (hint) {
+                if ((currentAvailableTrucks || []).length === 0) {
+                    hint.textContent = 'No unassigned trucks are currently available. This driver will be created as Unassigned.';
+                    hint.style.display = 'block';
+                } else {
+                    hint.textContent = '';
+                    hint.style.display = 'none';
+                }
+            }
+            document.getElementById('add-driver-modal').style.display = 'flex';
+        };
+
+        window.openEditDriverTruckModal = async function(driverId) {
+            try { await loadDrivers(); } catch(e) {}
+            const driver = (currentDrivers || []).find(x => Number(x.id) === Number(driverId));
+            if (!driver) return;
+            const errEl = document.getElementById('edit-driver-truck-error');
+            if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+            document.getElementById('edit-driver-truck-id').value = String(driver.id);
+            document.getElementById('edit-driver-truck-subtitle').textContent =
+                `Driver: ${driver.name || driver.username} (${driver.username}) — Current: ${driver.truck_id != null ? 'Truck ' + driver.truck_id : 'Unassigned'}`;
+            const sel = document.getElementById('edit-driver-truck-select');
+            _populateAvailableTruckOptions(sel, driver.truck_id, 'Unassigned (Release Truck)');
+            document.getElementById('edit-driver-truck-modal').style.display = 'flex';
+        };
+
+        window.submitEditDriverTruck = async function() {
+            const driverId = document.getElementById('edit-driver-truck-id').value;
+            const rawTruck = document.getElementById('edit-driver-truck-select').value;
+            const errEl = document.getElementById('edit-driver-truck-error');
+            const btn = document.getElementById('btn-save-driver-truck');
+            if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+            btn.disabled = true;
+            btn.textContent = 'Saving...';
+            try {
+                const res = await fetch('/api/admin_set_driver_truck', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        driver_id: parseInt(driverId, 10),
+                        truck_id: rawTruck ? parseInt(rawTruck, 10) : null
+                    })
+                });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    document.getElementById('edit-driver-truck-modal').style.display = 'none';
+                    await loadDrivers();
+                    loadAssignedRoutes();
+                } else {
+                    const msg = data.error || 'Failed to update truck assignment';
+                    if (errEl) { errEl.textContent = msg; errEl.style.display = 'block'; }
+                    else alert('Error: ' + msg);
+                }
+            } catch(e) {
+                if (errEl) { errEl.textContent = 'Network error updating truck assignment.'; errEl.style.display = 'block'; }
+            }
+            btn.disabled = false;
+            btn.textContent = 'Save Assignment';
+        };
+
+        window.releaseDriverTruck = async function(driverId, truckId) {
+            if (!confirm(`Release Truck ${truckId} from this driver and mark them as Unassigned?`)) return;
+            try {
+                const res = await fetch('/api/admin_set_driver_truck', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ driver_id: parseInt(driverId, 10), truck_id: null })
+                });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    await loadDrivers();
+                    loadAssignedRoutes();
+                } else {
+                    alert('Error: ' + (data.error || 'Could not release truck'));
+                }
+            } catch(e) {
+                alert('Network error while releasing truck');
+            }
+        };
+
+        window.openAddTruckModal = function() {
+            const errEl = document.getElementById('add-truck-error');
+            if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+            document.getElementById('new-truck-number').value = '';
+            document.getElementById('add-truck-modal').style.display = 'flex';
+        };
+
+        window.submitNewTruck = async function() {
+            const rawNum = document.getElementById('new-truck-number').value.trim();
+            const errEl = document.getElementById('add-truck-error');
+            const btn = document.getElementById('btn-submit-truck');
+            if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+            btn.disabled = true;
+            btn.textContent = 'Adding...';
+            try {
+                const payload = rawNum ? { truck_id: parseInt(rawNum, 10) } : {};
+                const res = await fetch('/api/trucks', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(payload)
+                });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    document.getElementById('add-truck-modal').style.display = 'none';
+                    await loadDrivers();
+                } else {
+                    const msg = data.error || 'Failed to add truck';
+                    if (errEl) { errEl.textContent = msg; errEl.style.display = 'block'; }
+                }
+            } catch(e) {
+                if (errEl) { errEl.textContent = 'Network error adding truck'; errEl.style.display = 'block'; }
+            }
+            btn.disabled = false;
+            btn.textContent = 'Add Truck';
+        };
+
+        window.deleteFleetTruck = async function(truckId) {
+            if (!confirm(`Remove unassigned Truck ${truckId} from fleet?`)) return;
+            try {
+                const res = await fetch('/api/trucks/' + truckId, { method: 'DELETE' });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    await loadDrivers();
+                } else {
+                    alert('Error: ' + (data.error || 'Could not remove truck'));
+                }
+            } catch(e) {
+                alert('Network error removing truck');
+            }
+        };
+
+        window.openResolveConflictModal = function(truckId) {
+            const conflict = (currentTruckConflicts || []).find(c => Number(c.truck_id) === Number(truckId));
+            if (!conflict) return;
+            const errEl = document.getElementById('resolve-conflict-error');
+            if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+            document.getElementById('resolve-conflict-truck-id').value = String(truckId);
+            document.getElementById('resolve-conflict-subtitle').textContent =
+                `Multiple active drivers currently reference Truck ${truckId}. Select which driver retains Truck ${truckId}, or release all to Unassigned.`;
+            const sel = document.getElementById('resolve-conflict-keep-select');
+            sel.innerHTML = `<option value="">-- Release All to Unassigned --</option>`;
+            (conflict.drivers || []).forEach(d => {
+                const opt = document.createElement('option');
+                opt.value = String(d.id);
+                opt.text = `Keep ${d.name || d.username} (${d.username}) on Truck ${truckId}`;
+                sel.appendChild(opt);
+            });
+            document.getElementById('resolve-conflict-modal').style.display = 'flex';
+        };
+
+        window.submitResolveTruckConflict = async function() {
+            const tid = document.getElementById('resolve-conflict-truck-id').value;
+            const keepVal = document.getElementById('resolve-conflict-keep-select').value;
+            const errEl = document.getElementById('resolve-conflict-error');
+            const btn = document.getElementById('btn-confirm-resolve-conflict');
+            if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+            btn.disabled = true;
+            btn.textContent = 'Resolving...';
+            try {
+                const res = await fetch('/api/admin/resolve_truck_conflicts', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        truck_id: parseInt(tid, 10),
+                        keep_driver_id: keepVal ? parseInt(keepVal, 10) : null
+                    })
+                });
+                const data = await res.json();
+                if (res.ok && data.success) {
+                    document.getElementById('resolve-conflict-modal').style.display = 'none';
+                    await loadDrivers();
+                    loadAssignedRoutes();
+                } else {
+                    const msg = data.error || 'Could not resolve conflict';
+                    if (errEl) { errEl.textContent = msg; errEl.style.display = 'block'; }
+                }
+            } catch(e) {
+                if (errEl) { errEl.textContent = 'Network error resolving conflict'; errEl.style.display = 'block'; }
+            }
+            btn.disabled = false;
+            btn.textContent = 'Apply Resolution';
+        };
 
         window.deleteDriver = async function(id) {
             if(!confirm("Are you sure you want to permanently delete this driver?")) return;
@@ -1782,9 +2119,17 @@
             const name = document.getElementById('new-driver-name').value;
             const phone = document.getElementById('new-driver-phone').value;
             const pass = document.getElementById('new-driver-pass').value;
+            const truckSel = document.getElementById('new-driver-truck');
+            const selectedTruck = truckSel && truckSel.value ? parseInt(truckSel.value, 10) : null;
+            const errEl = document.getElementById('add-driver-error');
             const btn = document.getElementById('btn-submit-driver');
-            
-            if(!name || !phone || !pass) { alert("Please fill all fields"); return; }
+
+            if (errEl) { errEl.style.display = 'none'; errEl.textContent = ''; }
+            if(!name || !phone || !pass) {
+                if (errEl) { errEl.textContent = 'Please fill all required fields'; errEl.style.display = 'block'; }
+                else alert("Please fill all fields");
+                return;
+            }
             
             btn.innerHTML = '<i class="fa-solid fa-circle-notch fa-spin"></i> Creating...';
             btn.disabled = true;
@@ -1793,20 +2138,24 @@
                 let res = await fetch('/api/admin_create_driver', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({username: phone, password: pass, name: name})
+                    body: JSON.stringify({username: phone, password: pass, name: name, truck_id: selectedTruck})
                 });
                 let data = await res.json();
-                if(data.success) {
+                if(res.ok && data.success) {
                     document.getElementById('add-driver-modal').style.display = 'none';
                     document.getElementById('new-driver-name').value = '';
                     document.getElementById('new-driver-phone').value = '';
                     document.getElementById('new-driver-pass').value = '';
-                    loadDrivers(); // Refresh list
+                    if (truckSel) truckSel.value = '';
+                    await loadDrivers(); // Refresh list
                 } else {
-                    alert("Error: " + data.error);
+                    const msg = data.error || 'Could not create driver';
+                    if (errEl) { errEl.textContent = msg; errEl.style.display = 'block'; }
+                    else alert("Error: " + msg);
                 }
             } catch(e) {
-                alert("An error occurred");
+                if (errEl) { errEl.textContent = 'An error occurred'; errEl.style.display = 'block'; }
+                else alert("An error occurred");
             }
             btn.innerHTML = 'Create';
             btn.disabled = false;
@@ -2955,7 +3304,9 @@ Do you want to proceed and apply these changes permanently?`;
                 btnGenTemplate.style.display = 'none';
             }
 
-            // Driver management action button
+            // Driver management action buttons
+            const btnAddTruck = document.getElementById('btn-add-truck');
+            if (btnAddTruck && !hasPerm('trucks.create')) btnAddTruck.style.display = 'none';
             const btnAddDriver = document.getElementById('btn-add-driver');
             if (btnAddDriver && !hasPerm('drivers.create')) btnAddDriver.style.display = 'none';
 

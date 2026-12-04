@@ -194,7 +194,8 @@ def test_refused_cancel_on_completed_customer(client):
 
 def test_driver_eviction_and_transfer_no_deadlock(client):
     """
-    Verify that transferring a driver to a truck that evicts another driver succeeds transactionally.
+    Verify that transferring a driver to an occupied truck is rejected (409 Conflict),
+    and transferring after releasing that truck succeeds transactionally without SQLite self-deadlock.
     """
     with app.app_context():
         d1 = User.query.filter_by(username='driver_assign_test_1').first()
@@ -205,21 +206,32 @@ def test_driver_eviction_and_transfer_no_deadlock(client):
         d1_id = d1.id
         d2_id = d2.id
 
-    # Assign d1 to truck 2 (evicting d2)
-    payload = {
-        'truck_id': 2,
-        'driver_id': d1_id,
-        'confirmations': {},
-        'deliver_bags': {}
-    }
-
     with patch('waste_route_optimizer.set_driver_rtdb_assignment', return_value=(True, 'OK')):
         with patch('waste_route_optimizer.get_firebase_token', return_value='fake_token'):
-            with patch('requests.put') as mock_put, patch('requests.patch') as mock_patch:
+            with patch('requests.put') as mock_put, patch('requests.patch') as mock_patch, patch('requests.delete') as mock_del:
                 mock_put.return_value.status_code = 200
                 mock_patch.return_value.status_code = 200
+                mock_del.return_value.status_code = 200
 
-                res = client.post('/api/assign_driver', json=payload)
+                # Direct assign while d2 still holds truck 2 MUST be rejected (409)
+                blocked_res = client.post('/api/assign_driver', json={
+                    'truck_id': 2,
+                    'driver_id': d1_id,
+                    'confirmations': {},
+                    'deliver_bags': {}
+                })
+                assert blocked_res.status_code == 409
+
+                # Release truck 2 from d2 first, then transfer d1 -> truck 2 cleanly
+                rel_res = client.post('/api/admin_set_driver_truck', json={'driver_id': d2_id, 'truck_id': None})
+                assert rel_res.status_code == 200
+
+                res = client.post('/api/assign_driver', json={
+                    'truck_id': 2,
+                    'driver_id': d1_id,
+                    'confirmations': {},
+                    'deliver_bags': {}
+                })
                 assert res.status_code == 200
                 data = res.get_json()
                 assert data.get('success') is True
@@ -228,7 +240,7 @@ def test_driver_eviction_and_transfer_no_deadlock(client):
         d1_after = db.session.get(User, d1_id)
         d2_after = db.session.get(User, d2_id)
         assert d1_after.truck_id == 2
-        assert d2_after.truck_id is None  # Evicted
+        assert d2_after.truck_id is None
 
 
 def test_invalid_and_incomplete_route_data(client):
