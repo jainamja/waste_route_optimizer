@@ -3952,7 +3952,7 @@
         function ensurePrelimFallbackIfNeeded(strId, fallbackWaypoints, color) {
             const state = activeRouteLayers[strId];
             if (!state || !visibleRouteTrucks.has(strId)) return;
-            if (state.hasEverHadRoadGeo || everHadRoadGeoByTruck[strId] || state.stopsLine || state.approachLine) return;
+            if (state.stopsLine) return;
             if (!state.prelimLine && fallbackWaypoints && fallbackWaypoints.length >= 2) {
                 state.prelimLine = L.polyline(fallbackWaypoints, {
                     color: color,
@@ -3966,7 +3966,7 @@
             }
         }
 
-        function fetchStopsPathForTruck(strId, stopsSig, stopsWaypoints, fallbackWaypoints, color, currentFirstStopId) {
+        function fetchStopsPathForTruck(strId, stopsSig, stopsWaypoints, fallbackWaypoints, color, currentFirstStopId, expectedStopIds) {
             const state = activeRouteLayers[strId];
             if (!state || !visibleRouteTrucks.has(strId)) return;
             if (state.retryTimer) {
@@ -3979,14 +3979,25 @@
 
             ensurePrelimFallbackIfNeeded(strId, fallbackWaypoints, color);
 
-            // 1. Try server-side cached and deduplicated road geometry first
-            fetch(`/api/route_geometry/${strId}?mode=active`)
+            // 1. Try server-side cached remaining-only road geometry first
+            fetch(`/api/route_geometry/${strId}?mode=remaining`)
                 .then(r => r.json())
                 .then(backendRes => {
                     if (backendRes && backendRes.success && backendRes.geometry && backendRes.is_road_geometry) {
-                        return backendRes.geometry;
+                        const backendCustomerIds = Array.isArray(backendRes.stops)
+                            ? backendRes.stops.filter(s => s && Number(s.id) > -1000 && s.name !== 'End Location / Depot').map(s => String(s.id))
+                            : null;
+                        const expectedList = Array.isArray(expectedStopIds) ? expectedStopIds.map(String) : null;
+                        const matchesRemaining = !expectedList || (
+                            backendCustomerIds &&
+                            backendCustomerIds.length === expectedList.length &&
+                            backendCustomerIds.every((id, idx) => id === expectedList[idx])
+                        );
+                        if (matchesRemaining) {
+                            return backendRes.geometry;
+                        }
                     }
-                    // 2. Fall back to client chunked OSRM with 15m coordinate deduplication
+                    // 2. Fall back to client chunked OSRM with strictly remaining pending stops
                     return fetchChunkedOsrmGeometry(stopsWaypoints);
                 })
                 .then(geometry => {
@@ -4011,7 +4022,7 @@
                     curState.retryTimer = setTimeout(() => {
                         curState.retryTimer = null;
                         if (visibleRouteTrucks.has(strId) && activeRouteLayers[strId] && activeRouteLayers[strId].stopsSig === stopsSig) {
-                            fetchStopsPathForTruck(strId, stopsSig, stopsWaypoints, fallbackWaypoints, color, currentFirstStopId);
+                            fetchStopsPathForTruck(strId, stopsSig, stopsWaypoints, fallbackWaypoints, color, currentFirstStopId, expectedStopIds);
                         }
                     }, delay);
                 });
@@ -4178,6 +4189,7 @@
                 const currentFirstStopId = nextTargetStop ? nextTargetStop.id : null;
 
                 // Layer A: Remaining Stops Path (keyed by remaining stops/depot coordinates)
+                const expectedRemainingIds = orderedRemainingStops.map(s => String(s.id));
                 if (remainingWaypoints.length >= 2) {
                     const remainingStopsSig = orderedRemainingStops.map(s => `${s.id}:${Number(s.lat).toFixed(5)},${Number(s.lng).toFixed(5)}`).join('|') +
                         (depotStop && depotStop.lat !== undefined && depotStop.lng !== undefined ? `|depot:${Number(depotStop.lat).toFixed(5)},${Number(depotStop.lng).toFixed(5)}` : '');
@@ -4186,8 +4198,19 @@
                             clearTimeout(state.retryTimer);
                             state.retryTimer = null;
                         }
+                        if (state.stopsLine) {
+                            map.removeLayer(state.stopsLine);
+                            state.stopsLine = null;
+                        }
+                        if (state.prelimLine) {
+                            map.removeLayer(state.prelimLine);
+                            state.prelimLine = null;
+                        }
+                        state.stopsRoadCoords = [];
+                        state.renderedStopsSig = null;
                         state.retryAttempt = 0;
                         state.stopsSig = remainingStopsSig;
+                        syncTruckLayerArrays(state);
                     }
 
                     if (state.renderedStopsSig !== remainingStopsSig) {
@@ -4208,11 +4231,11 @@
                                 state.staggerTimer = setTimeout(() => {
                                     state.staggerTimer = null;
                                     if (visibleRouteTrucks.has(strId) && activeRouteLayers[strId] && activeRouteLayers[strId].stopsSig === remainingStopsSig) {
-                                        fetchStopsPathForTruck(strId, remainingStopsSig, remainingWaypoints, allWaypoints, color, currentFirstStopId);
+                                        fetchStopsPathForTruck(strId, remainingStopsSig, remainingWaypoints, allWaypoints, color, currentFirstStopId, expectedRemainingIds);
                                     }
                                 }, staggerDelay);
                             } else {
-                                fetchStopsPathForTruck(strId, remainingStopsSig, remainingWaypoints, allWaypoints, color, currentFirstStopId);
+                                fetchStopsPathForTruck(strId, remainingStopsSig, remainingWaypoints, allWaypoints, color, currentFirstStopId, expectedRemainingIds);
                             }
                         }
                     }

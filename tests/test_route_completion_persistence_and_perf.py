@@ -628,13 +628,34 @@ def test_backend_stop_completion_preserves_route_data_and_concurrent_gps(route_p
         drv2 = db.session.get(User, route_persist_env['drv2_id'])
         assert drv2.truck_id == 32 and drv2.assigned_template_id == route_persist_env['tpl2_id']
 
-    # Verify planned route geometry still returns ALL non-cancelled stops regardless of COMPLETED/SKIPPED status
+    # Verify Driver mode='active' still returns ALL non-cancelled stops regardless of COMPLETED/SKIPPED status,
+    # while Admin mode='remaining' returns ONLY remaining PENDING stops + depot in original sequence!
     with app.app_context():
         with patch('requests.get', side_effect=Exception("OSRM mocked offline")):
-            geo = get_or_compute_route_geometry(32, mode='active', force_refresh=True)
-            assert geo['success'] is True
-            assert len(geo['stops']) == 6
-            assert len(geo['geometry']['coordinates']) == 6
+            geo_driver = get_or_compute_route_geometry(32, mode='active', force_refresh=True)
+            assert geo_driver['success'] is True
+            assert len(geo_driver['stops']) == 6
+            assert len(geo_driver['geometry']['coordinates']) == 6
+
+            geo_rem = get_or_compute_route_geometry(32, mode='remaining', force_refresh=True)
+            assert geo_rem['success'] is True
+            rem_ids = [s['id'] for s in geo_rem['stops']]
+            assert rem_ids == [32003, 32004, 32005, -3200]
+            assert 32001 not in rem_ids and 32002 not in rem_ids
+            assert len(geo_rem['geometry']['coordinates']) == 4
+            assert all(abs(pt[1] - 23.0410) > 1e-5 and abs(pt[1] - 23.0420) > 1e-5 for pt in geo_rem['geometry']['coordinates'])
+
+        # Middle stop completed (32004) -> excluded from remaining geometry, 32003 -> 32005 -> depot remain
+        c4_mid = db.session.get(Customer, 32004)
+        c4_mid.status = 'COMPLETED'
+        db.session.commit()
+        with patch('requests.get', side_effect=Exception("OSRM mocked offline")):
+            geo_mid = get_or_compute_route_geometry(32, mode='remaining', force_refresh=True)
+            assert [s['id'] for s in geo_mid['stops']] == [32003, 32005, -3200]
+            # Driver mode='active' STILL retains all 6 stops
+            assert len(get_or_compute_route_geometry(32, mode='active', force_refresh=True)['stops']) == 6
+        c4_mid.status = 'PENDING'
+        db.session.commit()
 
     # Verify /api/driver_finish_route refuses to wipe route while stops 3..5 remain pending
     fin_blocked = client.post(
@@ -784,6 +805,15 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                 route.abort()
             elif 'router.project-osrm.org' in u:
                 if mock_osrm_ok:
+                    coords_out = [[72.5505, 23.0205], [72.5550, 23.0400], [72.5450, 23.0150]]
+                    if '/driving/' in u:
+                        try:
+                            raw_pts = u.split('/driving/', 1)[1].split('?', 1)[0].split(';')
+                            parsed_pts = [[float(x.split(',')[0]), float(x.split(',')[1])] for x in raw_pts if ',' in x]
+                            if len(parsed_pts) >= 2:
+                                coords_out = parsed_pts
+                        except Exception:
+                            pass
                     route.fulfill(
                         status=200,
                         content_type='application/json',
@@ -793,7 +823,7 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                             'routes': [{
                                 'geometry': {
                                     'type': 'LineString',
-                                    'coordinates': [[72.5505, 23.0205], [72.5550, 23.0400], [72.5450, 23.0150]],
+                                    'coordinates': coords_out,
                                 }
                             }]
                         }),
@@ -1034,8 +1064,8 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                     });
                 }""")
                 a_page.wait_for_function(
-                    "() => typeof truckStats !== 'undefined' && truckStats['31'] && truckStats['31'].comp === 1",
-                    timeout=5000,
+                    "() => typeof truckStats !== 'undefined' && truckStats['31'] && truckStats['31'].comp === 1 && activeRouteLayers['31'] && activeRouteLayers['31'].stopsLine",
+                    timeout=12000,
                 )
 
                 admin_after_first = a_page.evaluate("""() => {
@@ -1064,32 +1094,49 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                 assert admin_after_first['stats']['left'] == 73
                 assert admin_after_first['stopMarkerCount'] == 73
 
-                # Complete Stop 2 (lowercase alias) & Skip Stop 3 -> both markers removed immediately
+                # Complete Stop 2 (lowercase alias) & Skip Stop 3 + Skip Middle Stop 40 -> markers & remaining route geometry update!
                 a_page.evaluate("""() => {
                     window._applyFbUpdate('routes/route_31/stops', {
                         '31002/status': 'completed',
-                        '31003/status': 'skipped'
+                        '31003/status': 'skipped',
+                        '31040/status': 'SKIPPED'
                     });
                 }""")
                 a_page.wait_for_function(
-                    "() => truckStats['31'].comp === 2 && truckStats['31'].skip === 1 && truckStats['31'].left === 71",
+                    "() => truckStats['31'].comp === 2 && truckStats['31'].skip === 2 && truckStats['31'].left === 70",
                     timeout=5000,
+                )
+                a_page.wait_for_function(
+                    "() => activeRouteLayers['31'] && activeRouteLayers['31'].stopsLine && !activeRouteLayers['31'].stopMarkers['31040']",
+                    timeout=12000,
                 )
                 after_skip = a_page.evaluate("""() => {
                     const st = activeRouteLayers['31'];
+                    const coords = st.stopsRoadCoords || [];
+                    const hasStopCoord = (lat) => coords.some(pt => Math.abs(pt[0] - lat) < 0.0002);
                     return {
                         pin2Removed: !st.stopMarkers['31002'] && !map.hasLayer(window._pin2MarkerInitial),
                         pin3Removed: !st.stopMarkers['31003'],
+                        pin40Removed: !st.stopMarkers['31040'],
                         pin4Present: Boolean(st.stopMarkers['31004'] && map.hasLayer(st.stopMarkers['31004'].marker)),
                         hasRouteVisible: Boolean(st && ((st.stopsLine && map.hasLayer(st.stopsLine)) || (st.prelimLine && map.hasLayer(st.prelimLine)))),
-                        stopMarkerCount: Object.keys(st.stopMarkers || {}).length
+                        stopMarkerCount: Object.keys(st.stopMarkers || {}).length,
+                        firstGeoCoordExcluded: !hasStopCoord(23.0208) && !hasStopCoord(23.0216) && !hasStopCoord(23.0224),
+                        midGeoCoordExcluded: !hasStopCoord(23.0520),
+                        pending50GeoCoordIncluded: hasStopCoord(23.0600),
+                        roadCoordCount: coords.length
                     };
                 }""")
                 assert after_skip['pin2Removed'] is True
                 assert after_skip['pin3Removed'] is True
+                assert after_skip['pin40Removed'] is True
                 assert after_skip['pin4Present'] is True
                 assert after_skip['hasRouteVisible'] is True
-                assert after_skip['stopMarkerCount'] == 71
+                assert after_skip['stopMarkerCount'] == 70
+                assert after_skip['roadCoordCount'] > 0
+                assert after_skip['firstGeoCoordExcluded'] is True
+                assert after_skip['midGeoCoordExcluded'] is True
+                assert after_skip['pending50GeoCoordIncluded'] is True
 
                 # Performance Test (75 stops + multi-truck while actively on route): 15 rapid GPS updates on Truck 31 & Truck 32
                 a_page.evaluate("""() => {
@@ -1165,14 +1212,14 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                 assert a_page.evaluate("() => Object.keys(window.activeFirebaseListeners || {}).length") == listeners_before
                 assert a_page.evaluate("""() => {
                     const st = activeRouteLayers['31'];
-                    return !st.stopMarkers['31001'] && !st.stopMarkers['31002'] && !st.stopMarkers['31003'] && !st.stopMarkers['31005'] && Object.keys(st.stopMarkers).length === 71;
+                    return !st.stopMarkers['31001'] && !st.stopMarkers['31002'] && !st.stopMarkers['31003'] && !st.stopMarkers['31005'] && !st.stopMarkers['31040'] && Object.keys(st.stopMarkers).length === 70;
                 }""") is True
 
                 # Test 7: Complete ALL remaining actionable stops on Truck 31 -> 0 stop markers remain & route completes cleanly
-                all_done_patch = {f"{31000 + i}/status": "COMPLETED" for i in range(4, 76) if i != 5}
+                all_done_patch = {f"{31000 + i}/status": "COMPLETED" for i in range(4, 76) if i not in (5, 40)}
                 a_page.evaluate("(patch) => window._applyFbUpdate('routes/route_31/stops', patch)", all_done_patch)
                 a_page.wait_for_function(
-                    "() => truckStats['31'].left === 0 && truckStats['31'].comp === 73",
+                    "() => truckStats['31'].left === 0 && truckStats['31'].comp === 72 && truckStats['31'].skip === 2",
                     timeout=5000,
                 )
                 assert a_page.evaluate("""() => {

@@ -9256,7 +9256,37 @@ def get_or_compute_route_geometry(truck_id, mode='active', force_refresh=False):
     query = Customer.query.filter_by(truck_id=truck_id)
     if mode == 'active':
         query = query.filter((Customer.confirmation != 'CANCELLED') | (Customer.id <= -1000))
+    elif mode == 'remaining':
+        query = query.filter((Customer.confirmation != 'CANCELLED') | (Customer.deliver_bag == True) | (Customer.id <= -1000))
     custs = query.order_by(Customer.stop_number.asc()).all()
+
+    if mode == 'remaining':
+        def _is_pending_customer(c):
+            if c.id is not None and c.id <= -1000 or c.name == 'End Location / Depot':
+                return False
+            if (c.customer_status or 'ACTIVE').strip().upper() == 'INACTIVE':
+                return False
+            st = (c.status or 'PENDING').strip().upper()
+            conf = (c.confirmation or 'NOT_CONFIRMED').strip().upper()
+            if st in ('COMPLETED', 'DONE', 'COMPLETE', 'SKIPPED', 'SKIP', 'CANCELLED', 'CANCELED'):
+                return False
+            if conf in ('CANCELLED', 'CANCELED') and not bool(getattr(c, 'deliver_bag', False)):
+                return False
+            return True
+
+        pending_custs = [c for c in custs if _is_pending_customer(c)]
+        depot_custs = [c for c in custs if (c.id is not None and c.id <= -1000) or c.name == 'End Location / Depot']
+        if not pending_custs:
+            return {
+                'success': True,
+                'geometry': None,
+                'is_road_geometry': False,
+                'waypoint_count': 0,
+                'total_stops': 0,
+                'remaining_count': 0,
+                'stops': []
+            }
+        custs = pending_custs + depot_custs
 
     if not custs:
         return {
