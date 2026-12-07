@@ -101,6 +101,16 @@ public class GpsAccuracyValidatorTest {
     }
 
     @Test
+    public void testMissingAccuracyAcceptedAsWeakLiveGps() {
+        long now = System.currentTimeMillis();
+        GpsAccuracyValidator.ValidationResult res = validator.validate(23.0225, 72.5714, 0.0f, 3.0f, 45.0f, now, "fused");
+        assertTrue(res.isValid);
+        assertTrue(res.isLiveEligible);
+        assertTrue(res.isWeakAccuracy);
+        assertEquals("WEAK_GPS", res.status);
+    }
+
+    @Test
     public void testHaversineDistanceAccuracy() {
         // Distance between two known points in Ahmedabad:
         // Point A: 23.0225, 72.5714

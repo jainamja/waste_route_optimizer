@@ -296,13 +296,128 @@ def test_4_android_and_webview_gps_resilience_contracts():
     # Android LocationService must store normalized speedKmh in GpsRecord & must not drop to location_unavailable at 20s
     assert 'record.speed = speedKmh;' in loc_svc
     assert 'ageSinceLive <= 105_000L' in loc_svc
+    assert 'setMinUpdateDistanceMeters(0.0f)' in loc_svc
+    assert 'backupLocationListener' in loc_svc
+    assert '[GPS_DIAG]' in loc_svc
     assert 'ForegroundServiceGuard.clearCachedTokens()' in bg_plugin
     assert 'currentLat\\": null' in loc_svc
+
+    g_val = open(
+        os.path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wasteroute', 'driver', 'GpsAccuracyValidator.java'),
+        encoding='utf-8',
+    ).read()
+    assert 'accuracy = 50.0f;' in g_val
 
     # WebView driver_view.html uses 95s grace alignment and skips redundant false-unavailable heartbeat when native FGS runs
     assert 'freshAge > 95000' in drv_html
     assert 'fixAge < 95000' in drv_html
     assert 'if (hasNativeService && !hasFreshFix) return;' in drv_html
+
+
+def test_4b_heartbeat_does_not_overwrite_newer_gps_in_sql_or_rtdb(audit_client):
+    ids = _get_audit_identities()
+    now_ms = int(time.time() * 1000)
+
+    # 1. Valid fresh GPS fix reaches backend SQL & RTDB
+    patched_calls = []
+
+    def _rec_patch(url, json=None, **kwargs):
+        patched_calls.append((url, json or {}))
+        return MagicMock(status_code=200)
+
+    app.config['ENABLE_RTDB_SYNC_IN_TESTS'] = True
+    try:
+        # Mock existing RTDB truck node already holding fresh direct Android GPS fix
+        with patch('waste_route_optimizer.get_firebase_token', return_value='mock-fb'), \
+             patch('waste_route_optimizer._fb_http_get') as mock_get, \
+             patch('waste_route_optimizer._fb_http_patch', side_effect=_rec_patch):
+            mock_get.return_value = MagicMock(status_code=200)
+            mock_get.return_value.json.return_value = {
+                'currentLat': 23.041,
+                'currentLng': 72.581,
+                'gpsTimestamp': now_ms - 3000,
+                'timestamp': now_ms - 3000,
+                'status': 'online',
+            }
+
+            sync_res = audit_client.post(
+                '/api/driver/telemetry_sync',
+                headers={'Authorization': f"Bearer {ids['d1_tok']}"},
+                json={
+                    'records': [
+                        {
+                            'event_id': str(uuid.uuid4()),
+                            'truck_id': 21,
+                            'latitude': 23.0422,
+                            'longitude': 72.5822,
+                            'accuracy': 6.0,
+                            'speed': 14.0,
+                            'capture_time': now_ms - 1000,
+                        }
+                    ]
+                },
+            )
+            assert sync_res.status_code == 200
+
+            # Now simulate an acquiring/keepalive heartbeat WITHOUT coordinates arriving right after
+            patched_calls.clear()
+            mock_get.return_value.json.return_value = {
+                'currentLat': 23.0422,
+                'currentLng': 72.5822,
+                'gpsTimestamp': now_ms - 1000,
+                'timestamp': now_ms - 1000,
+                'status': 'online',
+            }
+            hb_res = audit_client.post(
+                '/api/driver/heartbeat',
+                headers={'Authorization': f"Bearer {ids['d1_tok']}"},
+                json={
+                    'truck_id': 21,
+                    'status': 'online',
+                    'location_available': False,
+                    'gps_permission': 'granted',
+                    'gps_error': 'Acquiring GPS fix',
+                },
+            )
+            assert hb_res.status_code == 200
+            st = hb_res.get_json()['state']
+            # SQL state must KEEP fresh GPS coordinates and NOT overwrite with Location Unavailable!
+            assert st['hasFreshGps'] is True
+            assert st['location_available'] is True
+            assert abs(st['currentLat'] - 23.0422) < 1e-6
+            assert abs(st['currentLng'] - 72.5822) < 1e-6
+            assert st['gpsTimestamp'] == now_ms - 1000
+            assert st['heartbeatAt'] >= st['gpsTimestamp']
+
+            # Firebase RTDB mirror patch from that heartbeat must NOT blank currentLat or locationAvailable!
+            trk_patches = [p for u, p in patched_calls if '/trucks/21.json' in u]
+            assert trk_patches
+            for p in trk_patches:
+                assert 'currentLat' not in p or p['currentLat'] is not None
+                assert p.get('locationAvailable') is not False
+
+        # 2. Pure heartbeat on fresh driver WITHOUT any GPS fix must keep gpsTimestamp == 0 & Last GPS unset
+        with patch('waste_route_optimizer.get_firebase_token', return_value=None):
+            hb2 = audit_client.post(
+                '/api/driver/heartbeat',
+                headers={'Authorization': f"Bearer {ids['d2_tok']}"},
+                json={
+                    'truck_id': 22,
+                    'status': 'online',
+                    'location_available': False,
+                    'gps_permission': 'granted',
+                    'gps_error': 'Waiting for GPS satellite fix',
+                },
+            )
+            assert hb2.status_code == 200
+            st2 = hb2.get_json()['state']
+            assert st2['isOnline'] is True
+            assert st2['hasFreshGps'] is False
+            assert st2['gpsTimestamp'] == 0
+            assert st2['heartbeatAt'] > 0
+            assert st2['currentLat'] is None
+    finally:
+        app.config['ENABLE_RTDB_SYNC_IN_TESTS'] = False
 
 
 def test_5_e2e_live_tracker_comprehensive_audit_desktop_and_mobile(audit_client):
@@ -509,6 +624,98 @@ def test_5_e2e_live_tracker_comprehensive_audit_desktop_and_mobile(audit_client)
                 return { gotErr, stillLockedAfterThrow, registeredAfterRetry };
             }""")
             assert listener_res == {'gotErr': True, 'stillLockedAfterThrow': False, 'registeredAfterRetry': True}
+
+            # Verify card diagnostics & HTTP fallback resilience WHILE both trucks have active stops:
+            # 1) Heartbeat-only state with NO coordinates must show "No GPS fix" (NEVER heartbeat age!) & zero marker while keeping stops intact
+            # 2) Recovering via direct Android RTDB fix (even with stale locationAvailable=false) spawns marker dynamically!
+            # 3) Subsequent no-location heartbeat cannot erase fresh active coordinates or marker!
+            diag_flow = page.evaluate(f"""() => {{
+                const tsNow = Date.now();
+                // Case 1: Pure heartbeat 7s ago with no coords + leftover timestamp -> must NOT show "7s ago" for Last GPS
+                const hbOnlyState = window.evaluateTruckTrackingState({{
+                    status: 'online',
+                    locationAvailable: false,
+                    heartbeatAt: tsNow - 7000,
+                    lastUpdated: tsNow - 7000,
+                    timestamp: tsNow - 7000,
+                    gps_permission: 'granted',
+                    last_error: 'Waiting for GPS satellite fix'
+                }}, false);
+
+                // Also test live Truck 22 transitioning cleanly when GPS becomes unavailable (keeps route stops visible!)
+                window.liveTrucks['22'] = {{
+                    driverId: {ids["d2_id"]},
+                    status: 'online',
+                    locationAvailable: false,
+                    heartbeatAt: tsNow - 7000,
+                    lastUpdated: tsNow - 7000,
+                    gps_permission: 'granted',
+                    last_error: 'Waiting for GPS satellite fix'
+                }};
+                window.driverLocations['{ids["d2_id"]}'] = window.liveTrucks['22'];
+                window.renderProgress();
+                const marker22WhenNoGps = Boolean(window.liveTruckMarkers['22']);
+                const stops22StillPresentWhenNoGps = Boolean(window.routesData['route_22'] && Object.keys(window.routesData['route_22'].stops || {{}}).length > 0);
+                const cardHtmlNoGps = document.getElementById('truck-list').innerText;
+
+                // Case 2: Reproduce exact screenshot race -> direct Android write on /trucks/22 with newer coords + stale locationAvailable=false
+                window.mergeLocationData(window.liveTrucks, '22', {{
+                    driverId: {ids["d2_id"]},
+                    status: 'online',
+                    locationAvailable: false,
+                    heartbeatAt: tsNow - 20000,
+                    lastUpdated: tsNow - 4000,
+                    currentLat: 23.0462,
+                    currentLng: 72.5912,
+                    lat: 23.0462,
+                    lng: 72.5912,
+                    speed: 14,
+                    accuracy: 9,
+                    timestamp: tsNow - 4000
+                }});
+                const afterDirectFix = window.evaluateTruckTrackingState(window.getTruckData('22'), false);
+
+                // Case 3: Out-of-order/keepalive no-coord heartbeat arrives 1s later -> must NOT wipe active coordinates
+                window.mergeLocationData(window.liveTrucks, '22', {{
+                    driverId: {ids["d2_id"]},
+                    status: 'online',
+                    locationAvailable: false,
+                    heartbeatAt: tsNow - 3000,
+                    lastUpdated: tsNow - 3000,
+                    gps_permission: 'granted',
+                    last_error: 'Waiting for GPS satellite fix'
+                }});
+                const afterKeepaliveHb = window.evaluateTruckTrackingState(window.getTruckData('22'), false);
+
+                window.renderProgress();
+                return {{
+                    hbState: hbOnlyState.state,
+                    hbGpsTs: hbOnlyState.gpsTimestamp,
+                    hbPresence: hbOnlyState.presenceLabel,
+                    marker22WhenNoGps,
+                    stops22StillPresentWhenNoGps,
+                    hasNoGpsFixLabel: cardHtmlNoGps.includes('No GPS fix'),
+                    directState: afterDirectFix.state,
+                    directHasFresh: afterDirectFix.hasFreshGps,
+                    afterHbHasFresh: afterKeepaliveHb.hasFreshGps,
+                    marker22StillPresent: Boolean(window.liveTruckMarkers['22'])
+                }};
+            }}""")
+            assert diag_flow['hbState'] == 'location_unavailable'
+            assert diag_flow['hbGpsTs'] == 0
+            assert diag_flow['hbPresence'] == 'Online'
+            assert diag_flow['marker22WhenNoGps'] is False
+            assert diag_flow['stops22StillPresentWhenNoGps'] is True
+            assert diag_flow['hasNoGpsFixLabel'] is True
+            assert diag_flow['directState'] == 'online'
+            assert diag_flow['directHasFresh'] is True
+            assert diag_flow['afterHbHasFresh'] is True
+            assert diag_flow['marker22StillPresent'] is True
+
+            # Verify live diagnostic readout rendered on card (HB + Sync indicator, zero secrets)
+            card_text = page.locator('#truck-list').inner_text()
+            assert 'HB:' in card_text
+            assert 'Sync:' in card_text
 
             # D. Verify routes/route_22/stops = null clears stops (instead of leaving stale stops behind)
             page.evaluate("""() => {

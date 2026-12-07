@@ -916,14 +916,34 @@
             if (!data || !key) return;
             let strKey = String(key);
             let existing = targetDict[strKey] || targetDict[key] || {};
+            let nowMs = Date.now();
+
+            let exCoords = _extractValidCoordPair(
+                existing.currentLat !== undefined && existing.currentLat !== null ? existing.currentLat : (existing.lat !== undefined && existing.lat !== null ? existing.lat : existing.latitude),
+                existing.currentLng !== undefined && existing.currentLng !== null ? existing.currentLng : (existing.lng !== undefined && existing.lng !== null ? existing.lng : existing.longitude)
+            );
+            let exGpsTs = exCoords ? parseTimestamp(existing.gpsTimestamp || existing.locationUpdatedAt || existing.timestamp || 0, nowMs) : 0;
+
+            let inCoords = _extractValidCoordPair(
+                data.currentLat !== undefined && data.currentLat !== null ? data.currentLat : (data.lat !== undefined && data.lat !== null ? data.lat : data.latitude),
+                data.currentLng !== undefined && data.currentLng !== null ? data.currentLng : (data.lng !== undefined && data.lng !== null ? data.lng : data.longitude)
+            );
+            let inGpsTs = inCoords ? parseTimestamp(data.gpsTimestamp || data.locationUpdatedAt || data.timestamp || 0, nowMs) : 0;
+            if (inCoords && inGpsTs === 0) {
+                inGpsTs = parseTimestamp(data.lastUpdated || 0, nowMs);
+            }
+            let inHbTs = parseTimestamp(data.heartbeatAt || data.lastUpdated || 0, nowMs);
+            let inPermDenied = (String(data.gpsPermission || data.gps_permission || '').toLowerCase() === 'denied');
+            let inExplicitHwOff = inPermDenied || /disabled|denied/i.test(String(data.last_error || data.locationError || ''));
+
             let merged = Object.assign({}, existing);
             for (let prop in data) {
                 if (data[prop] !== undefined && data[prop] !== null) {
                     merged[prop] = data[prop];
                 }
             }
-            // Explicit offline or location_available=false must clear stale active coordinate projections & speed
-            if (data.status === 'offline' || data.location_available === false || data.locationAvailable === false) {
+
+            if (data.status === 'offline') {
                 merged.currentLat = null;
                 merged.currentLng = null;
                 merged.lat = null;
@@ -932,8 +952,71 @@
                 merged.longitude = null;
                 merged.speed = null;
                 merged.heading = null;
+                merged.locationAvailable = false;
+                merged.location_available = false;
                 if (data.lastKnownLat === null) merged.lastKnownLat = null;
                 if (data.lastKnownLng === null) merged.lastKnownLng = null;
+                if (data.gpsTimestamp === 0 || data.gpsTimestamp === null) merged.gpsTimestamp = 0;
+            } else if (data.location_available === false || data.locationAvailable === false) {
+                // Direct Android RTDB writes cannot reset Admin-only locationAvailable boolean.
+                // If this snapshot contains fresh valid coordinates newer than heartbeatAt, treat GPS as live.
+                if (inCoords && inGpsTs > 0 && !inExplicitHwOff && (inHbTs === 0 || inGpsTs >= inHbTs) && (nowMs - inGpsTs <= GPS_FRESHNESS_THRESHOLD_MS)) {
+                    merged.gpsTimestamp = inGpsTs;
+                    merged.locationAvailable = true;
+                    merged.location_available = true;
+                    merged.last_error = null;
+                    merged.locationError = null;
+                } else if (exCoords && exGpsTs > 0 && !inExplicitHwOff && (nowMs - exGpsTs <= GPS_FRESHNESS_THRESHOLD_MS) && !inCoords && (inHbTs <= exGpsTs || (inHbTs - exGpsTs) <= GPS_FRESHNESS_THRESHOLD_MS)) {
+                    // Never allow a presence/acquiring keepalive heartbeat to overwrite a fresher active GPS fix
+                    merged.currentLat = exCoords[0];
+                    merged.currentLng = exCoords[1];
+                    merged.lat = exCoords[0];
+                    merged.lng = exCoords[1];
+                    merged.gpsTimestamp = exGpsTs;
+                    merged.timestamp = exGpsTs;
+                    merged.speed = existing.speed;
+                    merged.heading = existing.heading;
+                    merged.accuracy = existing.accuracy;
+                    merged.locationAvailable = true;
+                    merged.location_available = true;
+                } else {
+                    merged.currentLat = null;
+                    merged.currentLng = null;
+                    merged.lat = null;
+                    merged.lng = null;
+                    merged.latitude = null;
+                    merged.longitude = null;
+                    merged.speed = null;
+                    merged.heading = null;
+                    merged.locationAvailable = false;
+                    merged.location_available = false;
+                    if (!inCoords && exCoords && exGpsTs > 0) {
+                        merged.lastKnownLat = exCoords[0];
+                        merged.lastKnownLng = exCoords[1];
+                        merged.gpsTimestamp = exGpsTs;
+                    }
+                    if (data.lastKnownLat === null) merged.lastKnownLat = null;
+                    if (data.lastKnownLng === null) merged.lastKnownLng = null;
+                }
+            } else if (inCoords) {
+                if (exCoords && exGpsTs > 0 && inGpsTs > 0 && exGpsTs > inGpsTs) {
+                    // Out-of-order older GPS snapshot must NEVER replace newer live coordinates
+                    merged.currentLat = exCoords[0];
+                    merged.currentLng = exCoords[1];
+                    merged.lat = exCoords[0];
+                    merged.lng = exCoords[1];
+                    merged.gpsTimestamp = exGpsTs;
+                    merged.timestamp = exGpsTs;
+                    merged.speed = existing.speed;
+                    merged.heading = existing.heading;
+                    merged.accuracy = existing.accuracy;
+                } else {
+                    merged.gpsTimestamp = inGpsTs;
+                    merged.locationAvailable = true;
+                    merged.location_available = true;
+                    merged.last_error = null;
+                    merged.locationError = null;
+                }
             } else if (data.currentLat === undefined && data.lat === undefined && data.latitude === undefined) {
                 if (existing.currentLat !== undefined) merged.currentLat = existing.currentLat;
                 if (existing.currentLng !== undefined) merged.currentLng = existing.currentLng;
@@ -941,6 +1024,7 @@
                 if (existing.lng !== undefined) merged.lng = existing.lng;
                 if (existing.latitude !== undefined) merged.latitude = existing.latitude;
                 if (existing.longitude !== undefined) merged.longitude = existing.longitude;
+                if (exGpsTs > 0) merged.gpsTimestamp = exGpsTs;
             }
             targetDict[strKey] = merged;
             targetDict[key] = merged;
@@ -1413,12 +1497,7 @@
             for (let tid in ft) {
                 let incoming = ft[tid];
                 if (!incoming) continue;
-                let existing = window.liveTrucks[String(tid)];
-                let inTs = parseTimestamp(incoming.lastUpdated || incoming.timestamp || incoming.heartbeatAt);
-                let exTs = existing ? parseTimestamp(existing.lastUpdated || existing.timestamp || existing.heartbeatAt) : 0;
-                if (!existing || inTs >= exTs) {
-                    mergeLocationData(window.liveTrucks, String(tid), incoming);
-                }
+                mergeLocationData(window.liveTrucks, String(tid), incoming);
             }
         }
 
@@ -1426,10 +1505,14 @@
             if (window._fleetSyncInFlight) return;
             window._fleetSyncInFlight = true;
             fetch('/api/live_fleet_status')
-                .then(r => r.json())
+                .then(r => {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.json();
+                })
                 .then(data => {
                     if (data && data.success) {
                         window._lastHttpTelemetryOkAt = Date.now();
+                        window._lastHttpTelemetryError = false;
                         if (Array.isArray(data.drivers)) {
                             applyDriversPayload(data.drivers);
                         }
@@ -1439,7 +1522,10 @@
                         scheduleRender();
                     }
                 })
-                .catch(e => console.warn("[HTTP FLEET SYNC] warning:", e))
+                .catch(e => {
+                    window._lastHttpTelemetryError = true;
+                    console.warn("[HTTP FLEET SYNC] warning:", e);
+                })
                 .finally(() => {
                     window._fleetSyncInFlight = false;
                 });
@@ -1785,30 +1871,61 @@
 
             if (nodes.length === 0) return null;
 
-            // Sort ascending by valid update timestamp so latest updates take precedence
+            let nowMs = Date.now();
+            // Sort ascending by latest timestamp so newest presence/GPS metadata wins while keeping fresh GPS isolated
             nodes.sort((a, b) => {
-                let tsA = parseTimestamp(a.lastUpdated || a.gpsTimestamp || a.timestamp || a.heartbeatAt || 0);
-                let tsB = parseTimestamp(b.lastUpdated || b.gpsTimestamp || b.timestamp || b.heartbeatAt || 0);
+                let tsA = parseTimestamp(a.lastUpdated || a.gpsTimestamp || a.timestamp || a.heartbeatAt || 0, nowMs);
+                let tsB = parseTimestamp(b.lastUpdated || b.gpsTimestamp || b.timestamp || b.heartbeatAt || 0, nowMs);
                 return tsA - tsB;
             });
 
             let unified = {};
             let bestHistCoords = null;
             let bestHistTs = 0;
+            let bestFreshGps = null;
+            let bestOfflineOrDeniedTs = 0;
+
             nodes.forEach(n => {
+                let nCoords = getTruckCoords(n);
+                let nGpsTs = nCoords ? parseTimestamp(n.gpsTimestamp || n.locationUpdatedAt || n.timestamp || n.lastUpdated || 0, nowMs) : 0;
+                let nHbTs = parseTimestamp(n.heartbeatAt || n.lastUpdated || 0, nowMs);
+                let nPermDenied = (String(n.gpsPermission || n.gps_permission || '').toLowerCase() === 'denied');
+                let nExplicitHwOff = nPermDenied || /disabled|denied/i.test(String(n.last_error || n.locationError || ''));
+                let nExplicitOffOrUnavail = (n.status === 'offline' || n.location_available === false || n.locationAvailable === false);
+                let nNewerThanStaleFlag = Boolean(nCoords && nGpsTs > 0 && !nExplicitHwOff && (n.status !== 'offline') && (nHbTs === 0 || nGpsTs >= nHbTs));
+
+                if (n.status === 'offline' || nExplicitHwOff) {
+                    let offTs = nHbTs || nGpsTs || nowMs;
+                    if (offTs >= bestOfflineOrDeniedTs) bestOfflineOrDeniedTs = offTs;
+                }
+
+                if (nCoords && nGpsTs > 0 && (nowMs - nGpsTs <= GPS_FRESHNESS_THRESHOLD_MS) && (!nExplicitOffOrUnavail || nNewerThanStaleFlag)) {
+                    if (!bestFreshGps || nGpsTs >= bestFreshGps.ts) {
+                        bestFreshGps = {
+                            lat: nCoords[0],
+                            lng: nCoords[1],
+                            ts: nGpsTs,
+                            speed: n.speed,
+                            heading: n.heading,
+                            accuracy: n.accuracy,
+                            provider: n.location_provider || n.provider
+                        };
+                    }
+                }
+
                 let lk = getValidLastKnownCoords(n);
-                let lkTs = parseTimestamp(n.gpsTimestamp || n.timestamp || n.lastUpdated || 0);
+                let lkTs = lk ? parseTimestamp(n.gpsTimestamp || n.locationUpdatedAt || n.timestamp || 0, nowMs) : 0;
                 if (lk && lkTs >= bestHistTs) {
                     bestHistCoords = lk;
                     bestHistTs = lkTs;
                 }
+
                 for (let k in n) {
                     if (n[k] !== undefined && n[k] !== null) {
                         unified[k] = n[k];
                     }
                 }
-                // Respect explicit coordinate clearance / offline override from a newer node
-                if (n.status === 'offline' || n.location_available === false || n.locationAvailable === false) {
+                if (n.status === 'offline' || (nExplicitOffOrUnavail && !nNewerThanStaleFlag)) {
                     unified.currentLat = null;
                     unified.currentLng = null;
                     unified.lat = null;
@@ -1826,6 +1943,23 @@
                 }
             });
 
+            if (bestFreshGps && unified.status !== 'offline' && bestOfflineOrDeniedTs <= bestFreshGps.ts) {
+                unified.currentLat = bestFreshGps.lat;
+                unified.currentLng = bestFreshGps.lng;
+                unified.lat = bestFreshGps.lat;
+                unified.lng = bestFreshGps.lng;
+                unified.gpsTimestamp = bestFreshGps.ts;
+                unified.timestamp = bestFreshGps.ts;
+                unified.speed = bestFreshGps.speed;
+                unified.heading = bestFreshGps.heading;
+                unified.accuracy = bestFreshGps.accuracy;
+                if (bestFreshGps.provider) unified.location_provider = bestFreshGps.provider;
+                unified.locationAvailable = true;
+                unified.location_available = true;
+                unified.last_error = null;
+                unified.locationError = null;
+            }
+
             if (!getValidLastKnownCoords(unified) && bestHistCoords) {
                 unified.lastKnownLat = bestHistCoords[0];
                 unified.lastKnownLng = bestHistCoords[1];
@@ -1834,8 +1968,8 @@
                 }
             }
 
-            // Only backfill active coordinates if latest node did NOT explicitly report offline / locationUnavailable
-            let explicitlyNoLoc = (unified.status === 'offline' || unified.location_available === false || unified.locationAvailable === false);
+            // Backfill active coordinates from freshest valid coordinate node when not offline or denied
+            let explicitlyNoLoc = (unified.status === 'offline' || ((unified.location_available === false || unified.locationAvailable === false) && !bestFreshGps));
             let coords = getTruckCoords(unified);
             if (!coords && !explicitlyNoLoc) {
                 for (let i = nodes.length - 1; i >= 0; i--) {
@@ -1855,7 +1989,7 @@
             if (isFinished) {
                 return {
                     label: 'Completed', cls: 'finished', dotColor: '#10b981', state: 'finished',
-                    presenceLabel: 'Completed', gpsStatusLabel: 'Route Completed',
+                    presenceLabel: 'Completed', gpsStatusLabel: 'Route Completed', diagStatus: 'Route completed',
                     isOnline: false, hasFreshGps: false, hasLocation: false, hasHistoricalLocation: false,
                     gpsTimestamp: 0, heartbeatTimestamp: 0, lastUpdateTs: 0
                 };
@@ -1863,7 +1997,7 @@
             if (!tData) {
                 return {
                     label: 'Offline', cls: 'offline', dotColor: '#64748b', state: 'offline',
-                    presenceLabel: 'Offline', gpsStatusLabel: 'No Live GPS',
+                    presenceLabel: 'Offline', gpsStatusLabel: 'No Live GPS', diagStatus: 'Driver offline',
                     isOnline: false, hasFreshGps: false, hasLocation: false, hasHistoricalLocation: false,
                     gpsTimestamp: 0, heartbeatTimestamp: 0, lastUpdateTs: 0
                 };
@@ -1874,11 +2008,20 @@
             let rawCoords = getTruckCoords(tData);
             let histCoords = getValidLastKnownCoords(tData);
             let permDenied = (String(tData.gpsPermission || tData.gps_permission || '').toLowerCase() === 'denied');
+            let errText = String(tData.last_error || tData.locationError || '').trim();
+            let explicitHwOff = permDenied || /disabled|denied/i.test(errText);
             let explicitLocUnavail = (tData.locationAvailable === false || tData.location_available === false || rawStatus === 'gps_disabled' || tData.trackingState === 'location_unavailable');
 
-            let gpsTs = parseTimestamp(tData.gpsTimestamp || (rawCoords && !explicitLocUnavail ? (tData.timestamp || tData.lastUpdated) : 0), now);
-            let lastGpsTs = parseTimestamp(tData.gpsTimestamp || tData.timestamp || (histCoords ? tData.lastUpdated : 0), now);
-            let hbTs = parseTimestamp(tData.heartbeatAt || tData.lastUpdated || (rawCoords ? tData.timestamp : 0), now);
+            // Strictly separate GPS capture timestamp from heartbeat/presence timestamp.
+            // Never read a non-coordinate heartbeat or lastUpdated as gpsTimestamp.
+            let rawCoordTs = rawCoords ? parseTimestamp(tData.gpsTimestamp || tData.locationUpdatedAt || tData.timestamp || tData.lastUpdated || 0, now) : 0;
+            let histCoordTs = histCoords ? parseTimestamp(tData.gpsTimestamp || tData.locationUpdatedAt || tData.timestamp || 0, now) : 0;
+            let hbTs = parseTimestamp(tData.heartbeatAt || ((rawStatus !== 'offline') ? tData.lastUpdated : 0), now);
+
+            // Only override explicitLocUnavail if fresh coordinates actually exist AND capture timestamp is strictly newer than heartbeat
+            let hasNewerFreshCoords = Boolean(rawCoords && rawCoordTs > 0 && !explicitHwOff && (hbTs === 0 || rawCoordTs >= hbTs));
+            let gpsTs = (rawCoords && (!explicitLocUnavail || hasNewerFreshCoords)) ? rawCoordTs : 0;
+            let lastGpsTs = gpsTs || histCoordTs;
             let latestTs = Math.max(hbTs, gpsTs, lastGpsTs);
 
             let hbAge = hbTs > 0 ? Math.max(0, now - hbTs) : Infinity;
@@ -1896,6 +2039,7 @@
                     state: 'offline',
                     presenceLabel: 'Offline',
                     gpsStatusLabel: 'No Live GPS',
+                    diagStatus: 'Driver offline',
                     isOnline: false,
                     hasFreshGps: false,
                     hasLocation: false,
@@ -1907,7 +2051,7 @@
             }
 
             let hasFreshHeartbeat = (hbTs > 0 && hbAge <= HEARTBEAT_FRESHNESS_THRESHOLD_MS);
-            let hasFreshCoords = Boolean(rawCoords && gpsTs > 0 && gpsAge <= GPS_FRESHNESS_THRESHOLD_MS && !permDenied && !explicitLocUnavail);
+            let hasFreshCoords = Boolean(rawCoords && gpsTs > 0 && gpsAge <= GPS_FRESHNESS_THRESHOLD_MS && !permDenied && (!explicitLocUnavail || hasNewerFreshCoords));
 
             // 2. LIVE or WEAK GPS: verified fresh coordinates within freshness threshold
             if (hasFreshCoords) {
@@ -1920,6 +2064,7 @@
                         state: 'weak',
                         presenceLabel: 'Online',
                         gpsStatusLabel: 'Weak GPS',
+                        diagStatus: `Weak GPS (±${Math.round(acc)}m)`,
                         isOnline: true,
                         hasFreshGps: true,
                         hasLocation: true,
@@ -1937,6 +2082,7 @@
                         state: 'syncing',
                         presenceLabel: 'Online',
                         gpsStatusLabel: 'Syncing GPS',
+                        diagStatus: 'Syncing buffered telemetry',
                         isOnline: true,
                         hasFreshGps: true,
                         hasLocation: true,
@@ -1953,6 +2099,7 @@
                     state: 'online',
                     presenceLabel: 'Online',
                     gpsStatusLabel: 'Live GPS',
+                    diagStatus: 'Live GPS operational',
                     isOnline: true,
                     hasFreshGps: true,
                     hasLocation: true,
@@ -1965,6 +2112,13 @@
 
             // 3. ONLINE — LOCATION UNAVAILABLE: valid heartbeat without fresh valid coordinates
             if (hasFreshHeartbeat) {
+                let diagMsg = permDenied
+                    ? 'Permission denied on driver device'
+                    : (/disabled/i.test(errText)
+                        ? 'Device location services disabled'
+                        : (/WEAK_ACCURACY|SUSPICIOUS_JUMP|Rejected/i.test(errText)
+                            ? errText
+                            : (errText || 'Waiting for first valid GPS fix')));
                 return {
                     label: permDenied ? 'Online • GPS Denied' : 'Online • Location Unavailable',
                     cls: permDenied ? 'gps-disabled' : 'location-unavailable',
@@ -1972,6 +2126,7 @@
                     state: 'location_unavailable',
                     presenceLabel: 'Online',
                     gpsStatusLabel: permDenied ? 'GPS Denied' : 'Location Unavailable',
+                    diagStatus: diagMsg,
                     isOnline: true,
                     hasFreshGps: false,
                     hasLocation: false,
@@ -1992,6 +2147,7 @@
                     state: 'stale',
                     presenceLabel: 'Unconfirmed',
                     gpsStatusLabel: 'Stale GPS',
+                    diagStatus: `Last valid GPS ${ageStr}`,
                     isOnline: false,
                     hasFreshGps: false,
                     hasLocation: false,
@@ -2012,6 +2168,7 @@
                 state: 'offline',
                 presenceLabel: 'Offline',
                 gpsStatusLabel: 'No Live GPS',
+                diagStatus: 'Driver offline',
                 isOnline: false,
                 hasFreshGps: false,
                 hasLocation: false,
@@ -2375,10 +2532,10 @@
                     if (tNotConf > 0) statsStr += ` <span class="t-stats-muted">&middot; ${tNotConf} unconfirmed</span>`;
                 }
 
-                // Structured, consistent telemetry panel (never display old 0 km/h or inconsistent minute counts)
+                // Structured, consistent telemetry panel separating actual GPS captures from driver heartbeats
                 let nowMs = Date.now();
-                let lastGpsAgeText = gpsInfo.gpsTimestamp > 0 ? formatRelativeAge(Math.max(0, nowMs - gpsInfo.gpsTimestamp)) : 'No fix';
-                let hbAgeText = gpsInfo.heartbeatTimestamp > 0 ? formatRelativeAge(Math.max(0, nowMs - gpsInfo.heartbeatTimestamp)) : '';
+                let lastGpsAgeText = gpsInfo.gpsTimestamp > 0 ? formatRelativeAge(Math.max(0, nowMs - gpsInfo.gpsTimestamp)) : 'No GPS fix';
+                let hbAgeText = gpsInfo.heartbeatTimestamp > 0 ? formatRelativeAge(Math.max(0, nowMs - gpsInfo.heartbeatTimestamp)) : '—';
                 let rawAcc = (tData && tData.accuracy !== undefined && tData.accuracy !== null) ? parseFloat(tData.accuracy) : null;
                 let accText = (rawAcc !== null && Number.isFinite(rawAcc) && rawAcc > 0)
                     ? (gpsInfo.hasFreshGps ? `±${Math.round(rawAcc)}m` : `±${Math.round(rawAcc)}m (last)`)
@@ -2396,10 +2553,14 @@
                 let boxBg = gpsInfo.hasFreshGps ? '#f0fdf4' : (gpsInfo.state === 'location_unavailable' ? '#f0f9ff' : '#f8fafc');
                 let boxBorder = gpsInfo.hasFreshGps ? '#bbf7d0' : (gpsInfo.state === 'location_unavailable' ? '#bae6fd' : '#e2e8f0');
                 let boxColor = gpsInfo.hasFreshGps ? '#166534' : (gpsInfo.state === 'location_unavailable' ? '#0369a1' : 'var(--text-muted)');
-                let rawErr = tData && (tData.last_error || tData.locationError);
-                let errNote = (gpsInfo.state === 'location_unavailable' && rawErr)
-                    ? `<div style="margin-top:4px; font-size:10.5px; color:#0369a1;"><i class="fa-solid fa-triangle-exclamation"></i> ${escHtml(rawErr)}${hbAgeText ? ` &bull; Heartbeat ${hbAgeText}` : ''}</div>`
-                    : '';
+                let syncLabel = (!isFirebaseConnected || !isFirebaseAuthConfirmed() || usingFallback)
+                    ? (window._lastHttpTelemetryError ? 'Sync: HTTP Error' : 'Sync: HTTP Fallback')
+                    : 'Sync: RTDB Live';
+                let diagText = gpsInfo.diagStatus || gpsInfo.gpsStatusLabel || '';
+                let errNote = `<div style="margin-top:4px; font-size:10.5px; display:flex; justify-content:space-between; gap:6px; flex-wrap:wrap; opacity:0.9;">
+                    <span>${escHtml(diagText)} &bull; HB: ${hbAgeText}</span>
+                    <span>${syncLabel}</span>
+                </div>`;
 
                 let telemetryBadge = `
                     <div style="font-size:11px; font-weight:600; color:${boxColor}; margin-top:8px; background:${boxBg}; padding:6px 8px; border-radius:6px; border:1px solid ${boxBorder};">
@@ -2410,7 +2571,7 @@
                         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
                             <span title="Horizontal GPS Accuracy"><i class="fa-solid fa-crosshairs"></i> ${accText}</span>
                             ${speedHtml}
-                            <span title="Last Valid GPS Update"><i class="fa-regular fa-clock"></i> Last GPS: ${lastGpsAgeText}</span>
+                            <span title="Last Valid GPS Capture"><i class="fa-regular fa-clock"></i> Last GPS: ${lastGpsAgeText}</span>
                         </div>
                         ${errNote}
                     </div>

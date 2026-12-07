@@ -89,9 +89,9 @@ public class GpsAccuracyValidator {
 
         boolean isStale = age > MAX_STALE_AGE_MS;
 
-        // 4. Accuracy evaluation
+        // 4. Accuracy evaluation (missing/zero accuracy from fused/backup providers treated as Weak Live rather than dropped)
         if (accuracy <= 0.0f) {
-            accuracy = 999.0f;
+            accuracy = 50.0f;
         }
 
         boolean isWeak = accuracy > ACCURACY_GOOD_THRESHOLD_METERS;

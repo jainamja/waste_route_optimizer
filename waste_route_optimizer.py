@@ -928,12 +928,29 @@ def upsert_driver_live_state(
                 state.location_available = True if location_available is None else bool(location_available)
                 state.last_error = None
     if not (clear_coords or state.status == 'offline') and not coords_ok and location_available is not None:
-        state.location_available = bool(location_available)
-        if not state.location_available:
-            state.latitude = None
-            state.longitude = None
-            state.speed = None
-            state.location_at = 0
+        existing_loc_at = int(state.location_at or 0)
+        has_stored_coords = is_valid_gps_coord(state.latitude, state.longitude)[0]
+        if not bool(location_available):
+            err_l = (str(last_error or state.last_error or '')).lower()
+            perm_denied = (str(gps_permission or state.gps_permission or '').strip().lower() == 'denied')
+            fix_still_fresh = (
+                has_stored_coords
+                and existing_loc_at > 0
+                and (existing_loc_at >= eff_hb or (eff_hb - existing_loc_at) <= GPS_FRESHNESS_THRESHOLD_MS)
+            )
+            explicit_hardware_off = perm_denied or ('disabled' in err_l) or ('denied' in err_l)
+            if fix_still_fresh and not explicit_hardware_off:
+                # Never allow a non-coordinate keepalive heartbeat to erase a fresher/active live GPS fix
+                state.location_available = True
+            else:
+                state.location_available = False
+                if existing_loc_at == 0:
+                    state.latitude = None
+                    state.longitude = None
+                    state.speed = None
+        else:
+            if has_stored_coords and existing_loc_at > 0:
+                state.location_available = True
 
     state.updated_at = max(state.updated_at or 0, now_ms)
     if commit:
@@ -9625,8 +9642,13 @@ def driver_telemetry_sync():
                         existing_ts = 0
                         if t_resp.status_code == 200 and t_resp.json():
                             t_data = t_resp.json()
+                            ex_coords_ok, _, _ = is_valid_gps_coord(
+                                t_data.get('currentLat') if t_data.get('currentLat') is not None else t_data.get('lat'),
+                                t_data.get('currentLng') if t_data.get('currentLng') is not None else t_data.get('lng')
+                            )
+                            ex_ts_raw = t_data.get('gpsTimestamp') or (t_data.get('timestamp') if ex_coords_ok else None)
                             ex_norm, ex_ok, _ = normalize_timestamp_ms(
-                                t_data.get('gpsTimestamp') or t_data.get('timestamp'),
+                                ex_ts_raw,
                                 now_ms=ref_now_ms,
                                 allow_legacy_small_int=True
                             )
@@ -9653,9 +9675,13 @@ def driver_telemetry_sync():
                                 "locationError": None,
                                 "status": status_str
                             }
-                            _fb_http_patch(f"{firebase_url}/trucks/{rt_tid}.json?{auth_q}", json=patch_payload, timeout=2)
+                            p_trk = _fb_http_patch(f"{firebase_url}/trucks/{rt_tid}.json?{auth_q}", json=patch_payload, timeout=2)
+                            if getattr(p_trk, 'status_code', 200) >= 400:
+                                app.logger.warning(f"[TELEMETRY SYNC] RTDB truck {rt_tid} patch returned HTTP {p_trk.status_code}")
                             if fix_obj.get('driver_id'):
-                                _fb_http_patch(f"{firebase_url}/driver_locations/{fix_obj['driver_id']}.json?{auth_q}", json=patch_payload, timeout=2)
+                                p_drv = _fb_http_patch(f"{firebase_url}/driver_locations/{fix_obj['driver_id']}.json?{auth_q}", json=patch_payload, timeout=2)
+                                if getattr(p_drv, 'status_code', 200) >= 400:
+                                    app.logger.warning(f"[TELEMETRY SYNC] RTDB driver {fix_obj['driver_id']} patch returned HTTP {p_drv.status_code}")
                         else:
                             app.logger.info(f"[TELEMETRY SYNC] Truck {rt_tid}: batch capture_time ({fix_obj['capture_time']}) is older than existing live timestamp ({existing_ts}). Live marker NOT overwritten.")
                     except Exception as fb_err:
@@ -9777,9 +9803,17 @@ def driver_heartbeat():
             fb_patch["gpsPermission"] = str(gps_perm)[:24]
         if gps_error and not state.location_available:
             fb_patch["locationError"] = str(gps_error)[:120]
-        else:
+        elif state.location_available:
             fb_patch["locationError"] = None
-        if status_in == "offline" or not state.location_available:
+        if status_in == "offline":
+            fb_patch["currentLat"] = None
+            fb_patch["currentLng"] = None
+            fb_patch["lat"] = None
+            fb_patch["lng"] = None
+            fb_patch["speed"] = None
+            fb_patch["heading"] = None
+        elif not state.location_available:
+            # Explicit unavailable state clears live active coords unless RTDB already holds a newer fix (checked in _mirror_hb)
             fb_patch["currentLat"] = None
             fb_patch["currentLng"] = None
             fb_patch["lat"] = None
@@ -9800,24 +9834,62 @@ def driver_heartbeat():
             fb_patch["gpsTimestamp"] = int(state.location_at or now_ms)
             fb_patch["timestamp"] = int(state.location_at or now_ms)
 
-        def _mirror_hb(tid_v, did_v, patch_obj):
+        def _mirror_hb(tid_v, did_v, patch_obj, ref_now_ms):
             try:
                 id_token = get_firebase_token()
                 if not id_token:
                     return
                 auth_q = get_firebase_auth_param(id_token)
-                _fb_http_patch(f"{firebase_url}/trucks/{tid_v}.json?{auth_q}", json=patch_obj, timeout=2)
-                drv_patch = dict(patch_obj)
+                eff_patch = dict(patch_obj)
+                is_offline_patch = (eff_patch.get("status") == "offline")
+                incoming_gps_ts = eff_patch.get("gpsTimestamp")
+                incoming_hb_ts = int(eff_patch.get("heartbeatAt") or eff_patch.get("lastUpdated") or ref_now_ms)
+
+                # Race protection: never let an async/stale heartbeat overwrite newer GPS coordinates in RTDB
+                if not is_offline_patch:
+                    try:
+                        ex_resp = _fb_http_get(f"{firebase_url}/trucks/{tid_v}.json?{auth_q}", timeout=2)
+                        if getattr(ex_resp, 'status_code', None) == 200 and ex_resp.json():
+                            fb_cur = ex_resp.json()
+                            fb_has_coords, _, _ = is_valid_gps_coord(
+                                fb_cur.get('currentLat') if fb_cur.get('currentLat') is not None else fb_cur.get('lat'),
+                                fb_cur.get('currentLng') if fb_cur.get('currentLng') is not None else fb_cur.get('lng')
+                            )
+                            fb_ts_raw = fb_cur.get('gpsTimestamp') or (fb_cur.get('timestamp') if fb_has_coords else None)
+                            fb_ts_norm, fb_ts_ok, _ = normalize_timestamp_ms(fb_ts_raw, now_ms=ref_now_ms, allow_legacy_small_int=True)
+                            fb_gps_ts = fb_ts_norm if fb_ts_ok else 0
+
+                            if fb_has_coords and fb_gps_ts > 0:
+                                err_str = str(eff_patch.get("locationError") or "").lower()
+                                perm_denied = str(eff_patch.get("gpsPermission") or "").lower() == "denied"
+                                explicit_hw_off = perm_denied or ("disabled" in err_str) or ("denied" in err_str)
+                                if incoming_gps_ts is not None:
+                                    if int(incoming_gps_ts) < fb_gps_ts:
+                                        for gk in ("currentLat", "currentLng", "lat", "lng", "speed", "heading", "accuracy", "gpsTimestamp", "timestamp"):
+                                            eff_patch.pop(gk, None)
+                                elif not explicit_hw_off and (fb_gps_ts >= incoming_hb_ts or (ref_now_ms - fb_gps_ts) <= GPS_FRESHNESS_THRESHOLD_MS):
+                                    # Presence-only / acquiring heartbeat must never erase newer or fresh RTDB coordinates
+                                    for gk in ("currentLat", "currentLng", "lat", "lng", "speed", "heading", "locationAvailable", "locationError"):
+                                        eff_patch.pop(gk, None)
+                    except Exception as race_chk_err:
+                        app.logger.debug(f"[HEARTBEAT] RTDB race-check skipped for truck {tid_v}: {race_chk_err}")
+
+                p_trk = _fb_http_patch(f"{firebase_url}/trucks/{tid_v}.json?{auth_q}", json=eff_patch, timeout=2)
+                if getattr(p_trk, 'status_code', 200) >= 400:
+                    app.logger.warning(f"[HEARTBEAT] RTDB truck {tid_v} mirror failed HTTP {p_trk.status_code}")
+                drv_patch = dict(eff_patch)
                 drv_patch.pop("lat", None)
                 drv_patch.pop("lng", None)
-                _fb_http_patch(f"{firebase_url}/driver_locations/{did_v}.json?{auth_q}", json=drv_patch, timeout=2)
+                p_drv = _fb_http_patch(f"{firebase_url}/driver_locations/{did_v}.json?{auth_q}", json=drv_patch, timeout=2)
+                if getattr(p_drv, 'status_code', 200) >= 400:
+                    app.logger.warning(f"[HEARTBEAT] RTDB driver {did_v} mirror failed HTTP {p_drv.status_code}")
             except Exception as hb_fb_err:
                 app.logger.warning(f"[HEARTBEAT] Firebase mirror warning: {hb_fb_err}")
 
         if app.config.get('TESTING'):
-            _mirror_hb(truck_id_val, driver_id_val, fb_patch)
+            _mirror_hb(truck_id_val, driver_id_val, fb_patch, now_ms)
         else:
-            _firebase_mirror_executor.submit(_mirror_hb, truck_id_val, driver_id_val, fb_patch)
+            _firebase_mirror_executor.submit(_mirror_hb, truck_id_val, driver_id_val, fb_patch, now_ms)
 
     return jsonify({'success': True, 'state': state.to_dict()})
 

@@ -12,7 +12,9 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.location.Location;
+import android.location.LocationListener;
 import android.location.LocationManager;
+import android.os.Bundle;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.net.Uri;
@@ -70,6 +72,7 @@ public class LocationService extends Service {
 
     private FusedLocationProviderClient fusedLocationClient;
     private LocationCallback locationCallback;
+    private LocationListener backupLocationListener;
     private String driverId;
     private String truckId;
     private String idToken;
@@ -89,6 +92,8 @@ public class LocationService extends Service {
     private volatile double lastLiveLat = Double.NaN;
     private volatile double lastLiveLng = Double.NaN;
     private volatile float lastLiveAccuracy = 0.0f;
+    private volatile String lastProvider = null;
+    private volatile String lastRejectionReason = null;
     private long lastProcessedAlertTime = 0;
     private boolean alertPollingStarted = false;
     private boolean heartbeatStarted = false;
@@ -194,6 +199,9 @@ public class LocationService extends Service {
 
         if (directive == ForegroundServiceGuard.StartDirective.UPDATE_TOKEN_ONLY) {
             Log.i(TAG, "LocationService received token update while active");
+            if (locationCallback == null && hasLocationPermission()) {
+                startLocationUpdates();
+            }
             if (syncManager != null) {
                 syncManager.triggerSync();
             }
@@ -267,8 +275,10 @@ public class LocationService extends Service {
                     } catch (Exception ignored) {}
 
                     if (!permOk) {
+                        Log.w(TAG, "[GPS_DIAG] Heartbeat: permission=DENIED");
                         sendHeartbeatToBackend("online", false, "denied", "Location permission missing", null, null, null, null);
                     } else if (!locEnabled) {
+                        Log.w(TAG, "[GPS_DIAG] Heartbeat: permission=GRANTED, deviceLocation=DISABLED");
                         sendHeartbeatToBackend("online", false, "granted", "Device location disabled", null, null, null, null);
                     } else if (lastLiveFixTimeMs > 0L && ageSinceLive <= 105_000L) {
                         // Stationary trucks can pause LocationCallback updates (>20s) while still healthy inside the 120s window.
@@ -281,6 +291,8 @@ public class LocationService extends Service {
                             } catch (SecurityException ignored) {}
                         }
                         if (!Double.isNaN(lastLiveLat) && !Double.isNaN(lastLiveLng)) {
+                            Log.d(TAG, String.format(Locale.US, "[GPS_DIAG] Heartbeat keepalive: provider=%s, fixAgeMs=%d, acc=%.1fm, queuePending=%d",
+                                    lastProvider != null ? lastProvider : "fused", ageSinceLive, lastLiveAccuracy, dbHelper != null ? dbHelper.getPendingCount() : 0));
                             sendHeartbeatToBackend("online", true, "granted", null, lastLiveLat, lastLiveLng, lastLiveAccuracy, lastLiveFixTimeMs);
                         }
                     } else {
@@ -292,8 +304,11 @@ public class LocationService extends Service {
                                         });
                             } catch (SecurityException ignored) {}
                         }
+                        String diagErr = lastRejectionReason != null ? lastRejectionReason : "Waiting for GPS satellite fix";
+                        Log.w(TAG, String.format(Locale.US, "[GPS_DIAG] Heartbeat waiting: permOk=%b, locEnabled=%b, fixAgeMs=%d, reason=%s, queuePending=%d",
+                                permOk, locEnabled, lastLiveFixTimeMs > 0L ? ageSinceLive : -1L, diagErr, dbHelper != null ? dbHelper.getPendingCount() : 0));
                         if (lastLiveFixTimeMs > 0L || (System.currentTimeMillis() - serviceStartTimeMs) > 15_000L) {
-                            sendHeartbeatToBackend("online", false, "granted", "Waiting for GPS satellite fix", null, null, null, null);
+                            sendHeartbeatToBackend("online", false, "granted", diagErr, null, null, null, null);
                         }
                     }
                     Thread.sleep(15_000L);
@@ -523,15 +538,30 @@ public class LocationService extends Service {
         if (locationCallback != null) {
             return;
         }
-        if (!hasLocationPermission()) {
+        boolean permOk = hasLocationPermission();
+        boolean locEnabled = true;
+        boolean gpsProv = false;
+        boolean netProv = false;
+        try {
+            if (locationManager != null) {
+                locEnabled = LocationManagerCompat.isLocationEnabled(locationManager);
+                gpsProv = locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER);
+                netProv = locationManager.isProviderEnabled(LocationManager.NETWORK_PROVIDER);
+            }
+        } catch (Exception ignored) {}
+        Log.i(TAG, String.format(Locale.US,
+                "[GPS_DIAG] startLocationUpdates: permOk=%b, locEnabled=%b, gpsProvider=%b, netProvider=%b, truckId=%s, driverId=%s",
+                permOk, locEnabled, gpsProv, netProv, truckId, driverId));
+        if (!permOk) {
             Log.w(TAG, "Cannot start location updates: location permission missing");
             return;
         }
 
-        // High-accuracy continuous GPS tracking (1.5s interval with 1.0s fastest rate)
-        LocationRequest locationRequest = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1500)
-                .setMinUpdateIntervalMillis(1000)
-                .setMinUpdateDistanceMeters(0.5f)
+        // High-accuracy continuous GPS tracking (2.5s interval, 0m distance filter so stationary vehicles remain tracked)
+        LocationRequest locationRequest = new LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2500)
+                .setMinUpdateIntervalMillis(1500)
+                .setMaxUpdateDelayMillis(5000)
+                .setMinUpdateDistanceMeters(0.0f)
                 .build();
 
         LocationCallback callback = new LocationCallback() {
@@ -547,11 +577,48 @@ public class LocationService extends Service {
         try {
             fusedLocationClient.requestLocationUpdates(locationRequest, callback, Looper.getMainLooper());
             locationCallback = callback;
-            // Immediately query current / last-known fix so tracking starts without waiting for movement
+            // Seed immediately from last location / current fix so stationary devices don't wait
+            fusedLocationClient.getLastLocation().addOnSuccessListener(loc -> {
+                if (loc != null) processIncomingLocation(loc);
+            });
             fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
                     .addOnSuccessListener(loc -> {
                         if (loc != null) processIncomingLocation(loc);
                     });
+
+            // Register backup Android LocationManager listener on active providers (fused continues even if GPS_PROVIDER is off)
+            if (locationManager != null && backupLocationListener == null) {
+                backupLocationListener = new LocationListener() {
+                    @Override
+                    public void onLocationChanged(Location location) {
+                        if (location != null) processIncomingLocation(location);
+                    }
+                    @Override
+                    public void onStatusChanged(String provider, int status, Bundle extras) {}
+                    @Override
+                    public void onProviderEnabled(String provider) {
+                        Log.i(TAG, "[GPS_DIAG] Provider enabled: " + provider);
+                    }
+                    @Override
+                    public void onProviderDisabled(String provider) {
+                        Log.w(TAG, "[GPS_DIAG] Provider disabled: " + provider);
+                    }
+                };
+                if (gpsProv) {
+                    try {
+                        Location lk = locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER);
+                        if (lk != null) processIncomingLocation(lk);
+                        locationManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 4000L, 0.0f, backupLocationListener, Looper.getMainLooper());
+                    } catch (Exception e) { Log.w(TAG, "Backup GPS_PROVIDER warning: " + e.getMessage()); }
+                }
+                if (netProv) {
+                    try {
+                        Location lkNet = locationManager.getLastKnownLocation(LocationManager.NETWORK_PROVIDER);
+                        if (lkNet != null) processIncomingLocation(lkNet);
+                        locationManager.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 5000L, 0.0f, backupLocationListener, Looper.getMainLooper());
+                    } catch (Exception e) { Log.w(TAG, "Backup NETWORK_PROVIDER warning: " + e.getMessage()); }
+                }
+            }
         } catch (SecurityException se) {
             Log.e(TAG, "SecurityException requesting location updates", se);
             locationCallback = null;
@@ -571,21 +638,33 @@ public class LocationService extends Service {
 
         locationExecutor.execute(() -> {
             try {
+                long wallNow = System.currentTimeMillis();
+                long rawLocTime = loc.getTime();
+                // Normalize HAL/clock drift slightly ahead of wall clock so valid fixes aren't discarded as future timestamps
+                long captureTime = (rawLocTime > 0L)
+                        ? ((rawLocTime <= wallNow + 10_000L) ? Math.min(rawLocTime, wallNow) : rawLocTime)
+                        : wallNow;
+                float rawAcc = loc.hasAccuracy() ? loc.getAccuracy() : 0.0f;
+                float rawSpd = loc.hasSpeed() ? loc.getSpeed() : 0.0f;
+                float rawBrg = loc.hasBearing() ? loc.getBearing() : 0.0f;
+                String providerName = loc.getProvider() != null ? loc.getProvider() : "fused";
+
                 // 1. Accuracy and Reasonableness Validation
-                GpsAccuracyValidator.ValidationResult result = accuracyValidator.validate(loc);
+                GpsAccuracyValidator.ValidationResult result = accuracyValidator.validate(
+                        loc.getLatitude(), loc.getLongitude(), rawAcc, rawSpd, rawBrg, captureTime, providerName);
+                int pendingQueue = dbHelper != null ? dbHelper.getPendingCount() : 0;
                 if (!result.isValid) {
-                    Log.w(TAG, "Rejected invalid GPS reading: " + result.reason);
+                    lastRejectionReason = "Rejected: " + result.reason;
+                    Log.w(TAG, String.format(Locale.US,
+                            "[GPS_DIAG] Rejected fix: provider=%s, acc=%.1fm, reason=%s, queuePending=%d",
+                            providerName, rawAcc, result.reason, pendingQueue));
                     return;
                 }
 
-                long captureTime = loc.getTime() > 0 ? loc.getTime() : System.currentTimeMillis();
-
                 // 2. Normalize metrics & persist to Durable SQLite Queue BEFORE Network Attempt
-                float rawSpeedMps = loc.hasSpeed() ? Math.max(0.0f, loc.getSpeed()) : 0.0f;
-                float speedKmh = Math.min(rawSpeedMps * 3.6f, 300.0f);
-                float rawHeading = loc.hasBearing() ? loc.getBearing() : 0.0f;
-                float normHeading = ((rawHeading % 360.0f) + 360.0f) % 360.0f;
-                float normAccuracy = loc.hasAccuracy() ? Math.max(0.0f, loc.getAccuracy()) : 0.0f;
+                float speedKmh = Math.min(Math.max(0.0f, rawSpd) * 3.6f, 300.0f);
+                float normHeading = ((rawBrg % 360.0f) + 360.0f) % 360.0f;
+                float normAccuracy = Math.max(0.0f, rawAcc);
 
                 GpsRecord record = new GpsRecord();
                 record.driverId = effectiveDriverId;
@@ -596,7 +675,7 @@ public class LocationService extends Service {
                 record.accuracy = normAccuracy;
                 record.speed = speedKmh;
                 record.bearing = normHeading;
-                record.provider = loc.getProvider() != null ? loc.getProvider() : "fused";
+                record.provider = providerName;
                 record.captureTime = captureTime;
 
                 dbHelper.insert(record);
@@ -609,6 +688,11 @@ public class LocationService extends Service {
                     lastLiveLat = loc.getLatitude();
                     lastLiveLng = loc.getLongitude();
                     lastLiveAccuracy = normAccuracy;
+                    lastProvider = providerName;
+                    lastRejectionReason = null;
+                    Log.d(TAG, String.format(Locale.US,
+                            "[GPS_DIAG] Accepted live fix: provider=%s, acc=%.1fm, ageMs=%d, status=%s, queuePending=%d",
+                            providerName, normAccuracy, Math.max(0L, wallNow - captureTime), result.status, pendingQueue));
                     if (syncManager == null || syncManager.isConnected()) {
                         String truckPayload = String.format(Locale.US,
                                 "{\"currentLat\": %.6f, \"currentLng\": %.6f, \"lat\": %.6f, \"lng\": %.6f, \"speed\": %.1f, \"heading\": %.1f, \"accuracy\": %.1f, \"lastUpdated\": %d, \"timestamp\": %d, \"status\": \"online\"}",
@@ -630,9 +714,14 @@ public class LocationService extends Service {
                         }
                     }
                 } else {
-                    Log.i(TAG, "Queued non-live GPS fix (" + result.status + "): " + result.reason);
-                    sendHeartbeatToBackend("online", true, "granted", null,
-                            loc.getLatitude(), loc.getLongitude(), normAccuracy, captureTime);
+                    lastRejectionReason = result.status + ": " + result.reason;
+                    Log.i(TAG, "[GPS_DIAG] Queued non-live GPS fix (" + result.status + "): " + result.reason + ", queuePending=" + pendingQueue);
+                    // Only report unavailable heartbeat if no recent fresh live fix is still active
+                    long liveAgeMs = lastLiveFixTimeMs > 0L ? (wallNow - lastLiveFixTimeMs) : Long.MAX_VALUE;
+                    if (lastLiveFixTimeMs == 0L || liveAgeMs > 105_000L) {
+                        sendHeartbeatToBackend("online", false, "granted", lastRejectionReason,
+                                null, null, normAccuracy, null);
+                    }
                 }
 
                 // 5. Trigger background synchronization for durable backend persistence + fallback mirror
@@ -705,7 +794,7 @@ public class LocationService extends Service {
 
             code = conn.getResponseCode();
             if (code == 401 || code == 403) {
-                Log.w(TAG, "Firebase " + code + " Unauthorized/Forbidden - refreshing token");
+                Log.w(TAG, "[GPS_DIAG] Firebase RTDB " + code + " Unauthorized/Forbidden - refreshing token");
                 idToken = null;
                 tokenExpiresAt = 0;
                 closeConn = true;
@@ -714,10 +803,10 @@ public class LocationService extends Service {
                     byte[] buf = new byte[256];
                     while (is.read(buf) != -1) {}
                 } catch (Exception ignored) {}
-                Log.d(TAG, "Firebase PATCH success: " + code);
+                Log.d(TAG, "[GPS_DIAG] Firebase PATCH success: " + code);
             } else {
                 closeConn = true;
-                Log.w(TAG, "Firebase PATCH returned: " + code);
+                Log.w(TAG, "[GPS_DIAG] Firebase PATCH failed HTTP " + code);
             }
         } catch (Exception e) {
             closeConn = true;
@@ -774,6 +863,7 @@ public class LocationService extends Service {
                 }
             }
             if (accuracy != null) body.put("accuracy", accuracy);
+            if (lastProvider != null) body.put("provider", lastProvider);
 
             URL url = new URL("https://waste-route-optimizer-190z.onrender.com/api/driver/heartbeat");
             conn = (HttpURLConnection) url.openConnection();
@@ -788,7 +878,11 @@ public class LocationService extends Service {
                 os.write(body.toString().getBytes("utf-8"));
             }
             int code = conn.getResponseCode();
-            Log.d(TAG, "Backend heartbeat (" + statusStr + ", locAvail=" + locationAvailable + ") -> HTTP " + code);
+            if (code >= 400) {
+                Log.w(TAG, "[GPS_DIAG] Backend heartbeat (" + statusStr + ", locAvail=" + locationAvailable + ") -> HTTP " + code);
+            } else {
+                Log.d(TAG, "[GPS_DIAG] Backend heartbeat (" + statusStr + ", locAvail=" + locationAvailable + ") -> HTTP " + code);
+            }
         } catch (Exception e) {
             Log.w(TAG, "Backend heartbeat error: " + e.getMessage());
         } finally {
@@ -919,6 +1013,12 @@ public class LocationService extends Service {
                 fusedLocationClient.removeLocationUpdates(locationCallback);
             } catch (Exception ignored) {}
             locationCallback = null;
+        }
+        if (locationManager != null && backupLocationListener != null) {
+            try {
+                locationManager.removeUpdates(backupLocationListener);
+            } catch (Exception ignored) {}
+            backupLocationListener = null;
         }
 
         final String effectiveDriverId = driverId != null ? driverId : truckId;
