@@ -906,6 +906,12 @@
         }
         window.formatRelativeAge = formatRelativeAge;
 
+        function escHtml(str) {
+            if (str === null || str === undefined) return '';
+            return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+        window.escHtml = escHtml;
+
         function mergeLocationData(targetDict, key, data) {
             if (!data || !key) return;
             let strKey = String(key);
@@ -949,8 +955,19 @@
         window.activeFirebaseListeners = window.activeFirebaseListeners || {};
         function registerFirebaseListener(key, ref, eventType, callback, errCallback) {
             if (window.activeFirebaseListeners[key]) return;
-            window.activeFirebaseListeners[key] = { ref: ref, eventType: eventType, callback: callback };
-            ref.on(eventType, callback, errCallback);
+            const entry = { ref: ref, eventType: eventType, callback: callback };
+            window.activeFirebaseListeners[key] = entry;
+            try {
+                ref.on(eventType, callback, errCallback);
+            } catch (err) {
+                if (window.activeFirebaseListeners[key] === entry) {
+                    delete window.activeFirebaseListeners[key];
+                }
+                console.warn("[FIREBASE] Listener registration failed for", key, err);
+                if (typeof errCallback === 'function') {
+                    try { errCallback(err); } catch (_) {}
+                }
+            }
         }
         window.registerFirebaseListener = registerFirebaseListener;
 
@@ -1028,8 +1045,12 @@
                     console.log("[FIREBASE] Realtime Database socket connected");
                 } else {
                     console.warn("[FIREBASE] Disconnected from Realtime Database - scheduling reconnect");
-                    setTimeout(() => {
-                        try { if (typeof firebase !== 'undefined' && firebase.database) firebase.database().goOnline(); } catch(e){}
+                    if (window._fbReconnectTimer) {
+                        clearTimeout(window._fbReconnectTimer);
+                    }
+                    window._fbReconnectTimer = setTimeout(() => {
+                        window._fbReconnectTimer = null;
+                        try { if (!window._fleetSyncStopped && typeof firebase !== 'undefined' && firebase.database) firebase.database().goOnline(); } catch(e){}
                     }, 2000);
                 }
                 updateGlobalLiveIndicator();
@@ -1234,11 +1255,16 @@
                     }
                 }
             });
-            // Clear stale cached location if a truck changed driver or lost its driver
+            // Clear stale cached location and listeners if a truck changed driver or lost its driver
             Object.keys(prevTruckToDriver).forEach(oldTid => {
-                if (prevTruckToDriver[oldTid] !== nextTruckToDriver[oldTid]) {
+                const prevDid = prevTruckToDriver[oldTid];
+                const nextDid = nextTruckToDriver[oldTid];
+                if (prevDid !== nextDid) {
                     if (window.liveTrucks && window.liveTrucks[oldTid]) {
                         delete window.liveTrucks[oldTid];
+                    }
+                    if (prevDid && window.driverLocations) {
+                        delete window.driverLocations[String(prevDid)];
                     }
                     if (liveTruckMarkers[oldTid]) {
                         if (liveTruckMarkers[oldTid]._animFrameId) {
@@ -1246,6 +1272,24 @@
                         }
                         map.removeLayer(liveTruckMarkers[oldTid]);
                         delete liveTruckMarkers[oldTid];
+                    }
+                    if (typeof unregisterFirebaseListener === 'function') {
+                        unregisterFirebaseListener('ind_truck_' + oldTid);
+                        if (prevDid) unregisterFirebaseListener('ind_drv_' + prevDid);
+                        unregisterFirebaseListener('route_stops_' + oldTid);
+                        unregisterFirebaseListener('chat_added_' + oldTid);
+                        unregisterFirebaseListener('chat_val_' + oldTid);
+                    }
+                    if (typeof routeListeners !== 'undefined') delete routeListeners['route_' + oldTid];
+                    if (typeof adminMessageListeners !== 'undefined') delete adminMessageListeners[String(oldTid)];
+                    if (!nextDid) {
+                        if (routesData && routesData['route_' + oldTid]) {
+                            delete routesData['route_' + oldTid];
+                        }
+                        if (typeof clearRouteForTruck === 'function') {
+                            clearRouteForTruck(oldTid);
+                        }
+                        window._routesNeedRender = true;
                     }
                 }
             });
@@ -1282,7 +1326,7 @@
                     scheduleRender();
                 });
         }
-        setInterval(fetchDrivers, 20000);
+        window._driversPollIntervalId = setInterval(fetchDrivers, 20000);
 
         function parseStops(stopsObj) {
             let stops = [];
@@ -1352,12 +1396,10 @@
             // Direct listener to the truck's stops node for instant zero-delay updates
             registerFirebaseListener(pathKey, db.ref('routes/route_' + strId + '/stops'), 'value', snap => {
                 let val = snap.val();
-                if (val) {
-                    if (!routesData['route_' + strId]) routesData['route_' + strId] = {};
-                    routesData['route_' + strId].stops = val;
-                    window._routesNeedRender = true;
-                    scheduleRender();
-                }
+                if (!routesData['route_' + strId]) routesData['route_' + strId] = {};
+                routesData['route_' + strId].stops = val || {};
+                window._routesNeedRender = true;
+                scheduleRender();
             }, err => {
                 console.warn("[FIREBASE] Direct stops listener warning for truck", strId, err && err.code ? err.code : err);
                 delete routeListeners['route_' + strId];
@@ -1407,7 +1449,8 @@
         window._fleetSyncTimer = null;
         function scheduleNextFleetSync() {
             if (window._fleetSyncStopped) return;
-            const intervalMs = isFirebaseConnected ? 1800 : 1000;
+            const rtdbHealthy = Boolean(isFirebaseConnected && isFirebaseAuthConfirmed() && !usingFallback);
+            const intervalMs = rtdbHealthy ? 10000 : 1500;
             window._fleetSyncTimer = setTimeout(() => {
                 syncFleetStatusHttp();
                 scheduleNextFleetSync();
@@ -1424,10 +1467,24 @@
                         window._lastHttpTelemetryOkAt = Date.now();
                         let changed = false;
                         if (data.routes) {
+                            for (let existingRk in routesData) {
+                                if (!data.routes[existingRk]) {
+                                    delete routesData[existingRk];
+                                    const oldTid = existingRk.replace('route_', '');
+                                    if (typeof clearRouteForTruck === 'function') clearRouteForTruck(oldTid);
+                                    changed = true;
+                                }
+                            }
                             for (let rk in data.routes) {
                                 if (!routesData[rk]) routesData[rk] = { stops: {} };
                                 if (!routesData[rk].stops) routesData[rk].stops = {};
                                 let sMap = data.routes[rk].stops || {};
+                                for (let exSid in routesData[rk].stops) {
+                                    if (!sMap[exSid]) {
+                                        delete routesData[rk].stops[exSid];
+                                        changed = true;
+                                    }
+                                }
                                 for (let sId in sMap) {
                                     let existing = routesData[rk].stops[sId];
                                     let fresh = sMap[sId];
@@ -1716,9 +1773,12 @@
             for (let k in drivers) {
                 let node = drivers[k];
                 if (!isNodeOwnedByTruck(node)) continue;
-                if (strDId && (String(node.driverId) === strDId || String(node.driver_id) === strDId)) {
+                let nodeDid = (node.driverId !== undefined && node.driverId !== null)
+                    ? String(node.driverId)
+                    : ((node.driver_id !== undefined && node.driver_id !== null) ? String(node.driver_id) : String(k));
+                if (strDId && nodeDid === strDId) {
                     if (!nodes.includes(node)) nodes.push(node);
-                } else if (String(node.truckId) === strTId || String(node.truck_id) === strTId) {
+                } else if (!strDId && !driversLoaded && (String(node.truckId) === strTId || String(node.truck_id) === strTId)) {
                     if (!nodes.includes(node)) nodes.push(node);
                 }
             }
@@ -2326,8 +2386,8 @@
 
                 let speedHtml = '';
                 if (gpsInfo.hasFreshGps) {
-                    let hasRawSpeed = (tData && tData.speed !== undefined && tData.speed !== null && Number.isFinite(parseFloat(tData.speed)));
-                    let speedVal = hasRawSpeed ? Math.round(parseFloat(tData.speed) * (parseFloat(tData.speed) > 20 ? 1 : 3.6)) : 0;
+                    let rawSpeed = (tData && tData.speed !== undefined && tData.speed !== null) ? parseFloat(tData.speed) : NaN;
+                    let speedVal = Number.isFinite(rawSpeed) ? Math.max(0, Math.min(300, Math.round(rawSpeed))) : 0;
                     speedHtml = `<span title="Current Live Speed"><i class="fa-solid fa-gauge"></i> ${speedVal} km/h</span>`;
                 } else {
                     speedHtml = `<span title="Current speed unavailable without fresh GPS" style="color:#94a3b8;"><i class="fa-solid fa-gauge"></i> —</span>`;
@@ -2336,8 +2396,9 @@
                 let boxBg = gpsInfo.hasFreshGps ? '#f0fdf4' : (gpsInfo.state === 'location_unavailable' ? '#f0f9ff' : '#f8fafc');
                 let boxBorder = gpsInfo.hasFreshGps ? '#bbf7d0' : (gpsInfo.state === 'location_unavailable' ? '#bae6fd' : '#e2e8f0');
                 let boxColor = gpsInfo.hasFreshGps ? '#166534' : (gpsInfo.state === 'location_unavailable' ? '#0369a1' : 'var(--text-muted)');
-                let errNote = (gpsInfo.state === 'location_unavailable' && tData && (tData.last_error || tData.locationError))
-                    ? `<div style="margin-top:4px; font-size:10.5px; color:#0369a1;"><i class="fa-solid fa-triangle-exclamation"></i> ${tData.last_error || tData.locationError}${hbAgeText ? ` &bull; Heartbeat ${hbAgeText}` : ''}</div>`
+                let rawErr = tData && (tData.last_error || tData.locationError);
+                let errNote = (gpsInfo.state === 'location_unavailable' && rawErr)
+                    ? `<div style="margin-top:4px; font-size:10.5px; color:#0369a1;"><i class="fa-solid fa-triangle-exclamation"></i> ${escHtml(rawErr)}${hbAgeText ? ` &bull; Heartbeat ${hbAgeText}` : ''}</div>`
                     : '';
 
                 let telemetryBadge = `
@@ -2362,8 +2423,8 @@
                     <div class="list-title" style="color:#ef4444;">Skipped Customers (${skipList.length})</div>
                     ${skipList.map(s => `
                         <div class="cust-row">
-                            <div class="cust-name">${s.name || 'Customer'} ${s.phone ? `<a href="tel:${s.phone}" style="color:var(--primary);"><i class="fa-solid fa-phone"></i></a>` : ''}</div>
-                            <div class="cust-addr">${s.address || 'No address'}</div>
+                            <div class="cust-name">${escHtml(s.name || 'Customer')} ${s.phone ? `<a href="tel:${escHtml(s.phone)}" style="color:var(--primary);"><i class="fa-solid fa-phone"></i></a>` : ''}</div>
+                            <div class="cust-addr">${escHtml(s.address || 'No address')}</div>
                         </div>
                     `).join('')}
                     <div style="height:12px;"></div>
@@ -2373,8 +2434,8 @@
                     <div class="list-title" style="color:#b91c1c;">Cancelled Stops (${cancList.length})</div>
                     ${cancList.slice(0, 5).map(s => `
                         <div class="cust-row">
-                            <div class="cust-name">${s.name || 'Customer'} <span style="font-size:10px; color:#b91c1c; font-weight:700;">CANCELLED</span></div>
-                            <div class="cust-addr">${s.address || 'No address'}</div>
+                            <div class="cust-name">${escHtml(s.name || 'Customer')} <span style="font-size:10px; color:#b91c1c; font-weight:700;">CANCELLED</span></div>
+                            <div class="cust-addr">${escHtml(s.address || 'No address')}</div>
                         </div>
                     `).join('')}
                     <div style="height:12px;"></div>
@@ -2384,8 +2445,8 @@
                     <div class="list-title">Next Left (${tLeft})</div>
                     ${leftList.map(s => `
                         <div class="cust-row">
-                            <div class="cust-name">${s.name || 'Customer'} ${s.sequence ? `<span style="font-size:11px; font-weight:700; color:var(--text-muted);">#${s.sequence}</span>` : ''}</div>
-                            <div class="cust-addr">${s.address || 'No address'}</div>
+                            <div class="cust-name">${escHtml(s.name || 'Customer')} ${s.sequence ? `<span style="font-size:11px; font-weight:700; color:var(--text-muted);">#${escHtml(s.sequence)}</span>` : ''}</div>
+                            <div class="cust-addr">${escHtml(s.address || 'No address')}</div>
                         </div>
                     `).join('')}
                 ` : '';
@@ -2406,7 +2467,7 @@
                                         Truck ${tId}
                                         ${isOnlyThisRoute ? `<span style="font-size:9px; font-weight:800; color:white; background:${tColor}; padding:2px 6px; border-radius:10px; letter-spacing:0.4px;">SOLO</span>` : ''}
                                     </div>
-                                    <div class="t-driver" style="color:var(--text-muted); font-size:13px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0;">&bull; ${dName}</div>
+                                    <div class="t-driver" style="color:var(--text-muted); font-size:13px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0;">&bull; ${escHtml(dName)}</div>
                                 </div>
                                 <div style="flex-shrink:0;">
                                     ${pillHtml}
@@ -2437,12 +2498,12 @@
                             let html = '<div style="background:#f8fafc; border-radius:8px; padding:10px; margin-top:12px; border:1px solid #e2e8f0;">';
                             if (lastStop) {
                                 html += '<div style="font-size:11px; font-weight:700; color:#10b981; text-transform:uppercase; margin-bottom:2px;">Last Completed</div>';
-                                html += '<div style="font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-bottom:' + (nextStop?'8px':'0') + ';">' + (lastStop.name || 'Stop') + '</div>';
+                                html += '<div style="font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-bottom:' + (nextStop?'8px':'0') + ';">' + escHtml(lastStop.name || 'Stop') + '</div>';
                             }
                             if (nextStop) {
-                                let seqText = (nextStop.sequence || nextStop.stop_number) ? (' <span style="font-size:11px; color:var(--text-muted);">#' + (nextStop.sequence || nextStop.stop_number) + '</span>') : '';
+                                let seqText = (nextStop.sequence || nextStop.stop_number) ? (' <span style="font-size:11px; color:var(--text-muted);">#' + escHtml(nextStop.sequence || nextStop.stop_number) + '</span>') : '';
                                 html += '<div style="font-size:11px; font-weight:700; color:var(--primary); text-transform:uppercase; margin-bottom:2px;">Upcoming</div>';
-                                html += '<div style="font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">' + (nextStop.name || 'Upcoming Stop') + seqText + '</div>';
+                                html += '<div style="font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">' + escHtml(nextStop.name || 'Upcoming Stop') + seqText + '</div>';
                             }
                             html += '</div>';
                             return html;
@@ -2627,9 +2688,8 @@
                 let isRouteActive = visibleRouteTrucks.has(String(tId));
                 let isOnlyThis = (visibleRouteTrucks.size === 1 && visibleRouteTrucks.has(String(tId)));
                 let accStr = tData.accuracy ? ` &bull; &plusmn;${Math.round(tData.accuracy)}m` : '';
-                let speedVal = (tData.speed !== undefined && tData.speed !== null && Number.isFinite(parseFloat(tData.speed)))
-                    ? Math.round(parseFloat(tData.speed) * (parseFloat(tData.speed) > 20 ? 1 : 3.6))
-                    : 0;
+                let rawPopupSpeed = (tData.speed !== undefined && tData.speed !== null) ? parseFloat(tData.speed) : NaN;
+                let speedVal = Number.isFinite(rawPopupSpeed) ? Math.max(0, Math.min(300, Math.round(rawPopupSpeed))) : 0;
                 let speedStr = ` &bull; ${speedVal} km/h`;
 
                 let popupHtml = `
@@ -2639,7 +2699,7 @@
                             Truck ${tId}
                             ${isRouteActive && hasAssigned ? `<span style="font-size:10px; background:${tColor}; color:white; padding:1px 5px; border-radius:8px; margin-left:auto;">Active</span>` : ''}
                         </div>
-                        <div style="font-size:12px; color:#475569; margin-bottom:4px;">${dName}</div>
+                        <div style="font-size:12px; color:#475569; margin-bottom:4px;">${escHtml(dName)}</div>
                         <div style="font-size:12px;">${timeStr}${accStr}${speedStr}</div>
                         ${countsStr}
                         <div style="display:flex; gap:6px; margin-top:8px;">
@@ -2745,7 +2805,7 @@
             }
             updateGlobalLiveIndicator();
         }
-        setInterval(updateTimeCounters, 1000);
+        window._timeCountersIntervalId = setInterval(updateTimeCounters, 1000);
 
         function getAllTrackableTruckIds() {
             let ids = new Set();
@@ -4132,6 +4192,9 @@
                 unregisterFirebaseListener(addedKey);
                 unregisterFirebaseListener(valKey);
                 markFirebasePathFailed(chatFailKey);
+                if (typeof loadAdminChatHistoryHttp === 'function') {
+                    loadAdminChatHistoryHttp(tId);
+                }
             };
 
             registerFirebaseListener(addedKey, msgRef, 'child_added', snapshot => {
@@ -4260,8 +4323,11 @@
                 return;
             }
             
-            if (isFirebaseAuthConfirmed()) {
+            if (isFirebaseAuthConfirmed() && !isFirebasePathFailed('chat_' + adminActiveTruckId)) {
                 ensureAdminTruckMessageListener(adminActiveTruckId);
+                if (!adminInitialLoadDone[adminActiveTruckId]) {
+                    loadAdminChatHistoryHttp(adminActiveTruckId);
+                }
             } else {
                 loadAdminChatHistoryHttp(adminActiveTruckId);
             }
@@ -4302,8 +4368,11 @@
         function switchAdminChatTruck(tId, driverName) {
             if (!tId) return;
             adminActiveTruckId = String(tId);
-            if (isFirebaseAuthConfirmed()) {
+            if (isFirebaseAuthConfirmed() && !isFirebasePathFailed('chat_' + adminActiveTruckId)) {
                 ensureAdminTruckMessageListener(adminActiveTruckId);
+                if (!adminInitialLoadDone[adminActiveTruckId]) {
+                    loadAdminChatHistoryHttp(adminActiveTruckId);
+                }
             } else {
                 loadAdminChatHistoryHttp(adminActiveTruckId);
             }
@@ -4332,7 +4401,9 @@
             
             const msgs = adminTruckMessages[adminActiveTruckId];
             const keys = Object.keys(msgs).sort((a, b) => {
-                return (msgs[a].timestamp || 0) - (msgs[b].timestamp || 0);
+                const tsA = parseTimestamp((msgs[a] && msgs[a].timestamp) || 0);
+                const tsB = parseTimestamp((msgs[b] && msgs[b].timestamp) || 0);
+                return tsA - tsB;
             });
             
             if (keys.length === 0) {
@@ -4524,6 +4595,18 @@
             if (window._firebaseAuthRetryTimer) {
                 clearTimeout(window._firebaseAuthRetryTimer);
                 window._firebaseAuthRetryTimer = null;
+            }
+            if (window._fbReconnectTimer) {
+                clearTimeout(window._fbReconnectTimer);
+                window._fbReconnectTimer = null;
+            }
+            if (window._driversPollIntervalId) {
+                clearInterval(window._driversPollIntervalId);
+                window._driversPollIntervalId = null;
+            }
+            if (window._timeCountersIntervalId) {
+                clearInterval(window._timeCountersIntervalId);
+                window._timeCountersIntervalId = null;
             }
             if (window._chatPollIntervalId) {
                 clearInterval(window._chatPollIntervalId);

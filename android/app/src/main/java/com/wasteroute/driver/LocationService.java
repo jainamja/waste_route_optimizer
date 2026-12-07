@@ -84,7 +84,11 @@ public class LocationService extends Service {
 
     private volatile boolean isRunning = true;
     private volatile boolean isForegroundStarted = false;
+    private volatile long serviceStartTimeMs = 0L;
     private volatile long lastLiveFixTimeMs = 0L;
+    private volatile double lastLiveLat = Double.NaN;
+    private volatile double lastLiveLng = Double.NaN;
+    private volatile float lastLiveAccuracy = 0.0f;
     private long lastProcessedAlertTime = 0;
     private boolean alertPollingStarted = false;
     private boolean heartbeatStarted = false;
@@ -125,7 +129,8 @@ public class LocationService extends Service {
         tokenExpiresAt = ForegroundServiceGuard.getCachedTokenExpiresAt();
 
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this);
-        lastProcessedAlertTime = System.currentTimeMillis();
+        serviceStartTimeMs = System.currentTimeMillis();
+        lastProcessedAlertTime = serviceStartTimeMs;
 
         dbHelper = GpsDatabaseHelper.getInstance(this);
         accuracyValidator = new GpsAccuracyValidator();
@@ -262,11 +267,34 @@ public class LocationService extends Service {
                     } catch (Exception ignored) {}
 
                     if (!permOk) {
-                        sendHeartbeatToBackend("online", false, "denied", "Location permission missing", null, null, null);
+                        sendHeartbeatToBackend("online", false, "denied", "Location permission missing", null, null, null, null);
                     } else if (!locEnabled) {
-                        sendHeartbeatToBackend("online", false, "granted", "Device location disabled", null, null, null);
-                    } else if (lastLiveFixTimeMs == 0L || ageSinceLive > 20_000L) {
-                        sendHeartbeatToBackend("online", false, "granted", "Waiting for GPS satellite fix", null, null, null);
+                        sendHeartbeatToBackend("online", false, "granted", "Device location disabled", null, null, null, null);
+                    } else if (lastLiveFixTimeMs > 0L && ageSinceLive <= 105_000L) {
+                        // Stationary trucks can pause LocationCallback updates (>20s) while still healthy inside the 120s window.
+                        if (ageSinceLive > 20_000L && fusedLocationClient != null) {
+                            try {
+                                fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                                        .addOnSuccessListener(loc -> {
+                                            if (loc != null) processIncomingLocation(loc);
+                                        });
+                            } catch (SecurityException ignored) {}
+                        }
+                        if (!Double.isNaN(lastLiveLat) && !Double.isNaN(lastLiveLng)) {
+                            sendHeartbeatToBackend("online", true, "granted", null, lastLiveLat, lastLiveLng, lastLiveAccuracy, lastLiveFixTimeMs);
+                        }
+                    } else {
+                        if (fusedLocationClient != null) {
+                            try {
+                                fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                                        .addOnSuccessListener(loc -> {
+                                            if (loc != null) processIncomingLocation(loc);
+                                        });
+                            } catch (SecurityException ignored) {}
+                        }
+                        if (lastLiveFixTimeMs > 0L || (System.currentTimeMillis() - serviceStartTimeMs) > 15_000L) {
+                            sendHeartbeatToBackend("online", false, "granted", "Waiting for GPS satellite fix", null, null, null, null);
+                        }
                     }
                     Thread.sleep(15_000L);
                 } catch (InterruptedException ie) {
@@ -552,16 +580,22 @@ public class LocationService extends Service {
 
                 long captureTime = loc.getTime() > 0 ? loc.getTime() : System.currentTimeMillis();
 
-                // 2. Persist to Durable SQLite Queue BEFORE Network Attempt
+                // 2. Normalize metrics & persist to Durable SQLite Queue BEFORE Network Attempt
+                float rawSpeedMps = loc.hasSpeed() ? Math.max(0.0f, loc.getSpeed()) : 0.0f;
+                float speedKmh = Math.min(rawSpeedMps * 3.6f, 300.0f);
+                float rawHeading = loc.hasBearing() ? loc.getBearing() : 0.0f;
+                float normHeading = ((rawHeading % 360.0f) + 360.0f) % 360.0f;
+                float normAccuracy = loc.hasAccuracy() ? Math.max(0.0f, loc.getAccuracy()) : 0.0f;
+
                 GpsRecord record = new GpsRecord();
                 record.driverId = effectiveDriverId;
                 record.truckId = effectiveTruckId;
                 record.assignmentId = effectiveTruckId;
                 record.latitude = loc.getLatitude();
                 record.longitude = loc.getLongitude();
-                record.accuracy = loc.hasAccuracy() ? loc.getAccuracy() : 0.0f;
-                record.speed = loc.hasSpeed() ? loc.getSpeed() : 0.0f;
-                record.bearing = loc.hasBearing() ? loc.getBearing() : 0.0f;
+                record.accuracy = normAccuracy;
+                record.speed = speedKmh;
+                record.bearing = normHeading;
                 record.provider = loc.getProvider() != null ? loc.getProvider() : "fused";
                 record.captureTime = captureTime;
 
@@ -570,15 +604,11 @@ public class LocationService extends Service {
                 // 3. Update persistent notification with status
                 updateForegroundNotification(result.isWeakAccuracy);
 
-                // 4. Normalize metrics for Firebase rules: speed [0..300] km/h, heading [0..360), accuracy >= 0
-                float rawSpeedMps = loc.hasSpeed() ? Math.max(0.0f, loc.getSpeed()) : 0.0f;
-                float speedKmh = Math.min(rawSpeedMps * 3.6f, 300.0f);
-                float rawHeading = loc.hasBearing() ? loc.getBearing() : 0.0f;
-                float normHeading = ((rawHeading % 360.0f) + 360.0f) % 360.0f;
-                float normAccuracy = loc.hasAccuracy() ? Math.max(0.0f, loc.getAccuracy()) : 0.0f;
-
                 if (result.isLiveEligible) {
-                    lastLiveFixTimeMs = System.currentTimeMillis();
+                    lastLiveFixTimeMs = captureTime;
+                    lastLiveLat = loc.getLatitude();
+                    lastLiveLng = loc.getLongitude();
+                    lastLiveAccuracy = normAccuracy;
                     if (syncManager == null || syncManager.isConnected()) {
                         String truckPayload = String.format(Locale.US,
                                 "{\"currentLat\": %.6f, \"currentLng\": %.6f, \"lat\": %.6f, \"lng\": %.6f, \"speed\": %.1f, \"heading\": %.1f, \"accuracy\": %.1f, \"lastUpdated\": %d, \"timestamp\": %d, \"status\": \"online\"}",
@@ -602,7 +632,7 @@ public class LocationService extends Service {
                 } else {
                     Log.i(TAG, "Queued non-live GPS fix (" + result.status + "): " + result.reason);
                     sendHeartbeatToBackend("online", true, "granted", null,
-                            loc.getLatitude(), loc.getLongitude(), normAccuracy);
+                            loc.getLatitude(), loc.getLongitude(), normAccuracy, captureTime);
                 }
 
                 // 5. Trigger background synchronization for durable backend persistence + fallback mirror
@@ -705,9 +735,24 @@ public class LocationService extends Service {
             String gpsError,
             Double lat,
             Double lng,
-            Float accuracy
+            Float accuracy,
+            Long captureTimeMs
     ) {
-        if (flaskToken == null || flaskToken.isEmpty()) return;
+        sendHeartbeatToBackendWithToken(flaskToken, statusStr, locationAvailable, gpsPermission, gpsError, lat, lng, accuracy, captureTimeMs);
+    }
+
+    private void sendHeartbeatToBackendWithToken(
+            String authFlaskToken,
+            String statusStr,
+            boolean locationAvailable,
+            String gpsPermission,
+            String gpsError,
+            Double lat,
+            Double lng,
+            Float accuracy,
+            Long captureTimeMs
+    ) {
+        if (authFlaskToken == null || authFlaskToken.isEmpty()) return;
         HttpURLConnection conn = null;
         try {
             JSONObject body = new JSONObject();
@@ -724,6 +769,9 @@ public class LocationService extends Service {
             if (lat != null && lng != null) {
                 body.put("latitude", lat);
                 body.put("longitude", lng);
+                if (captureTimeMs != null && captureTimeMs > 0L) {
+                    body.put("capture_time", captureTimeMs.longValue());
+                }
             }
             if (accuracy != null) body.put("accuracy", accuracy);
 
@@ -731,7 +779,7 @@ public class LocationService extends Service {
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("POST");
             conn.setRequestProperty("Content-Type", "application/json");
-            conn.setRequestProperty("Authorization", "Bearer " + flaskToken);
+            conn.setRequestProperty("Authorization", "Bearer " + authFlaskToken);
             conn.setConnectTimeout(4000);
             conn.setReadTimeout(4000);
             conn.setDoOutput(true);
@@ -875,23 +923,33 @@ public class LocationService extends Service {
 
         final String effectiveDriverId = driverId != null ? driverId : truckId;
         final String effectiveTruckId = truckId != null ? truckId : driverId;
+        final String stopFlaskToken = flaskToken;
+        final String stopIdToken = idToken;
 
         if (effectiveDriverId != null || effectiveTruckId != null) {
             new Thread(() -> {
                 try {
-                    sendHeartbeatToBackend("offline", false,
+                    sendHeartbeatToBackendWithToken(stopFlaskToken, "offline", false,
                             hasLocationPermission() ? "granted" : "denied",
-                            null, null, null, null);
-                    ensureIdToken();
-                    if (idToken != null && !idToken.isEmpty()) {
-                        String offlineJson = String.format(Locale.US,
-                                "{\"status\": \"offline\", \"speed\": 0.0, \"lastUpdated\": %d}",
-                                System.currentTimeMillis());
+                            null, null, null, null, null);
+                    String fbTok = stopIdToken;
+                    if (fbTok == null || fbTok.isEmpty()) {
+                        ensureIdToken();
+                        fbTok = idToken;
+                    }
+                    if (fbTok != null && !fbTok.isEmpty()) {
+                        long nowMs = System.currentTimeMillis();
+                        String drvOfflineJson = String.format(Locale.US,
+                                "{\"status\": \"offline\", \"currentLat\": null, \"currentLng\": null, \"speed\": 0.0, \"lastUpdated\": %d}",
+                                nowMs);
+                        String trkOfflineJson = String.format(Locale.US,
+                                "{\"status\": \"offline\", \"currentLat\": null, \"currentLng\": null, \"lat\": null, \"lng\": null, \"speed\": 0.0, \"lastUpdated\": %d}",
+                                nowMs);
                         if (effectiveDriverId != null) {
-                            patchToFirebase("https://wasteroutelive-default-rtdb.firebaseio.com/driver_locations/" + effectiveDriverId + ".json?auth=" + idToken, offlineJson);
+                            patchToFirebase("https://wasteroutelive-default-rtdb.firebaseio.com/driver_locations/" + effectiveDriverId + ".json?auth=" + fbTok, drvOfflineJson);
                         }
                         if (effectiveTruckId != null) {
-                            patchToFirebase("https://wasteroutelive-default-rtdb.firebaseio.com/trucks/" + effectiveTruckId + ".json?auth=" + idToken, offlineJson);
+                            patchToFirebase("https://wasteroutelive-default-rtdb.firebaseio.com/trucks/" + effectiveTruckId + ".json?auth=" + fbTok, trkOfflineJson);
                         }
                     }
                 } catch (Exception e) {

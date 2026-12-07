@@ -2148,8 +2148,8 @@
                 const isDenied = (err && (err.code === 1 || /denied|permission/i.test(msg)));
                 const perm = isDenied ? 'denied' : (window._lastKnownGpsState.permission || 'granted');
                 const freshAge = Date.now() - (window._lastKnownGpsState.captureTime || 0);
-                // Only downgrade locationAvailable if no recent valid fix exists within 20s
-                if (!window._lastKnownGpsState.available || freshAge > 20000) {
+                // Only downgrade locationAvailable if no recent valid fix exists within 95s (aligned with 120s backend window)
+                if (isDenied || !window._lastKnownGpsState.available || freshAge > 95000) {
                     window._lastKnownGpsState.available = false;
                     window._lastKnownGpsState.permission = perm;
                     window._lastKnownGpsState.error = isDenied ? 'Location permission denied' : msg;
@@ -2220,7 +2220,11 @@
             window.gpsInterval = setInterval(updateGps, 1500);
             window._gpsHeartbeatInterval = setInterval(() => {
                 if (!window.isTrackingActive) return;
-                const hasFreshFix = Boolean(window._lastKnownGpsState.available && (Date.now() - (window._lastKnownGpsState.captureTime || 0) < 25000));
+                const hasNativeService = Boolean(window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BackgroundLocation);
+                const fixAge = Date.now() - (window._lastKnownGpsState.captureTime || 0);
+                const hasFreshFix = Boolean(window._lastKnownGpsState.available && fixAge < 95000);
+                // When native LocationService runs on Android, it owns heartbeats while WebView may be backgrounded/throttled
+                if (hasNativeService && !hasFreshFix) return;
                 sendDriverHeartbeatToBackend({
                     status: 'online',
                     locationAvailable: hasFreshFix,
@@ -2228,7 +2232,10 @@
                     gpsError: hasFreshFix ? null : (window._lastKnownGpsState.error || 'Waiting for GPS fix'),
                     lat: hasFreshFix ? window._lastKnownGpsState.lat : null,
                     lng: hasFreshFix ? window._lastKnownGpsState.lng : null,
-                    accuracy: hasFreshFix ? window._lastKnownGpsState.accuracy : null
+                    accuracy: hasFreshFix ? window._lastKnownGpsState.accuracy : null,
+                    speed: hasFreshFix ? window._lastKnownGpsState.speed : 0,
+                    heading: hasFreshFix ? window._lastKnownGpsState.heading : 0,
+                    captureTime: hasFreshFix ? window._lastKnownGpsState.captureTime : null
                 });
             }, 15000);
             

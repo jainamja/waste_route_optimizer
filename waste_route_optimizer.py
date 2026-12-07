@@ -1172,6 +1172,34 @@ def _clear_firebase_truck_stale_gps(truck_id, id_token=None, clear_driver_meta=F
         app.logger.warning(f"Failed clearing stale GPS for truck {truck_id}: {fb_err}")
 
 
+def _clear_firebase_driver_stale_gps(driver_id, id_token=None):
+    """Clear stale live GPS coordinates on Firebase /driver_locations/{driver_id} upon reassignment or logout."""
+    if driver_id is None:
+        return
+    if app.config.get('TESTING') and not app.config.get('ENABLE_RTDB_SYNC_IN_TESTS', False):
+        return
+    try:
+        tok = id_token or get_firebase_token()
+        if not tok:
+            return
+        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        patch = {
+            "currentLat": None,
+            "currentLng": None,
+            "speed": 0,
+            "heading": 0,
+            "accuracy": None,
+            "gpsTimestamp": None,
+            "timestamp": None,
+            "lastUpdated": None,
+            "locationAvailable": False,
+            "status": "offline"
+        }
+        _fb_http_patch(f"{firebase_url}/driver_locations/{int(driver_id)}.json?{get_firebase_auth_param(tok)}", json=patch, timeout=4)
+    except Exception as fb_err:
+        app.logger.warning(f"Failed clearing stale GPS for driver {driver_id}: {fb_err}")
+
+
 
 with app.app_context():
     db.create_all()
@@ -5886,6 +5914,8 @@ def admin_set_driver_truck():
 
             driver.truck_id = tid
             driver.assignment_revision = d_rev
+            if old_truck != tid:
+                upsert_driver_live_state(driver.id, truck_id=tid, status='offline', clear_coords=True, commit=False)
             d_led = DriverLifecycleLedger.query.filter_by(generation_id=driver.generation_id).first()
             if not d_led:
                 d_led = DriverLifecycleLedger(generation_id=driver.generation_id, driver_id=driver.id, is_active=True, last_revision=d_rev)
@@ -6008,6 +6038,8 @@ def admin_set_driver_truck():
                     if not other_on_old:
                         _clear_firebase_truck_stale_gps(old_truck, id_token=id_token, clear_driver_meta=True)
                         requests.delete(f"{firebase_url}/routes/route_{old_truck}.json?{get_firebase_auth_param(id_token)}", timeout=4)
+                if old_truck != driver.truck_id:
+                    _clear_firebase_driver_stale_gps(driver.id, id_token=id_token)
                 if driver.truck_id:
                     if old_truck != driver.truck_id:
                         _clear_firebase_truck_stale_gps(driver.truck_id, id_token=id_token, clear_driver_meta=False)
@@ -6491,6 +6523,7 @@ def assign_driver():
                 _clear_firebase_truck_stale_gps(old_truck_id, clear_driver_meta=True)
             if old_truck_id != truck_id:
                 _clear_firebase_truck_stale_gps(truck_id, clear_driver_meta=False)
+                _clear_firebase_driver_stale_gps(driver.id)
     else:
         customers_on_truck = Customer.query.filter_by(truck_id=truck_id).all()
         _apply_confirmations_and_bags(customers_on_truck)
@@ -8339,6 +8372,8 @@ def assign_route():
 
                 if old_truck_id and old_truck_id != truck_id_int:
                     _clear_firebase_truck_stale_gps(old_truck_id, clear_driver_meta=True)
+                if old_truck_id != truck_id_int:
+                    _clear_firebase_driver_stale_gps(driver.id)
                 _clear_firebase_truck_stale_gps(truck_id_int, clear_driver_meta=False)
     elif not driver.truck_id:
         return jsonify({'error': 'Driver is unassigned. Please specify a truck_id to assign a route.'}), 400
@@ -9442,10 +9477,13 @@ def driver_telemetry_sync():
 
         if caller.role != 'ADMIN':
             assigned_truck = caller.truck_id
-            if assigned_truck is not None and record_truck_id is not None and int(record_truck_id) != int(assigned_truck):
+            if assigned_truck is None:
                 rejected_count += 1
                 continue
-            if record_truck_id is None and assigned_truck is not None:
+            if record_truck_id is not None and int(record_truck_id) != int(assigned_truck):
+                rejected_count += 1
+                continue
+            if record_truck_id is None:
                 record_truck_id = int(assigned_truck)
 
         if record_truck_id is None:
@@ -9597,7 +9635,8 @@ def driver_telemetry_sync():
                         if fix_obj['capture_time'] >= existing_ts:
                             cur_ms = int(time.time() * 1000)
                             fix_age = max(0, cur_ms - int(fix_obj['capture_time']))
-                            status_str = "online" if fix_age <= GPS_FRESHNESS_THRESHOLD_MS else "offline"
+                            is_fresh_fix = fix_age <= GPS_FRESHNESS_THRESHOLD_MS
+                            status_str = "online" if is_fresh_fix else "offline"
                             sp, hd, ac = _clamp_firebase_telemetry_values(
                                 fix_obj.get('speed'), fix_obj.get('bearing'), fix_obj.get('accuracy')
                             )
@@ -9610,6 +9649,8 @@ def driver_telemetry_sync():
                                 "gpsTimestamp": int(fix_obj['capture_time']),
                                 "timestamp": int(fix_obj['capture_time']),
                                 "lastUpdated": int(fix_obj['capture_time']),
+                                "locationAvailable": is_fresh_fix,
+                                "locationError": None,
                                 "status": status_str
                             }
                             _fb_http_patch(f"{firebase_url}/trucks/{rt_tid}.json?{auth_q}", json=patch_payload, timeout=2)
@@ -9907,6 +9948,8 @@ def driver_finish_route():
                 if id_token:
                     firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
                     requests.delete(f"{firebase_url}/routes/route_{eff_truck_id}.json?{get_firebase_auth_param(id_token)}")
+                    _clear_firebase_truck_stale_gps(eff_truck_id, id_token=id_token, clear_driver_meta=False)
+                    _clear_firebase_driver_stale_gps(driver.id, id_token=id_token)
                     requests.patch(f"{firebase_url}/trucks/{eff_truck_id}.json?{get_firebase_auth_param(id_token)}", json={
                         "status": "offline",
                         "routeCompleted": True

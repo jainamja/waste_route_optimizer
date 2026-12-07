@@ -80,5 +80,11 @@ public class ForegroundServiceGuardTest {
         ForegroundServiceGuard.updateCachedTokens("", null);
         assertEquals("fb_id_123", ForegroundServiceGuard.getCachedIdToken());
         assertEquals("flask_tok_456", ForegroundServiceGuard.getCachedFlaskToken());
+
+        // Explicit clearCachedTokens (e.g. on BackgroundLocation.stop) wipes both tokens
+        ForegroundServiceGuard.clearCachedTokens();
+        assertNull(ForegroundServiceGuard.getCachedIdToken());
+        assertNull(ForegroundServiceGuard.getCachedFlaskToken());
+        assertEquals(0L, ForegroundServiceGuard.getCachedTokenExpiresAt());
     }
 }

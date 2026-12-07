@@ -107,6 +107,7 @@ public class BackgroundLocationPlugin extends Plugin {
                 Intent intent = new Intent(ctx, LocationService.class);
                 ctx.stopService(intent);
             }
+            ForegroundServiceGuard.clearCachedTokens();
             call.resolve();
         } catch (Exception e) {
             Log.w(TAG, "stop LocationService warning: " + e.getMessage());
