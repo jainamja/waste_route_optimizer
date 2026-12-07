@@ -383,7 +383,7 @@ class LoginAttemptTracker(db.Model):
 
 def check_login_rate_limit(ip_address, identity=None, max_attempts=5, window_seconds=900):
     try:
-        cutoff = datetime.datetime.utcnow() - datetime.timedelta(seconds=window_seconds)
+        cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=window_seconds)
         ip_failures = LoginAttemptTracker.query.filter(
             LoginAttemptTracker.ip_address == ip_address,
             LoginAttemptTracker.is_failed == True,

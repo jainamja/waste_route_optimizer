@@ -363,7 +363,7 @@ def test_template_centroid_sanitization_and_kumud_nagar_correction():
             db.session.commit()
 
             # Verify
-            updated_tmpl = SavedTemplate.query.get(tmpl_id)
+            updated_tmpl = db.session.get(SavedTemplate, tmpl_id)
             updated_custs = json.loads(updated_tmpl.customers_json)
             k_cust = next(c for c in updated_custs if c['id'] == 9951)
             g_cust = next(c for c in updated_custs if c['id'] == 9952)

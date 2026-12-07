@@ -442,7 +442,7 @@ def test_template_route_deploy_after_migration(client):
         assert deployed_c.master_customer_id is not None
 
         # Clean up
-        t_to_del = SavedTemplate.query.get(tmpl_id)
+        t_to_del = db.session.get(SavedTemplate, tmpl_id)
         if t_to_del: db.session.delete(t_to_del)
         mc_to_del = MasterCustomer.query.filter_by(name="Deploy Customer 1").first()
         if mc_to_del: db.session.delete(mc_to_del)

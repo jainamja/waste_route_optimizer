@@ -84,7 +84,7 @@ class TestSavedTemplateIsolation(unittest.TestCase):
         # CRITICAL ASSERTION: Assigned template ID must be decoupled from master template ID!
         self.assertNotEqual(assigned_id, master_id, "Driver assigned template ID MUST NOT point to the master template!")
 
-        assigned_tmpl = SavedTemplate.query.get(assigned_id)
+        assigned_tmpl = db.session.get(SavedTemplate, assigned_id)
         self.assertIsNotNone(assigned_tmpl)
         self.assertTrue(assigned_tmpl.is_assigned_instance, "Assigned instance must have is_assigned_instance=True")
 
@@ -185,11 +185,11 @@ class TestSavedTemplateIsolation(unittest.TestCase):
         self.assertIsNone(driver.assigned_template_id)
 
         # Verify assigned instance was cleaned up
-        cleaned_inst = SavedTemplate.query.get(assigned_id)
+        cleaned_inst = db.session.get(SavedTemplate, assigned_id)
         self.assertIsNone(cleaned_inst, "Assigned instance SavedTemplate row must be cleaned up on unassign!")
 
         # Verify master template still exists in library
-        self.assertIsNotNone(SavedTemplate.query.get(master_id), "Master template in library must not be deleted!")
+        self.assertIsNotNone(db.session.get(SavedTemplate, master_id), "Master template in library must not be deleted!")
 
         # Cleanup
         db.session.delete(master_tmpl)
@@ -259,7 +259,7 @@ class TestSavedTemplateIsolation(unittest.TestCase):
         # CRITICAL ASSERTION: Driver assigned template ID must be decoupled from master template ID!
         self.assertNotEqual(driver.assigned_template_id, master_id, "assign_driver MUST NOT link directly to master template ID!")
         
-        assigned_inst = SavedTemplate.query.get(driver.assigned_template_id)
+        assigned_inst = db.session.get(SavedTemplate, driver.assigned_template_id)
         self.assertTrue(assigned_inst.is_assigned_instance)
 
         # Admin saves master template

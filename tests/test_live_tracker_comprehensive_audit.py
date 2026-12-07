@@ -598,13 +598,19 @@ def test_5_e2e_live_tracker_comprehensive_audit_desktop_and_mobile(audit_client)
                 timeout=12000,
             )
 
-            # A. Verify both simultaneous trucks, speed accuracy (15 km/h NOT 54 km/h!), and Weak GPS on Truck 22
+            # A. Verify compact card defaults (diagnostics collapsed by default) & Weak GPS on Truck 22;
+            # expanding diagnostics reveals exact speed (15 km/h NOT 54 km/h, 18 km/h on Truck 22)
             list_html = page.locator('#truck-list').inner_text()
             assert 'Truck 21' in list_html and 'Truck 22' in list_html
-            assert '15 km/h' in list_html
-            assert '54 km/h' not in list_html
-            assert '18 km/h' in list_html
             assert 'Weak GPS' in list_html
+            assert '15 km/h' not in list_html  # Technical diagnostics hidden by default
+            page.evaluate("""() => {
+                document.querySelectorAll('.truck-diag-summary').forEach(el => el.click());
+            }""")
+            expanded_text = page.locator('#truck-list').inner_text()
+            assert '15 km/h' in expanded_text
+            assert '54 km/h' not in expanded_text
+            assert '18 km/h' in expanded_text
 
             # B. Verify XSS string escaped safely & zero horizontal overflow on desktop
             assert '<img src=x' in page.locator('#truck-list').inner_html() or '&lt;img' in page.locator('#truck-list').inner_html()
@@ -656,7 +662,7 @@ def test_5_e2e_live_tracker_comprehensive_audit_desktop_and_mobile(audit_client)
                 window.renderProgress();
                 const marker22WhenNoGps = Boolean(window.liveTruckMarkers['22']);
                 const stops22StillPresentWhenNoGps = Boolean(window.routesData['route_22'] && Object.keys(window.routesData['route_22'].stops || {{}}).length > 0);
-                const cardHtmlNoGps = document.getElementById('truck-list').innerText;
+                const cardHtmlNoGps = (document.querySelector('[data-truck-card-slot="22"]') || document.getElementById('truck-list')).innerText;
 
                 // Case 2: Reproduce exact screenshot race -> direct Android write on /trucks/22 with newer coords + stale locationAvailable=false
                 window.mergeLocationData(window.liveTrucks, '22', {{
@@ -694,7 +700,7 @@ def test_5_e2e_live_tracker_comprehensive_audit_desktop_and_mobile(audit_client)
                     hbPresence: hbOnlyState.presenceLabel,
                     marker22WhenNoGps,
                     stops22StillPresentWhenNoGps,
-                    hasNoGpsFixLabel: cardHtmlNoGps.includes('No GPS fix'),
+                    hasNoGpsFixLabel: cardHtmlNoGps.includes('No GPS') && !cardHtmlNoGps.includes('Last GPS:'),
                     directState: afterDirectFix.state,
                     directHasFresh: afterDirectFix.hasFreshGps,
                     afterHbHasFresh: afterKeepaliveHb.hasFreshGps,
@@ -712,9 +718,9 @@ def test_5_e2e_live_tracker_comprehensive_audit_desktop_and_mobile(audit_client)
             assert diag_flow['afterHbHasFresh'] is True
             assert diag_flow['marker22StillPresent'] is True
 
-            # Verify live diagnostic readout rendered on card (HB + Sync indicator, zero secrets)
+            # Verify live diagnostic readout rendered when Diagnostics is expanded (zero secrets)
             card_text = page.locator('#truck-list').inner_text()
-            assert 'HB:' in card_text
+            assert 'Heartbeat:' in card_text
             assert 'Sync:' in card_text
 
             # D. Verify routes/route_22/stops = null clears stops (instead of leaving stale stops behind)

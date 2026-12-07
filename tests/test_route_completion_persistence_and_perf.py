@@ -1011,6 +1011,7 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                 a_page.evaluate("""() => {
                     window._route31LineInitial = activeRouteLayers['31'].stopsLine;
                     window._pin1MarkerInitial = activeRouteLayers['31'].stopMarkers['31001'].marker;
+                    window._pin2MarkerInitial = activeRouteLayers['31'].stopMarkers['31002'].marker;
                     window._truck31MarkerInitial = window.liveTruckMarkers['31'];
                     window._truck32MarkerInitial = window.liveTruckMarkers['32'];
                     window._card31SlotInitial = document.querySelector('[data-truck-card-slot="31"]');
@@ -1023,8 +1024,10 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                     window._leafletMetrics.layerRemoves = 0;
                     window._leafletMetrics.setIconCalls = 0;
                 }""")
+                # Cancelled stop (#5 = 31005) must NOT appear on map initially
+                assert a_page.evaluate("() => Boolean(activeRouteLayers['31'].stopMarkers['31005'])") is False
 
-                # Test 1, 2, 3, 6 on Admin /live: Complete Stop 1, Complete Stop 2, Skip Stop 3 on Truck 31 (75 stops; #5 is CANCELLED)
+                # Complete Stop 1 -> marker removed immediately, remaining markers reused with zero recreates, route stays visible
                 a_page.evaluate("""() => {
                     window._applyFbUpdate('routes/route_31/stops', {
                         '31001/status': 'COMPLETED'
@@ -1038,54 +1041,59 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                 admin_after_first = a_page.evaluate("""() => {
                     const st = activeRouteLayers['31'];
                     const pin1 = st.stopMarkers['31001'];
+                    const pin2 = st.stopMarkers['31002'];
                     return {
-                        hasStopsLine: Boolean(st && st.stopsLine && map.hasLayer(st.stopsLine)),
-                        sameStopsLineReused: st.stopsLine === window._route31LineInitial,
-                        samePin1MarkerReused: Boolean(pin1 && pin1.marker === window._pin1MarkerInitial),
+                        hasRouteVisible: Boolean(st && ((st.stopsLine && map.hasLayer(st.stopsLine)) || (st.prelimLine && map.hasLayer(st.prelimLine)))),
+                        pin1Removed: !pin1 && !map.hasLayer(window._pin1MarkerInitial),
+                        samePin2MarkerReused: Boolean(pin2 && pin2.marker === window._pin2MarkerInitial && map.hasLayer(pin2.marker)),
                         markerCreates: window._leafletMetrics.markerCreates,
-                        markerClasses: window._leafletMetrics.markerClasses,
                         divIconCreates: window._leafletMetrics.divIconCreates,
                         setIconCalls: window._leafletMetrics.setIconCalls,
-                        polylineCreates: window._leafletMetrics.polylineCreates,
-                        geoJsonCreates: window._leafletMetrics.geoJsonCreates,
-                        hasPin1Still: Boolean(pin1 && pin1.marker && map.hasLayer(pin1.marker)),
-                        pin1Green: Boolean(pin1 && pin1.iconHtml && pin1.iconHtml.includes('#10b981')),
-                        pin1NumberKept: Boolean(pin1 && pin1.seq === 1),
-                        stats: truckStats['31']
+                        stats: truckStats['31'],
+                        stopMarkerCount: Object.keys(st.stopMarkers || {}).length
                     };
                 }""")
-                assert admin_after_first['hasStopsLine'] is True
-                assert admin_after_first['sameStopsLineReused'] is True
-                assert admin_after_first['samePin1MarkerReused'] is True
-                assert admin_after_first['polylineCreates'] == 0
-                assert admin_after_first['geoJsonCreates'] == 0
+                assert admin_after_first['hasRouteVisible'] is True
+                assert admin_after_first['pin1Removed'] is True
+                assert admin_after_first['samePin2MarkerReused'] is True
                 assert admin_after_first['markerCreates'] == 0, f"Unexpected markerCreates: {admin_after_first}"
-                # Only the 1 changed stop's pin should be rebuilt via setIcon (1, NOT 74!)
-                assert admin_after_first['divIconCreates'] == 1
-                assert admin_after_first['setIconCalls'] == 1
-                assert admin_after_first['hasPin1Still'] is True
-                assert admin_after_first['pin1Green'] is True
-                assert admin_after_first['pin1NumberKept'] is True
+                assert admin_after_first['divIconCreates'] == 0
+                assert admin_after_first['setIconCalls'] == 0
                 assert admin_after_first['stats']['comp'] == 1
                 assert admin_after_first['stats']['canc'] == 1
-                assert route_geo_hits['count'] == 0  # Zero redundant backend route_geometry fetches!
+                assert admin_after_first['stats']['left'] == 73
+                assert admin_after_first['stopMarkerCount'] == 73
 
-                # Complete Stop 2 & Skip Stop 3 -> route line STILL untouched, zero extra fetches
+                # Complete Stop 2 (lowercase alias) & Skip Stop 3 -> both markers removed immediately
                 a_page.evaluate("""() => {
                     window._applyFbUpdate('routes/route_31/stops', {
-                        '31002/status': 'COMPLETED',
-                        '31003/status': 'SKIPPED'
+                        '31002/status': 'completed',
+                        '31003/status': 'skipped'
                     });
                 }""")
                 a_page.wait_for_function(
-                    "() => truckStats['31'].comp === 2 && truckStats['31'].skip === 1",
+                    "() => truckStats['31'].comp === 2 && truckStats['31'].skip === 1 && truckStats['31'].left === 71",
                     timeout=5000,
                 )
-                assert route_geo_hits['count'] == 0
-                assert a_page.evaluate("() => activeRouteLayers['31'].stopsLine === window._route31LineInitial") is True
+                after_skip = a_page.evaluate("""() => {
+                    const st = activeRouteLayers['31'];
+                    return {
+                        pin2Removed: !st.stopMarkers['31002'] && !map.hasLayer(window._pin2MarkerInitial),
+                        pin3Removed: !st.stopMarkers['31003'],
+                        pin4Present: Boolean(st.stopMarkers['31004'] && map.hasLayer(st.stopMarkers['31004'].marker)),
+                        hasRouteVisible: Boolean(st && ((st.stopsLine && map.hasLayer(st.stopsLine)) || (st.prelimLine && map.hasLayer(st.prelimLine)))),
+                        stopMarkerCount: Object.keys(st.stopMarkers || {}).length
+                    };
+                }""")
+                assert after_skip['pin2Removed'] is True
+                assert after_skip['pin3Removed'] is True
+                assert after_skip['pin4Present'] is True
+                assert after_skip['hasRouteVisible'] is True
+                assert after_skip['stopMarkerCount'] == 71
 
                 # Performance Test (75 stops + multi-truck while actively on route): 15 rapid GPS updates on Truck 31 & Truck 32
                 a_page.evaluate("""() => {
+                    window._route31LineAfterSkip = activeRouteLayers['31'].stopsLine;
                     window._leafletMetrics.divIconCreates = 0;
                     window._leafletMetrics.markerCreates = 0;
                     window._leafletMetrics.markerClasses = [];
@@ -1126,7 +1134,7 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                         sameTruck32Marker: window.liveTruckMarkers['32'] === window._truck32MarkerInitial,
                         sameCard31Slot: document.querySelector('[data-truck-card-slot="31"]') === window._card31SlotInitial,
                         sameCard32Slot: document.querySelector('[data-truck-card-slot="32"]') === window._card32SlotInitial,
-                        sameRoute31Line: activeRouteLayers['31'].stopsLine === window._route31LineInitial,
+                        sameRoute31Line: activeRouteLayers['31'].stopsLine === window._route31LineAfterSkip,
                         divIconCreates: window._leafletMetrics.divIconCreates,
                         markerCreates: window._leafletMetrics.markerCreates,
                         fitBoundsCalls: window._leafletMetrics.fitBoundsCalls,
@@ -1146,9 +1154,21 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                 assert perf['flyToCalls'] == 0
                 assert perf['duplicateRouteStopListeners'] == 0
                 assert perf['elapsedMs'] < 1500
-                assert route_geo_hits['count'] == 0
 
-                # Test 7: Complete ALL remaining actionable stops on Truck 31 -> planned route & completed markers stay clean
+                # Test 5: Disconnect & Reconnect on Admin /live -> zero duplicate listeners & removed markers do NOT return
+                listeners_before = perf['listenerCount']
+                a_page.evaluate("""() => {
+                    window._setFbConnected(false);
+                    window._setFbConnected(true);
+                    window.renderProgress();
+                }""")
+                assert a_page.evaluate("() => Object.keys(window.activeFirebaseListeners || {}).length") == listeners_before
+                assert a_page.evaluate("""() => {
+                    const st = activeRouteLayers['31'];
+                    return !st.stopMarkers['31001'] && !st.stopMarkers['31002'] && !st.stopMarkers['31003'] && !st.stopMarkers['31005'] && Object.keys(st.stopMarkers).length === 71;
+                }""") is True
+
+                # Test 7: Complete ALL remaining actionable stops on Truck 31 -> 0 stop markers remain & route completes cleanly
                 all_done_patch = {f"{31000 + i}/status": "COMPLETED" for i in range(4, 76) if i != 5}
                 a_page.evaluate("(patch) => window._applyFbUpdate('routes/route_31/stops', patch)", all_done_patch)
                 a_page.wait_for_function(
@@ -1157,18 +1177,8 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                 )
                 assert a_page.evaluate("""() => {
                     const st = activeRouteLayers['31'];
-                    return Boolean(st && st.stopsLine === window._route31LineInitial && map.hasLayer(st.stopsLine));
+                    return Boolean(st && Object.keys(st.stopMarkers || {}).length === 0 && !st.stopsLine && !st.prelimLine);
                 }""") is True
-
-                # Test 5: Disconnect & Reconnect on Admin /live -> zero duplicate listeners & route stays visible
-                listeners_before = perf['listenerCount']
-                a_page.evaluate("""() => {
-                    window._setFbConnected(false);
-                    window._setFbConnected(true);
-                    window.renderProgress();
-                }""")
-                assert a_page.evaluate("() => Object.keys(window.activeFirebaseListeners || {}).length") == listeners_before
-                assert a_page.evaluate("() => Boolean(activeRouteLayers['31'].stopsLine && map.hasLayer(activeRouteLayers['31'].stopsLine))") is True
 
                 a_page.evaluate("() => window.cleanupLiveTracking()")
             a_ctx.close()

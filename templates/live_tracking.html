@@ -223,8 +223,27 @@
         .t-pill.location-unavailable { background: #e0f2fe; color: #0369a1; }
         .t-pill.stale { background: #fef3c7; color: #b45309; }
         .t-pill.gps-disabled { background: #fee2e2; color: #991b1b; }
-        .t-pill.offline { background: #f1f5f9; color: #475569; }
+        .t-pill.offline { background: #fef2f2; color: #b91c1c; }
         .t-pill.finished { background: #10b981; color: white; }
+        .t-compact-meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+        .t-badge-group { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+        .t-mini-badge { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px; display: inline-flex; align-items: center; gap: 4px; line-height: 1.3; }
+        .t-mini-badge .t-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+        .t-mini-green { background: #ecfdf5; color: #166534; }
+        .t-mini-green .t-dot { background: #10b981; }
+        .t-mini-blue { background: #eff6ff; color: #1d4ed8; }
+        .t-mini-blue .t-dot { background: #3b82f6; }
+        .t-mini-orange { background: #fffbeb; color: #b45309; }
+        .t-mini-orange .t-dot { background: #f59e0b; }
+        .t-mini-red { background: #fef2f2; color: #b91c1c; }
+        .t-mini-red .t-dot { background: #ef4444; }
+        .t-last-gps { font-size: 11px; color: var(--text-muted); font-weight: 500; white-space: nowrap; }
+        .truck-diag-details { margin-top: 6px; font-size: 11px; color: var(--text-muted); }
+        .truck-diag-summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; color: var(--text-muted); padding: 2px 0; user-select: none; }
+        .truck-diag-summary::-webkit-details-marker { display: none; }
+        .truck-diag-summary:hover { color: var(--text-main); }
+        .truck-diag-panel { margin-top: 4px; padding: 6px 8px; background: #f8fafc; border-radius: 6px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; font-size: 11px; color: var(--text-main); }
+        .truck-diag-err { grid-column: 1 / -1; color: #b91c1c; font-weight: 600; word-break: break-word; }
 
         .map-layers-legend {
             background: rgba(255, 255, 255, 0.94);
@@ -1504,6 +1523,8 @@
                 let val = snap.val();
                 if (!routesData['route_' + strId]) routesData['route_' + strId] = {};
                 routesData['route_' + strId].stops = val || {};
+                window._fbRouteStopUpdateAt = window._fbRouteStopUpdateAt || {};
+                window._fbRouteStopUpdateAt['route_' + strId] = Date.now();
                 window._routesNeedRender = true;
                 scheduleRender();
             }, err => {
@@ -1570,6 +1591,7 @@
         function syncRoutesHttp() {
             if (window._routeSyncInFlight) return;
             window._routeSyncInFlight = true;
+            const reqStartedAt = Date.now();
             fetch('/api/live_route_sync')
                 .then(r => {
                     if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1589,6 +1611,9 @@
                                 }
                             }
                             for (let rk in data.routes) {
+                                if (window._fbRouteStopUpdateAt && (window._fbRouteStopUpdateAt[rk] || 0) > reqStartedAt) {
+                                    continue;
+                                }
                                 if (!routesData[rk]) routesData[rk] = { stops: {} };
                                 if (!routesData[rk].stops) routesData[rk].stops = {};
                                 let sMap = data.routes[rk].stops || {};
@@ -1604,7 +1629,9 @@
                                 for (let sId in sMap) {
                                     let existing = routesData[rk].stops[sId];
                                     let fresh = sMap[sId];
-                                    if (!existing || existing.status !== fresh.status || existing.confirmation !== fresh.confirmation || Boolean(existing.deliver_bag) !== Boolean(fresh.deliver_bag)) {
+                                    const exNorm = existing ? normalizeStopStatus(existing) : null;
+                                    const frNorm = normalizeStopStatus(fresh);
+                                    if (!existing || exNorm !== frNorm || existing.status !== fresh.status || existing.confirmation !== fresh.confirmation || Boolean(existing.deliver_bag) !== Boolean(fresh.deliver_bag)) {
                                         routesData[rk].stops[sId] = Object.assign(existing || {}, fresh);
                                         changed = true;
                                         rkChanged = true;
@@ -1739,7 +1766,11 @@
             registerFirebaseListener('routes_root', db.ref('routes'), 'value', snap => {
                 let val = snap.val() || {};
                 for (let rk in val) {
-                    if (val[rk] && val[rk].stops) _bumpStopsVersion(val[rk].stops);
+                    if (val[rk] && val[rk].stops) {
+                    _bumpStopsVersion(val[rk].stops);
+                    window._fbRouteStopUpdateAt = window._fbRouteStopUpdateAt || {};
+                    window._fbRouteStopUpdateAt[rk] = Date.now();
+                }
                 }
                 routesData = Object.assign(routesData || {}, val);
                 window._routesNeedRender = true;
@@ -2459,20 +2490,34 @@
             });
         }
 
+        function normalizeStopStatus(s) {
+            if (!s || typeof s !== 'object') return 'PENDING';
+            const st = String(s.status || '').trim().toUpperCase();
+            const conf = String(s.confirmation || '').trim().toUpperCase();
+            if (st === 'COMPLETED' || st === 'DONE' || st === 'COMPLETE') return 'COMPLETED';
+            if (st === 'SKIPPED' || st === 'SKIP') return 'SKIPPED';
+            if (st === 'CANCELLED' || st === 'CANCELED' || ((conf === 'CANCELLED' || conf === 'CANCELED') && !s.deliver_bag)) {
+                return 'CANCELLED';
+            }
+            return 'PENDING';
+        }
+        window.normalizeStopStatus = normalizeStopStatus;
+
         function classifyRouteStops(realStops) {
             let compList = [], skipList = [], cancList = [], leftList = [];
             let tNotConf = 0;
             (realStops || []).forEach(s => {
-                if (s.status === 'COMPLETED') {
+                const st = normalizeStopStatus(s);
+                if (st === 'COMPLETED') {
                     compList.push(s);
-                } else if (s.status === 'SKIPPED') {
+                } else if (st === 'SKIPPED') {
                     skipList.push(s);
-                } else if (s.confirmation === 'CANCELLED' && !s.deliver_bag) {
+                } else if (st === 'CANCELLED') {
                     // Pure cancelled stops are excluded from outstanding work
                     cancList.push(s);
                 } else {
                     leftList.push(s);
-                    if (s.confirmation === 'NOT_CONFIRMED') tNotConf++;
+                    if (String(s.confirmation || '').trim().toUpperCase() === 'NOT_CONFIRMED') tNotConf++;
                 }
             });
             return {
@@ -2559,7 +2604,38 @@
                 if (isFinished && !isOnline) return;
                 
                 let gpsInfo = getGpsStatusInfo(tData, isFinished);
-                let pillHtml = `<span class="t-pill ${gpsInfo.cls}"><span style="width:6px; height:6px; border-radius:50%; background:${gpsInfo.dotColor};"></span>${gpsInfo.label}</span>`;
+                let isSyncErr = Boolean(window._lastHttpTelemetryError && (!isFirebaseConnected || !isFirebaseAuthConfirmed() || usingFallback));
+                let presenceTone = isFinished
+                    ? 't-mini-green'
+                    : (isSyncErr
+                        ? 't-mini-red'
+                        : (gpsInfo.isOnline
+                            ? (gpsInfo.hasFreshGps ? (gpsInfo.state === 'weak' ? 't-mini-orange' : 't-mini-green') : 't-mini-blue')
+                            : (gpsInfo.state === 'stale' ? 't-mini-orange' : 't-mini-red')));
+                let presenceBadgeText = isFinished ? 'Completed' : (gpsInfo.isOnline ? 'Online' : 'Offline');
+
+                let gpsShortLabel = 'No GPS';
+                let gpsTone = 't-mini-blue';
+                if (isFinished) {
+                    gpsShortLabel = 'Done';
+                    gpsTone = 't-mini-green';
+                } else if (gpsInfo.state === 'online' || gpsInfo.state === 'syncing') {
+                    gpsShortLabel = 'Live GPS';
+                    gpsTone = 't-mini-green';
+                } else if (gpsInfo.state === 'weak') {
+                    gpsShortLabel = 'Weak GPS';
+                    gpsTone = 't-mini-orange';
+                } else if (gpsInfo.state === 'stale') {
+                    gpsShortLabel = 'Stale GPS';
+                    gpsTone = 't-mini-orange';
+                } else if (!gpsInfo.isOnline) {
+                    gpsShortLabel = 'No GPS';
+                    gpsTone = 't-mini-red';
+                } else {
+                    gpsShortLabel = 'No GPS';
+                    gpsTone = 't-mini-blue';
+                }
+                let pillHtml = `<span class="t-mini-badge ${presenceTone}"><span class="t-dot"></span>${presenceBadgeText}</span>`;
                 
                 let statsStr = "";
                 let progStyle = "display:none;";
@@ -2575,49 +2651,48 @@
                     if (tNotConf > 0) statsStr += ` <span class="t-stats-muted">&middot; ${tNotConf} unconfirmed</span>`;
                 }
 
-                // Structured, consistent telemetry panel separating actual GPS captures from driver heartbeats
+                // Compact status summary + collapsible technical diagnostics (collapsed by default)
                 let nowMs = Date.now();
-                let lastGpsAgeText = gpsInfo.gpsTimestamp > 0 ? formatRelativeAge(Math.max(0, nowMs - gpsInfo.gpsTimestamp)) : 'No GPS fix';
+                let hasValidGpsTs = Boolean(gpsInfo.gpsTimestamp && gpsInfo.gpsTimestamp > 0);
+                let lastGpsAgeText = hasValidGpsTs ? formatRelativeAge(Math.max(0, nowMs - gpsInfo.gpsTimestamp)) : '';
                 let hbAgeText = gpsInfo.heartbeatTimestamp > 0 ? formatRelativeAge(Math.max(0, nowMs - gpsInfo.heartbeatTimestamp)) : '—';
                 let rawAcc = (tData && tData.accuracy !== undefined && tData.accuracy !== null) ? parseFloat(tData.accuracy) : null;
                 let accText = (rawAcc !== null && Number.isFinite(rawAcc) && rawAcc > 0)
                     ? (gpsInfo.hasFreshGps ? `±${Math.round(rawAcc)}m` : `±${Math.round(rawAcc)}m (last)`)
                     : '—';
 
-                let speedHtml = '';
+                let speedText = '—';
                 if (gpsInfo.hasFreshGps) {
                     let rawSpeed = (tData && tData.speed !== undefined && tData.speed !== null) ? parseFloat(tData.speed) : NaN;
                     let speedVal = Number.isFinite(rawSpeed) ? Math.max(0, Math.min(300, Math.round(rawSpeed))) : 0;
-                    speedHtml = `<span title="Current Live Speed"><i class="fa-solid fa-gauge"></i> ${speedVal} km/h</span>`;
-                } else {
-                    speedHtml = `<span title="Current speed unavailable without fresh GPS" style="color:#94a3b8;"><i class="fa-solid fa-gauge"></i> —</span>`;
+                    speedText = `${speedVal} km/h`;
                 }
 
-                let boxBg = gpsInfo.hasFreshGps ? '#f0fdf4' : (gpsInfo.state === 'location_unavailable' ? '#f0f9ff' : '#f8fafc');
-                let boxBorder = gpsInfo.hasFreshGps ? '#bbf7d0' : (gpsInfo.state === 'location_unavailable' ? '#bae6fd' : '#e2e8f0');
-                let boxColor = gpsInfo.hasFreshGps ? '#166534' : (gpsInfo.state === 'location_unavailable' ? '#0369a1' : 'var(--text-muted)');
                 let syncLabel = (!isFirebaseConnected || !isFirebaseAuthConfirmed() || usingFallback)
-                    ? (window._lastHttpTelemetryError ? 'Sync: HTTP Error' : 'Sync: HTTP Fallback')
-                    : 'Sync: RTDB Live';
-                let diagText = gpsInfo.diagStatus || gpsInfo.gpsStatusLabel || '';
-                let errNote = `<div style="margin-top:4px; font-size:10.5px; display:flex; justify-content:space-between; gap:6px; flex-wrap:wrap; opacity:0.9;">
-                    <span>${escHtml(diagText)} &bull; HB: <span class="live-hb-age">${hbAgeText}</span></span>
-                    <span>${syncLabel}</span>
-                </div>`;
+                    ? (window._lastHttpTelemetryError ? 'HTTP Sync Error' : 'HTTP Fallback')
+                    : 'RTDB Live';
+                let syncErrText = String((tData && (tData.last_error || tData.locationError)) || '').trim();
+                if (!syncErrText && window._lastHttpTelemetryError) syncErrText = 'Backend telemetry sync failed';
+                let diagOpenAttr = (window._expandedDiagTrucks && window._expandedDiagTrucks.has(strId)) ? ' open' : '';
 
                 let telemetryBadge = `
-                    <div style="font-size:11px; font-weight:600; color:${boxColor}; margin-top:8px; background:${boxBg}; padding:6px 8px; border-radius:6px; border:1px solid ${boxBorder};">
-                        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:4px;">
-                            <span>Presence: <b>${gpsInfo.presenceLabel}</b></span>
-                            <span>GPS: <b>${gpsInfo.gpsStatusLabel}</b></span>
+                    <div class="t-compact-meta">
+                        <div class="t-badge-group">
+                            <span class="t-mini-badge ${gpsTone}"><span class="t-dot"></span>${gpsShortLabel}</span>
+                            ${isSyncErr ? '<span class="t-mini-badge t-mini-red"><span class="t-dot"></span>Sync Error</span>' : ''}
                         </div>
-                        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
-                            <span title="Horizontal GPS Accuracy"><i class="fa-solid fa-crosshairs"></i> ${accText}</span>
-                            ${speedHtml}
-                            <span title="Last Valid GPS Capture"><i class="fa-regular fa-clock"></i> Last GPS: <span class="live-gps-age">${lastGpsAgeText}</span></span>
-                        </div>
-                        ${errNote}
+                        ${hasValidGpsTs ? `<span class="t-last-gps" title="Last Valid GPS Capture">Last GPS: <span class="live-gps-age">${lastGpsAgeText}</span></span>` : ''}
                     </div>
+                    <details class="truck-diag-details" data-diag-tid="${strId}"${diagOpenAttr} onclick="event.stopPropagation();" ontoggle="window._expandedDiagTrucks = window._expandedDiagTrucks || new Set(); if (this.open) window._expandedDiagTrucks.add('${strId}'); else window._expandedDiagTrucks.delete('${strId}');">
+                        <summary class="truck-diag-summary"><i class="fa-solid fa-circle-info"></i> Diagnostics</summary>
+                        <div class="truck-diag-panel">
+                            <span>Accuracy: <b>${accText}</b></span>
+                            <span>Speed: <b>${speedText}</b></span>
+                            <span>Heartbeat: <b class="live-hb-age">${hbAgeText}</b></span>
+                            <span>Sync: <b>${syncLabel}</b></span>
+                            ${syncErrText ? `<div class="truck-diag-err">Error: ${escHtml(syncErrText)}</div>` : ''}
+                        </div>
+                    </details>
                 `;
                 
                 let pctComp = tActionable > 0 ? (tComp / tActionable) * 100 : 0;
@@ -2722,8 +2797,9 @@
                     </div>
                 `;
                 let cardStaticSig = singleCardHtml
-                    .replace(/<span class="live-hb-age">[\s\S]*?<\/span>/, '<span class="live-hb-age"></span>')
-                    .replace(/<span class="live-gps-age">[\s\S]*?<\/span>/, '<span class="live-gps-age"></span>');
+                    .replace(/<b class="live-hb-age">[\s\S]*?<\/b>/, '<b class="live-hb-age"></b>')
+                    .replace(/<span class="live-gps-age">[\s\S]*?<\/span>/, '<span class="live-gps-age"></span>')
+                    .replace(/(<details class="truck-diag-details" data-diag-tid="[^"]+")\s+open/g, '$1');
                 cardEntries.push({
                     tId: String(tId),
                     html: singleCardHtml,
@@ -3172,7 +3248,7 @@
                     let rNode = routesData['route_' + tId] || {};
                     let stops = parseStops(rNode.stops || rNode);
                     stops.forEach(s => {
-                        if (s.id > -1000 && s.status !== 'COMPLETED' && s.status !== 'SKIPPED' && !(s.confirmation === 'CANCELLED' && !s.deliver_bag) && s.lat && s.lng && !isNaN(parseFloat(s.lat)) && !isNaN(parseFloat(s.lng))) {
+                        if (s.id > -1000 && normalizeStopStatus(s) === 'PENDING' && s.lat && s.lng && !isNaN(parseFloat(s.lat)) && !isNaN(parseFloat(s.lng))) {
                             pts.push([parseFloat(s.lat), parseFloat(s.lng)]);
                         }
                     });
@@ -3627,54 +3703,32 @@
 
         function updateTruckStopPins(strId, routeStops, depotStop, color) {
             const state = ensureTruckRouteState(strId);
+            const activePendingStops = (routeStops || []).filter(s => normalizeStopStatus(s) === 'PENDING');
             const pinSig = color + '|' + (depotStop ? `${depotStop.lat},${depotStop.lng}` : '') + '|' +
-                routeStops.map(s => `${s.id}:${s.sequence}:${s.status}:${s.confirmation}`).join(',');
-            if (state.lastPinsSig === pinSig && (Object.keys(state.stopMarkers).length > 0 || routeStops.length === 0)) {
+                activePendingStops.map(s => `${s.id}:${s.sequence}:${normalizeStopStatus(s)}:${s.confirmation}`).join(',');
+            if (state.lastPinsSig === pinSig && (Object.keys(state.stopMarkers).length > 0 || activePendingStops.length === 0)) {
                 return;
             }
             state.lastPinsSig = pinSig;
             const currentIds = new Set();
-            const clusters = clusterPendingStops(routeStops);
-
-            function statusBadgeForStop(c) {
-                if (c.status === 'COMPLETED') {
-                    return `<span style="background:#dcfce7; color:#15803d; font-size:10px; font-weight:800; border-radius:4px; padding:1px 5px;"><i class="fa-solid fa-check"></i> Completed</span>`;
-                }
-                if (c.status === 'SKIPPED') {
-                    return `<span style="background:#fef3c7; color:#b45309; font-size:10px; font-weight:800; border-radius:4px; padding:1px 5px;">Skipped</span>`;
-                }
-                return `<span style="background:#eff6ff; color:${color}; font-size:10px; font-weight:700; border-radius:4px; padding:1px 5px;">Pending</span>`;
-            }
+            const clusters = clusterPendingStops(activePendingStops);
 
             clusters.forEach(cl => {
                 const count = cl.customers.length;
                 const seq = cl.primarySequence || '';
                 const lat = cl.lat;
                 const lng = cl.lng;
-                const completedCount = cl.customers.filter(c => c.status === 'COMPLETED').length;
-                const skippedCount = cl.customers.filter(c => c.status === 'SKIPPED').length;
-                const pendingCount = count - completedCount - skippedCount;
-                const allCompleted = completedCount === count;
-                const allDoneOrSkipped = pendingCount === 0;
-                const pinBg = allCompleted ? '#10b981' : (allDoneOrSkipped ? '#94a3b8' : color);
-                const pinOpacity = allDoneOrSkipped ? '0.88' : '1';
 
                 let iconHtml = '';
                 if (count > 1) {
-                    const badgeBg = allCompleted ? '#059669' : (allDoneOrSkipped ? '#64748b' : '#ef4444');
-                    const badgeLabel = allCompleted ? '✓' : (pendingCount > 0 ? pendingCount : count);
-                    iconHtml = `<div style="background:${pinBg}; opacity:${pinOpacity}; color:white; width:28px; height:28px; border-radius:50%; border:2px solid #ffffff; box-shadow:0 3px 8px rgba(0,0,0,0.35); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:11px; cursor:pointer; position:relative;" title="${count} Customers (${completedCount} done, ${pendingCount} left): ${cl.customers.map(c => '#' + c.sequence + ' ' + c.name).join(', ')}">
+                    iconHtml = `<div style="background:${color}; color:white; width:28px; height:28px; border-radius:50%; border:2px solid #ffffff; box-shadow:0 3px 8px rgba(0,0,0,0.35); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:11px; cursor:pointer; position:relative;" title="${count} Remaining Customers: ${cl.customers.map(c => '#' + c.sequence + ' ' + c.name).join(', ')}">
                         ${seq}
-                        <span style="position:absolute; top:-7px; right:-7px; background:${badgeBg}; color:white; border-radius:10px; font-size:10px; font-weight:800; min-width:16px; height:16px; display:flex; align-items:center; justify-content:center; padding:0 3px; border:2px solid #ffffff; box-shadow:0 2px 4px rgba(0,0,0,0.3); line-height:1;">${badgeLabel}</span>
+                        <span style="position:absolute; top:-7px; right:-7px; background:#ef4444; color:white; border-radius:10px; font-size:10px; font-weight:800; min-width:16px; height:16px; display:flex; align-items:center; justify-content:center; padding:0 3px; border:2px solid #ffffff; box-shadow:0 2px 4px rgba(0,0,0,0.3); line-height:1;">${count}</span>
                     </div>`;
                 } else {
                     const single = cl.customers[0];
-                    const doneDot = allCompleted
-                        ? `<span style="position:absolute; bottom:-4px; right:-4px; background:#059669; color:white; border-radius:50%; font-size:8px; font-weight:900; width:13px; height:13px; display:flex; align-items:center; justify-content:center; border:1.5px solid #ffffff;">✓</span>`
-                        : (allDoneOrSkipped ? `<span style="position:absolute; bottom:-4px; right:-4px; background:#d97706; color:white; border-radius:50%; font-size:8px; font-weight:900; width:13px; height:13px; display:flex; align-items:center; justify-content:center; border:1.5px solid #ffffff;">–</span>` : '');
-                    const titlePrefix = allCompleted ? 'Completed ' : (allDoneOrSkipped ? 'Skipped ' : '');
-                    iconHtml = `<div style="background:${pinBg}; opacity:${pinOpacity}; color:white; width:26px; height:26px; border-radius:50%; border:2px solid #ffffff; box-shadow:0 3px 8px rgba(0,0,0,0.35); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:11px; cursor:pointer; position:relative;" title="${titlePrefix}Stop #${single.sequence}: ${single.name}">
-                        ${seq}${doneDot}
+                    iconHtml = `<div style="background:${color}; color:white; width:26px; height:26px; border-radius:50%; border:2px solid #ffffff; box-shadow:0 3px 8px rgba(0,0,0,0.35); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:11px; cursor:pointer; position:relative;" title="Stop #${single.sequence}: ${single.name}">
+                        ${seq}
                     </div>`;
                 }
 
@@ -3683,18 +3737,15 @@
                     popupHtml = `
                         <div style="font-family:inherit; min-width:210px; max-width:280px; padding:2px;">
                             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                                <span style="font-size:11px; font-weight:700; color:${pinBg}; text-transform:uppercase;">Truck ${strId} &middot; Stop #${seq}</span>
-                                <span style="background:${allCompleted ? '#10b981' : '#ef4444'}; color:white; font-size:10px; font-weight:800; border-radius:10px; padding:1px 6px;">${completedCount}/${count} Done</span>
+                                <span style="font-size:11px; font-weight:700; color:${color}; text-transform:uppercase;">Truck ${strId} &middot; Stop #${seq}</span>
+                                <span style="background:#ef4444; color:white; font-size:10px; font-weight:800; border-radius:10px; padding:1px 6px;">${count} Remaining</span>
                             </div>
                             <div style="max-height:180px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; margin-bottom:6px;">
                                 ${cl.customers.map(c => `
                                     <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px; padding:6px 8px;">
                                         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
                                             <div style="font-weight:700; font-size:13px; color:#0f172a;">${c.name}</div>
-                                            <div style="display:flex; align-items:center; gap:4px;">
-                                                ${statusBadgeForStop(c)}
-                                                <span style="font-size:10px; font-weight:800; color:var(--primary); background:#eff6ff; border-radius:4px; padding:1px 4px;">#${c.sequence}</span>
-                                            </div>
+                                            <span style="font-size:10px; font-weight:800; color:var(--primary); background:#eff6ff; border-radius:4px; padding:1px 4px;">#${c.sequence}</span>
                                         </div>
                                         <div style="font-size:11px; color:#64748b; margin-top:1px;">${c.address || 'No address'}</div>
                                         ${c.phone ? `<div style="margin-top:2px;"><a href="tel:${c.phone}" style="font-size:11px; color:var(--primary); font-weight:700; text-decoration:none;"><i class="fa-solid fa-phone"></i> ${c.phone}</a></div>` : ''}
@@ -3712,8 +3763,8 @@
                     popupHtml = `
                         <div style="font-family:inherit; min-width:160px; padding:2px;">
                             <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
-                                <span style="font-size:11px; font-weight:700; color:${pinBg}; text-transform:uppercase;">Truck ${strId} &middot; Stop #${single.sequence}</span>
-                                ${statusBadgeForStop(single)}
+                                <span style="font-size:11px; font-weight:700; color:${color}; text-transform:uppercase;">Truck ${strId} &middot; Stop #${single.sequence}</span>
+                                <span style="background:#eff6ff; color:${color}; font-size:10px; font-weight:700; border-radius:4px; padding:1px 5px;">Pending</span>
                             </div>
                             <div style="font-weight:700; font-size:14px; margin-top:2px; color:#0f172a;">${single.name}</div>
                             <div style="font-size:12px; color:#64748b; margin-top:2px;">${single.address || 'No address'}</div>
@@ -4051,8 +4102,8 @@
                 const stopsObj = routeNode.stops || routeNode;
                 const stops = parseStops(stopsObj);
 
-                const plannedRouteStops = stops.filter(s => s.id > -1000 && s.name !== 'End Location / Depot' && !(s.confirmation === 'CANCELLED' && !s.deliver_bag) && s.lat !== undefined && s.lng !== undefined && !isNaN(parseFloat(s.lat)) && !isNaN(parseFloat(s.lng)));
-                const pendingStops = plannedRouteStops.filter(s => s.status !== 'COMPLETED' && s.status !== 'SKIPPED');
+                const plannedRouteStops = stops.filter(s => s.id > -1000 && s.name !== 'End Location / Depot' && normalizeStopStatus(s) !== 'CANCELLED' && s.lat !== undefined && s.lng !== undefined && !isNaN(parseFloat(s.lat)) && !isNaN(parseFloat(s.lng)));
+                const pendingStops = plannedRouteStops.filter(s => normalizeStopStatus(s) === 'PENDING');
                 const depotStop = extractDepotStop(stopsObj);
 
                 const tData = getTruckData(strId);
@@ -4061,13 +4112,13 @@
 
                 const state = ensureTruckRouteState(strId);
 
-                // 1. Update ALL assigned stop & depot pins in place (keeping completed/skipped visible with status badge)
-                updateTruckStopPins(strId, plannedRouteStops, depotStop, color);
+                // 1. Update ONLY remaining (pending) customer stop & depot pins in place
+                updateTruckStopPins(strId, pendingStops, depotStop, color);
 
-                // 2. Identify the driver's forward route progress (active destination for live approach leg only)
+                // 2. Identify the driver's forward route progress (active destinations = pending stops only)
                 let lastCompletedSeq = -1;
                 stops.forEach(s => {
-                    if (s.status === 'COMPLETED') {
+                    if (normalizeStopStatus(s) === 'COMPLETED') {
                         let sq = Number(s.sequence || 0);
                         if (sq > lastCompletedSeq) lastCompletedSeq = sq;
                     }
@@ -4101,18 +4152,20 @@
                     }
                 }
 
-                // A. Complete Assigned Planned Route Geometry (ALL assigned non-cancelled stops -> depot)
-                // NEVER rebuild or delete planned route geometry simply because a stop is completed or skipped.
-                const plannedWaypoints = plannedRouteStops.map(s => [parseFloat(s.lat), parseFloat(s.lng)]);
-                if (depotStop && depotStop.lat !== undefined && depotStop.lng !== undefined && !isNaN(parseFloat(depotStop.lat)) && !isNaN(parseFloat(depotStop.lng))) {
-                    plannedWaypoints.push([parseFloat(depotStop.lat), parseFloat(depotStop.lng)]);
+                // A. Remaining Route Geometry (ONLY pending stops -> depot; never completed/skipped destinations)
+                const orderedRemainingStops = forwardPending.length > 0
+                    ? forwardPending.concat(pendingStops.filter(s => !forwardPending.includes(s)))
+                    : pendingStops;
+                const remainingWaypoints = orderedRemainingStops.map(s => [parseFloat(s.lat), parseFloat(s.lng)]);
+                if (orderedRemainingStops.length > 0 && depotStop && depotStop.lat !== undefined && depotStop.lng !== undefined && !isNaN(parseFloat(depotStop.lat)) && !isNaN(parseFloat(depotStop.lng))) {
+                    remainingWaypoints.push([parseFloat(depotStop.lat), parseFloat(depotStop.lng)]);
                 }
 
                 const allWaypoints = [];
                 if (truckCoords) allWaypoints.push(truckCoords);
-                plannedWaypoints.forEach(pt => allWaypoints.push(pt));
+                remainingWaypoints.forEach(pt => allWaypoints.push(pt));
 
-                if (plannedRouteStops.length === 0 && plannedWaypoints.length < 2) {
+                if (orderedRemainingStops.length === 0) {
                     if (state.stopsLine) { map.removeLayer(state.stopsLine); state.stopsLine = null; }
                     if (state.approachLine) { map.removeLayer(state.approachLine); state.approachLine = null; }
                     if (state.prelimLine) { map.removeLayer(state.prelimLine); state.prelimLine = null; }
@@ -4124,29 +4177,29 @@
 
                 const currentFirstStopId = nextTargetStop ? nextTargetStop.id : null;
 
-                // Layer A: Persistent Planned Stops Path (keyed by full route stops/depot coordinates, NOT status)
-                if (plannedWaypoints.length >= 2) {
-                    const plannedStopsSig = plannedRouteStops.map(s => `${s.id}:${Number(s.lat).toFixed(5)},${Number(s.lng).toFixed(5)}`).join('|') +
+                // Layer A: Remaining Stops Path (keyed by remaining stops/depot coordinates)
+                if (remainingWaypoints.length >= 2) {
+                    const remainingStopsSig = orderedRemainingStops.map(s => `${s.id}:${Number(s.lat).toFixed(5)},${Number(s.lng).toFixed(5)}`).join('|') +
                         (depotStop && depotStop.lat !== undefined && depotStop.lng !== undefined ? `|depot:${Number(depotStop.lat).toFixed(5)},${Number(depotStop.lng).toFixed(5)}` : '');
-                    if (state.stopsSig !== plannedStopsSig) {
+                    if (state.stopsSig !== remainingStopsSig) {
                         if (state.retryTimer) {
                             clearTimeout(state.retryTimer);
                             state.retryTimer = null;
                         }
                         state.retryAttempt = 0;
-                        state.stopsSig = plannedStopsSig;
+                        state.stopsSig = remainingStopsSig;
                     }
 
-                    if (state.renderedStopsSig !== plannedStopsSig) {
-                        const cachedGeo = getCachedStopsGeo(plannedStopsSig);
+                    if (state.renderedStopsSig !== remainingStopsSig) {
+                        const cachedGeo = getCachedStopsGeo(remainingStopsSig);
                         if (cachedGeo) {
                             if (state.retryTimer) { clearTimeout(state.retryTimer); state.retryTimer = null; }
                             state.retryAttempt = 0;
-                            applyStopsRoadGeometry(strId, plannedStopsSig, cachedGeo, color, currentFirstStopId);
+                            applyStopsRoadGeometry(strId, remainingStopsSig, cachedGeo, color, currentFirstStopId);
                             state.hasStartedInitialFetch = true;
-                        } else if (state.inFlightStopsSig !== plannedStopsSig && !state.retryTimer) {
-                            ensurePrelimFallbackIfNeeded(strId, plannedWaypoints.length >= 2 ? plannedWaypoints : allWaypoints, color);
-                            state.inFlightStopsSig = plannedStopsSig;
+                        } else if (state.inFlightStopsSig !== remainingStopsSig && !state.retryTimer) {
+                            ensurePrelimFallbackIfNeeded(strId, remainingWaypoints.length >= 2 ? remainingWaypoints : allWaypoints, color);
+                            state.inFlightStopsSig = remainingStopsSig;
                             const isFirstFetchForTruck = !state.hasStartedInitialFetch;
                             state.hasStartedInitialFetch = true;
                             const staggerDelay = isFirstFetchForTruck ? (initialFetchCountInPass++ * 80) : 0;
@@ -4154,17 +4207,21 @@
                                 if (state.staggerTimer) clearTimeout(state.staggerTimer);
                                 state.staggerTimer = setTimeout(() => {
                                     state.staggerTimer = null;
-                                    if (visibleRouteTrucks.has(strId) && activeRouteLayers[strId] && activeRouteLayers[strId].stopsSig === plannedStopsSig) {
-                                        fetchStopsPathForTruck(strId, plannedStopsSig, plannedWaypoints, allWaypoints, color, currentFirstStopId);
+                                    if (visibleRouteTrucks.has(strId) && activeRouteLayers[strId] && activeRouteLayers[strId].stopsSig === remainingStopsSig) {
+                                        fetchStopsPathForTruck(strId, remainingStopsSig, remainingWaypoints, allWaypoints, color, currentFirstStopId);
                                     }
                                 }, staggerDelay);
                             } else {
-                                fetchStopsPathForTruck(strId, plannedStopsSig, plannedWaypoints, allWaypoints, color, currentFirstStopId);
+                                fetchStopsPathForTruck(strId, remainingStopsSig, remainingWaypoints, allWaypoints, color, currentFirstStopId);
                             }
                         }
                     }
                 } else {
+                    if (state.stopsLine) { map.removeLayer(state.stopsLine); state.stopsLine = null; }
+                    if (state.prelimLine) { map.removeLayer(state.prelimLine); state.prelimLine = null; }
                     state.stopsSig = null;
+                    state.renderedStopsSig = null;
+                    syncTruckLayerArrays(state);
                 }
 
                 // Layer B: Approach leg (truck's live position -> next forward target stop)
@@ -4185,7 +4242,7 @@
                         const cachedApproach = getCachedApproachGeo(approachSig);
                         if (cachedApproach) {
                             applyApproachRoadGeometry(strId, approachSig, cachedApproach, color);
-                        } else if (haversineMeters(truckCoords, firstStopCoords) > 30 || plannedWaypoints.length < 2) {
+                        } else if (haversineMeters(truckCoords, firstStopCoords) > 30 || remainingWaypoints.length < 2) {
                             fetchApproachLegForTruck(strId, approachSig, truckCoords, nextTargetStop, allWaypoints, color);
                         }
                     } else {
@@ -4228,8 +4285,8 @@
             let truckCoords = stInfo.hasFreshGps ? getTruckCoords(tData) : null;
             let routeNode = routesData['route_' + strId] || {};
             let stops = parseStops(routeNode.stops || routeNode);
-            let plannedStops = stops.filter(s => s.id > -1000 && s.name !== 'End Location / Depot' && !(s.confirmation === 'CANCELLED' && !s.deliver_bag));
-            let pendingStops = plannedStops.filter(s => s.status !== 'COMPLETED' && s.status !== 'SKIPPED');
+            let plannedStops = stops.filter(s => s.id > -1000 && s.name !== 'End Location / Depot' && normalizeStopStatus(s) !== 'CANCELLED');
+            let pendingStops = plannedStops.filter(s => normalizeStopStatus(s) === 'PENDING');
             let boundStops = pendingStops.length > 0 ? pendingStops : plannedStops;
             
             let pts = [];
