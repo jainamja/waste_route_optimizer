@@ -1202,7 +1202,9 @@
                 try { getAllTrackableTruckIds().forEach(id => knownTruckIds.add(String(id))); } catch(e) {}
             }
             Object.keys(driverMap || {}).forEach(id => knownTruckIds.add(String(id)));
-            knownTruckIds.forEach(tId => ensureTruckRouteListener(tId));
+            if (isFirebasePathFailed('routes_root') || usingFallback) {
+                knownTruckIds.forEach(tId => ensureTruckRouteListener(tId));
+            }
             if (typeof getAllTruckIdsForChat === 'function') {
                 getAllTruckIdsForChat().forEach(tId => ensureAdminTruckMessageListener(tId));
             }
@@ -1334,7 +1336,7 @@
                     nextTruckToDriver[d.truck_id] = d.id;
                     nextAssignedRoutes[d.truck_id] = d.assigned_template_id || null;
                     nextAssignedNames[d.truck_id] = d.assigned_template_name || null;
-                    if (authConfirmed) {
+                    if (authConfirmed && (isFirebasePathFailed('routes_root') || usingFallback)) {
                         ensureTruckRouteListener(d.truck_id);
                     }
                 }
@@ -1412,7 +1414,22 @@
         }
         window._driversPollIntervalId = setInterval(fetchDrivers, 20000);
 
+        const _parsedStopsCache = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
+        function _bumpStopsVersion(stopsObj) {
+            if (stopsObj && typeof stopsObj === 'object') {
+                stopsObj._stopsRev = (stopsObj._stopsRev || 0) + 1;
+            }
+        }
         function parseStops(stopsObj) {
+            if (!stopsObj || typeof stopsObj !== 'object') return [];
+            const rev = stopsObj._stopsRev || 0;
+            const keyLen = Array.isArray(stopsObj) ? stopsObj.length : Object.keys(stopsObj).length;
+            if (_parsedStopsCache && _parsedStopsCache.has(stopsObj)) {
+                const cached = _parsedStopsCache.get(stopsObj);
+                if (cached.rev === rev && cached.len === keyLen) {
+                    return cached.stops;
+                }
+            }
             let stops = [];
             const isValidCustomerStop = (val, id) => {
                 if (!val || typeof val !== 'object') return false;
@@ -1433,8 +1450,9 @@
                         stops.push(val);
                     }
                 });
-            } else if (typeof stopsObj === 'object' && stopsObj !== null) {
+            } else {
                 Object.keys(stopsObj).forEach(key => {
+                    if (key === '_stopsRev') return;
                     let val = stopsObj[key];
                     if (isValidCustomerStop(val, key)) {
                         val.id = val.id !== undefined ? val.id : parseInt(key);
@@ -1442,7 +1460,11 @@
                     }
                 });
             }
-            return stops.sort((a,b) => (parseInt(a.sequence) || 0) - (parseInt(b.sequence) || 0));
+            stops.sort((a,b) => (parseInt(a.sequence) || 0) - (parseInt(b.sequence) || 0));
+            if (_parsedStopsCache) {
+                _parsedStopsCache.set(stopsObj, { rev, len: keyLen, stops });
+            }
+            return stops;
         }
 
         function extractDepotStop(stopsObj) {
@@ -1536,7 +1558,7 @@
         function scheduleNextFleetSync() {
             if (window._fleetSyncStopped) return;
             const rtdbHealthy = Boolean(isFirebaseConnected && isFirebaseAuthConfirmed() && !usingFallback);
-            const intervalMs = rtdbHealthy ? 10000 : 1500;
+            const intervalMs = rtdbHealthy ? 15000 : 2500;
             window._fleetSyncTimer = setTimeout(() => {
                 syncFleetStatusHttp();
                 scheduleNextFleetSync();
@@ -1546,8 +1568,13 @@
         setTimeout(syncFleetStatusHttp, 80);
 
         function syncRoutesHttp() {
+            if (window._routeSyncInFlight) return;
+            window._routeSyncInFlight = true;
             fetch('/api/live_route_sync')
-                .then(r => r.json())
+                .then(r => {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.json();
+                })
                 .then(data => {
                     if (data && data.success) {
                         window._lastHttpTelemetryOkAt = Date.now();
@@ -1565,10 +1592,13 @@
                                 if (!routesData[rk]) routesData[rk] = { stops: {} };
                                 if (!routesData[rk].stops) routesData[rk].stops = {};
                                 let sMap = data.routes[rk].stops || {};
+                                let rkChanged = false;
                                 for (let exSid in routesData[rk].stops) {
+                                    if (exSid === '_stopsRev') continue;
                                     if (!sMap[exSid]) {
                                         delete routesData[rk].stops[exSid];
                                         changed = true;
+                                        rkChanged = true;
                                     }
                                 }
                                 for (let sId in sMap) {
@@ -1577,8 +1607,10 @@
                                     if (!existing || existing.status !== fresh.status || existing.confirmation !== fresh.confirmation || Boolean(existing.deliver_bag) !== Boolean(fresh.deliver_bag)) {
                                         routesData[rk].stops[sId] = Object.assign(existing || {}, fresh);
                                         changed = true;
+                                        rkChanged = true;
                                     }
                                 }
+                                if (rkChanged) _bumpStopsVersion(routesData[rk].stops);
                             }
                             if (changed) {
                                 window._routesNeedRender = true;
@@ -1590,10 +1622,22 @@
                         scheduleRender();
                     }
                 })
-                .catch(e => console.warn("[HTTP ROUTE SYNC] warning:", e));
+                .catch(e => console.warn("[HTTP ROUTE SYNC] warning:", e))
+                .finally(() => {
+                    window._routeSyncInFlight = false;
+                });
         }
         window.syncRoutesHttp = syncRoutesHttp;
-        window._routesSyncIntervalId = setInterval(syncRoutesHttp, 6000);
+        function scheduleNextRouteSync() {
+            if (window._fleetSyncStopped) return;
+            const rtdbHealthy = Boolean(isFirebaseConnected && isFirebaseAuthConfirmed() && !usingFallback);
+            const intervalMs = rtdbHealthy ? 30000 : 6000;
+            window._routesSyncIntervalId = setTimeout(() => {
+                syncRoutesHttp();
+                scheduleNextRouteSync();
+            }, intervalMs);
+        }
+        scheduleNextRouteSync();
         setTimeout(syncRoutesHttp, 150);
 
         function updateMapLayersLegend(liveCount, routeCount, onlineNoGpsCount, staleCount) {
@@ -1694,12 +1738,10 @@
 
             registerFirebaseListener('routes_root', db.ref('routes'), 'value', snap => {
                 let val = snap.val() || {};
-                routesData = Object.assign(routesData || {}, val);
                 for (let rk in val) {
-                    if (rk.startsWith('route_')) {
-                        ensureTruckRouteListener(rk.replace('route_', ''));
-                    }
+                    if (val[rk] && val[rk].stops) _bumpStopsVersion(val[rk].stops);
                 }
+                routesData = Object.assign(routesData || {}, val);
                 window._routesNeedRender = true;
                 scheduleRender();
             }, err => {
@@ -1771,7 +1813,7 @@
             renderTimer = setTimeout(() => {
                 renderTimer = null;
                 renderProgress();
-            }, 50);
+            }, 150);
         }
         
         let truckStats = {};
@@ -2203,16 +2245,17 @@
 
         function getTruckRoadSegments(strId) {
             const state = activeRouteLayers[strId];
-            const coords = [];
-            if (state) {
-                if (state.approachRoadCoords && state.approachRoadCoords.length) {
-                    coords.push(...state.approachRoadCoords);
+            if (state && state.stopsRoadCoords && state.stopsRoadCoords.length >= 2) {
+                if (state.approachRoadCoords && state.approachRoadCoords.length >= 2) {
+                    return state.approachRoadCoords.concat(state.stopsRoadCoords);
                 }
-                if (state.stopsRoadCoords && state.stopsRoadCoords.length) {
-                    coords.push(...state.stopsRoadCoords);
-                }
+                return state.stopsRoadCoords;
             }
-            // Also include stop-to-stop waypoint segments so all customer stops have road anchors
+            const coords = [];
+            if (state && state.approachRoadCoords && state.approachRoadCoords.length) {
+                coords.push(...state.approachRoadCoords);
+            }
+            // Fallback to stop waypoints only before road geometry is available
             if (routesData && routesData['route_' + strId]) {
                 const sObj = routesData['route_' + strId].stops || routesData['route_' + strId];
                 if (sObj) {
@@ -2802,7 +2845,16 @@
                 
                 let [lat, lng] = coords;
 
-                let snap = snapToRoad(lat, lng, strId, 65);
+                const routeState = activeRouteLayers[strId];
+                const snapGeoVer = (routeState && routeState.stopsRoadCoords ? routeState.stopsRoadCoords.length : 0) + '_' +
+                    (routeState && routeState.approachRoadCoords ? routeState.approachRoadCoords.length : 0);
+                let snap;
+                if (liveTruckMarkers[tId] && liveTruckMarkers[tId]._lastSnapResult && liveTruckMarkers[tId]._lastSnapGeoVer === snapGeoVer &&
+                    Math.abs(liveTruckMarkers[tId]._lastRawLat - lat) < 0.000004 && Math.abs(liveTruckMarkers[tId]._lastRawLng - lng) < 0.000004) {
+                    snap = liveTruckMarkers[tId]._lastSnapResult;
+                } else {
+                    snap = snapToRoad(lat, lng, strId, 65);
+                }
                 let finalLat = snap.lat;
                 let finalLng = snap.lng;
 
@@ -2820,6 +2872,10 @@
                 if (heading === null) heading = 0;
                 
                 if (liveTruckMarkers[tId]) {
+                    liveTruckMarkers[tId]._lastRawLat = lat;
+                    liveTruckMarkers[tId]._lastRawLng = lng;
+                    liveTruckMarkers[tId]._lastSnapGeoVer = snapGeoVer;
+                    liveTruckMarkers[tId]._lastSnapResult = snap;
                     if (liveTruckMarkers[tId]._lastGpsState !== gpsInfo.state) {
                         liveTruckMarkers[tId].setIcon(createMarkerIcon(tId, gpsInfo, heading, dName));
                         liveTruckMarkers[tId]._lastGpsState = gpsInfo.state;
@@ -2827,6 +2883,10 @@
                     animateTruckMarker(liveTruckMarkers[tId], finalLat, finalLng, heading, 1500);
                 } else {
                     liveTruckMarkers[tId] = L.marker([finalLat, finalLng], { icon: createMarkerIcon(tId, gpsInfo, heading, dName) }).addTo(map);
+                    liveTruckMarkers[tId]._lastRawLat = lat;
+                    liveTruckMarkers[tId]._lastRawLng = lng;
+                    liveTruckMarkers[tId]._lastSnapGeoVer = snapGeoVer;
+                    liveTruckMarkers[tId]._lastSnapResult = snap;
                     liveTruckMarkers[tId]._lastGpsState = gpsInfo.state;
                     liveTruckMarkers[tId]._currentBearing = heading;
                     liveTruckMarkers[tId].bindPopup(`<b>Truck ${tId}</b>`);
@@ -2966,7 +3026,7 @@
             }
             updateGlobalLiveIndicator();
         }
-        window._timeCountersIntervalId = setInterval(updateTimeCounters, 1000);
+        window._timeCountersIntervalId = setInterval(updateTimeCounters, 5000);
 
         function getAllTrackableTruckIds() {
             let ids = new Set();
@@ -3514,6 +3574,12 @@
 
         function updateTruckStopPins(strId, pendingStops, depotStop, color) {
             const state = ensureTruckRouteState(strId);
+            const pinSig = color + '|' + (depotStop ? `${depotStop.lat},${depotStop.lng}` : '') + '|' +
+                pendingStops.map(s => `${s.id}:${s.sequence}:${s.status}:${s.confirmation}`).join(',');
+            if (state.lastPinsSig === pinSig && (Object.keys(state.stopMarkers).length > 0 || pendingStops.length === 0)) {
+                return;
+            }
+            state.lastPinsSig = pinSig;
             const currentIds = new Set();
             const clusters = clusterPendingStops(pendingStops);
 
@@ -4778,6 +4844,7 @@
                 window._fleetSyncTimer = null;
             }
             if (window._routesSyncIntervalId) {
+                clearTimeout(window._routesSyncIntervalId);
                 clearInterval(window._routesSyncIntervalId);
                 window._routesSyncIntervalId = null;
             }

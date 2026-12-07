@@ -293,11 +293,12 @@ def test_4_android_and_webview_gps_resilience_contracts():
     ).read()
     drv_html = open(os.path.join(root, 'templates', 'driver_view.html'), encoding='utf-8').read()
 
-    # Android LocationService must store normalized speedKmh in GpsRecord & must not drop to location_unavailable at 20s
+    # Android LocationService must store normalized speedKmh, use single FusedLocationProviderClient pipeline (no competing dual LocationManager listeners)
     assert 'record.speed = speedKmh;' in loc_svc
     assert 'ageSinceLive <= 105_000L' in loc_svc
     assert 'setMinUpdateDistanceMeters(0.0f)' in loc_svc
-    assert 'backupLocationListener' in loc_svc
+    assert 'backupLocationListener' not in loc_svc
+    assert 'lastSyncTriggerMs' in loc_svc
     assert '[GPS_DIAG]' in loc_svc
     assert 'ForegroundServiceGuard.clearCachedTokens()' in bg_plugin
     assert 'currentLat\\": null' in loc_svc
@@ -308,10 +309,9 @@ def test_4_android_and_webview_gps_resilience_contracts():
     ).read()
     assert 'accuracy = 50.0f;' in g_val
 
-    # WebView driver_view.html uses 95s grace alignment and skips redundant false-unavailable heartbeat when native FGS runs
+    # WebView driver_view.html defers to native BackgroundLocation service cleanly and uses 95s grace alignment
     assert 'freshAge > 95000' in drv_html
-    assert 'fixAge < 95000' in drv_html
-    assert 'if (hasNativeService && !hasFreshFix) return;' in drv_html
+    assert 'if (!hasNativeBgPlugin)' in drv_html
 
 
 def test_4b_heartbeat_does_not_overwrite_newer_gps_in_sql_or_rtdb(audit_client):
@@ -802,6 +802,216 @@ def test_5_e2e_live_tracker_comprehensive_audit_desktop_and_mobile(audit_client)
             assert 'Truck 22' in m_page.locator('#truck-list').inner_text()
             m_ctx.close()
 
+            browser.close()
+    finally:
+        server.shutdown()
+
+    assert page_errors == []
+
+
+def test_6_performance_75_stops_no_redundant_pin_redraws_or_polling(audit_client):
+    playwright = pytest.importorskip('playwright.sync_api')
+    sync_playwright = playwright.sync_playwright
+    ids = _get_audit_identities()
+    now_ms = int(time.time() * 1000)
+
+    # Seed 1 active truck with 75 customer stops to test smooth live updates & zero redundant stop rebuilds
+    stops_rows = []
+    stops_fb = {}
+    for idx in range(1, 76):
+        cid = 9600 + idx
+        lat = 23.020 + idx * 0.0004
+        lng = 72.570 + (idx % 5) * 0.0005
+        stops_rows.append(
+            Customer(
+                id=cid,
+                name=f'Perf Stop {idx}',
+                address=f'{idx} Route Blvd',
+                lat=lat,
+                lng=lng,
+                truck_id=21,
+                stop_number=idx,
+                status='PENDING',
+                confirmation='CONFIRMED',
+            )
+        )
+        stops_fb[str(cid)] = {
+            'id': cid,
+            'name': f'Perf Stop {idx}',
+            'address': f'{idx} Route Blvd',
+            'lat': lat,
+            'lng': lng,
+            'sequence': idx,
+            'status': 'PENDING',
+            'confirmation': 'CONFIRMED',
+        }
+
+    with app.app_context():
+        d1 = db.session.get(User, ids['d1_id'])
+        d1.assigned_template_id = 101
+        db.session.add_all(stops_rows)
+        db.session.add(
+            DriverLiveState(
+                driver_id=ids['d1_id'],
+                truck_id=21,
+                status='online',
+                latitude=23.021,
+                longitude=72.571,
+                accuracy=7.0,
+                speed=14.0,
+                heading=30.0,
+                location_at=now_ms - 1000,
+                heartbeat_at=now_ms - 500,
+                location_available=True,
+                updated_at=now_ms,
+            )
+        )
+        db.session.commit()
+
+    server = make_server('127.0.0.1', 0, app, threaded=True)
+    port = server.server_port
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base_url = f'http://127.0.0.1:{port}'
+    stops_json = json.dumps(stops_fb)
+
+    mock_sdk_js = f"""
+    (function() {{
+      window._fbListeners = {{}};
+      window._fbMockAuth = {{ currentUser: null, _authStateCbs: [] }};
+      window._fbMockData = {{
+        driver_locations: {{ '{ids["d1_id"]}': {{ driverId: {ids["d1_id"]}, truckId: 21, currentLat: 23.021, currentLng: 72.571, status: 'online', speed: 14, accuracy: 7, gpsTimestamp: Date.now() - 1000, lastUpdated: Date.now() - 1000, locationAvailable: true }} }},
+        trucks: {{ '21': {{ driverId: {ids["d1_id"]}, driverName: 'Audit Driver One', currentLat: 23.021, currentLng: 72.571, status: 'online', speed: 14, accuracy: 7, gpsTimestamp: Date.now() - 1000, lastUpdated: Date.now() - 1000, locationAvailable: true }} }},
+        routes: {{ 'route_21': {{ stops: {stops_json} }} }}
+      }};
+      function getPath(p) {{
+        if (!p || p === '.info/connected') return true;
+        return p.split('/').filter(Boolean).reduce((c, k) => (c && typeof c === 'object') ? c[k] : null, window._fbMockData);
+      }}
+      window.firebase = {{
+        initializeApp: function() {{}},
+        auth: function() {{
+          return {{
+            get currentUser() {{ return window._fbMockAuth.currentUser; }},
+            onAuthStateChanged: function(cb) {{ window._fbMockAuth._authStateCbs.push(cb); return () => {{}}; }},
+            signInWithCustomToken: async function(tok) {{
+              const payload = JSON.parse(atob(tok.split('.')[1].replace(/-/g,'+').replace(/_/g,'/')));
+              window._fbMockAuth.currentUser = {{ uid: payload.uid || 'u1', getIdTokenResult: async () => ({{ claims: payload.claims || payload }}) }};
+              window._fbMockAuth._authStateCbs.forEach(cb => cb(window._fbMockAuth.currentUser));
+              return {{ user: window._fbMockAuth.currentUser }};
+            }}
+          }};
+        }},
+        database: function() {{
+          return {{
+            goOnline: function() {{}},
+            ref: function(path) {{
+              const p = (path || '').replace(/^\\/+|\\/+$/g, '');
+              return {{
+                off: function() {{}},
+                once: async function() {{ return {{ val: () => getPath(p) }}; }},
+                on: function(ev, cb) {{
+                  window._fbListeners[p] = window._fbListeners[p] || [];
+                  window._fbListeners[p].push({{ ev, cb }});
+                  if (ev === 'value') setTimeout(() => cb({{ val: () => getPath(p) }}), 5);
+                }}
+              }};
+            }}
+          }};
+        }}
+      }};
+    }})();
+    """
+
+    page_errors = []
+    network_counts = {'fleet': 0, 'routes': 0}
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = browser.new_context(viewport={'width': 1366, 'height': 860})
+
+            def _route_handler(route):
+                u = route.request.url
+                if '/api/live_fleet_status' in u:
+                    network_counts['fleet'] += 1
+                elif '/api/live_route_sync' in u:
+                    network_counts['routes'] += 1
+                if 'firebase-app-compat.js' in u:
+                    route.fulfill(status=200, content_type='application/javascript', body=mock_sdk_js)
+                elif 'firebase-auth-compat.js' in u or 'firebase-database-compat.js' in u:
+                    route.fulfill(status=200, content_type='application/javascript', body='/* mocked */')
+                elif 'firebaseio.com' in u or 'project-osrm.org' in u:
+                    route.abort()
+                else:
+                    route.continue_()
+
+            ctx.route('**/*', _route_handler)
+            page = ctx.new_page()
+            page.on('pageerror', lambda exc: page_errors.append(str(exc)))
+
+            page.goto(f'{base_url}/login', wait_until='domcontentloaded')
+            page.fill('input[name="username"]', 'audit_adm')
+            page.fill('input[name="password"]', 'AuditAdm@2026!')
+            page.click('button[type="submit"]')
+            page.wait_for_url('**/admin**', wait_until='domcontentloaded', timeout=15000)
+
+            page.goto(f'{base_url}/live', wait_until='domcontentloaded')
+            page.wait_for_function(
+                "() => window._firebaseAuthReady === true && window.liveTruckMarkers && window.liveTruckMarkers['21'] && Object.keys((window.routesData['route_21'] || {}).stops || {}).length >= 75",
+                timeout=12000,
+            )
+
+            # Instrument L.marker creation vs marker reuse during 10 repeated GPS updates
+            perf_res = page.evaluate("""() => {
+                let initialMarkerObj = window.liveTruckMarkers['21'];
+                let stopMarkersBefore = Object.keys((window.routesData['route_21'] || {}).stops || {}).length;
+                let duplicateListenerCount = Object.keys(window.activeFirebaseListeners || {}).filter(k => k.startsWith('route_stops_')).length;
+
+                let origCreateIcon = window.L.divIcon;
+                let divIconCreates = 0;
+                window.L.divIcon = function() { divIconCreates++; return origCreateIcon.apply(this, arguments); };
+
+                const t0 = performance.now();
+                for (let i = 1; i <= 10; i++) {
+                    window.mergeLocationData(window.liveTrucks, '21', {
+                        driverId: window.liveTrucks['21'].driverId,
+                        currentLat: 23.021 + i * 0.0002,
+                        currentLng: 72.571 + i * 0.0002,
+                        lat: 23.021 + i * 0.0002,
+                        lng: 72.571 + i * 0.0002,
+                        speed: 15,
+                        accuracy: 6,
+                        gpsTimestamp: Date.now(),
+                        timestamp: Date.now(),
+                        lastUpdated: Date.now(),
+                        status: 'online'
+                    });
+                    window._routesNeedRender = true;
+                    window.renderProgress();
+                }
+                const elapsedMs = performance.now() - t0;
+                window.L.divIcon = origCreateIcon;
+
+                return {
+                    sameMarkerReused: window.liveTruckMarkers['21'] === initialMarkerObj,
+                    stopMarkersBefore,
+                    duplicateListenerCount,
+                    divIconCreates,
+                    elapsedMs
+                };
+            }""")
+            assert perf_res['sameMarkerReused'] is True
+            assert perf_res['stopMarkersBefore'] >= 75
+            # When routes_root is healthy, zero redundant per-truck route_stops_* listeners should be spawned
+            assert perf_res['duplicateListenerCount'] == 0
+            # With pinSig caching on 75 unchanged stops, zero stop divIcons are rebuilt across 10 GPS updates!
+            assert perf_res['divIconCreates'] == 0
+            assert perf_res['elapsedMs'] < 1500
+            # Verify no runaway polling burst happened while RTDB was healthy
+            assert network_counts['fleet'] <= 3
+            assert network_counts['routes'] <= 3
+
+            page.evaluate("() => window.cleanupLiveTracking()")
+            ctx.close()
             browser.close()
     finally:
         server.shutdown()

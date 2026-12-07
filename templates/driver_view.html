@@ -2040,6 +2040,7 @@
             window._lastKnownGpsState.permission = permState;
 
             // Automatically launch native Android foreground service so tracking continues in Google Maps
+            const hasNativeBgPlugin = Boolean(window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BackgroundLocation);
             window.startBackgroundTracking();
 
             function computeBearing(lat1, lon1, lat2, lon2) {
@@ -2194,50 +2195,49 @@
                 }
             };
 
-            // Start watch position for real-time streaming if supported
-            try {
-                if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Geolocation) {
-                    window.Capacitor.Plugins.Geolocation.watchPosition({ enableHighAccuracy: true }, (position, err) => {
-                        if (position && position.coords) sendGpsData(position);
-                        else if (err) handleGpsUnavailable(err);
-                    }).then(id => { window.capWatchId = id; }).catch(handleGpsUnavailable);
-                } else if (navigator.geolocation && navigator.geolocation.watchPosition) {
-                    window.geoWatchId = navigator.geolocation.watchPosition(sendGpsData, handleGpsUnavailable, { enableHighAccuracy: true });
+            // Start WebView watch/polling ONLY when native Android LocationService is unavailable (prevents two competing GPS pipelines on phone)
+            if (!hasNativeBgPlugin) {
+                try {
+                    if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Geolocation) {
+                        window.Capacitor.Plugins.Geolocation.watchPosition({ enableHighAccuracy: true }, (position, err) => {
+                            if (position && position.coords) sendGpsData(position);
+                            else if (err) handleGpsUnavailable(err);
+                        }).then(id => { window.capWatchId = id; }).catch(handleGpsUnavailable);
+                    } else if (navigator.geolocation && navigator.geolocation.watchPosition) {
+                        window.geoWatchId = navigator.geolocation.watchPosition(sendGpsData, handleGpsUnavailable, { enableHighAccuracy: true });
+                    }
+                } catch(e){
+                    handleGpsUnavailable(e);
                 }
-            } catch(e){
-                handleGpsUnavailable(e);
-            }
 
-            // Send immediate online heartbeat without falsely asserting locationAvailable before a real fix arrives
-            sendDriverHeartbeatToBackend({
-                status: 'online',
-                locationAvailable: permState === 'denied' ? false : Boolean(window._lastKnownGpsState.available && (Date.now() - (window._lastKnownGpsState.captureTime || 0) < 20000)),
-                gpsPermission: permState,
-                gpsError: permState === 'denied' ? 'Location permission denied' : (window._lastKnownGpsState.available ? null : 'Acquiring GPS fix')
-            });
-
-            updateGps();
-            window.gpsInterval = setInterval(updateGps, 1500);
-            window._gpsHeartbeatInterval = setInterval(() => {
-                if (!window.isTrackingActive) return;
-                const hasNativeService = Boolean(window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BackgroundLocation);
-                const fixAge = Date.now() - (window._lastKnownGpsState.captureTime || 0);
-                const hasFreshFix = Boolean(window._lastKnownGpsState.available && fixAge < 95000);
-                // When native LocationService runs on Android, it owns heartbeats while WebView may be backgrounded/throttled
-                if (hasNativeService && !hasFreshFix) return;
+                // Send immediate online heartbeat without falsely asserting locationAvailable before a real fix arrives
                 sendDriverHeartbeatToBackend({
                     status: 'online',
-                    locationAvailable: hasFreshFix,
-                    gpsPermission: window._lastKnownGpsState.permission || permState,
-                    gpsError: hasFreshFix ? null : (window._lastKnownGpsState.error || 'Waiting for GPS fix'),
-                    lat: hasFreshFix ? window._lastKnownGpsState.lat : null,
-                    lng: hasFreshFix ? window._lastKnownGpsState.lng : null,
-                    accuracy: hasFreshFix ? window._lastKnownGpsState.accuracy : null,
-                    speed: hasFreshFix ? window._lastKnownGpsState.speed : 0,
-                    heading: hasFreshFix ? window._lastKnownGpsState.heading : 0,
-                    captureTime: hasFreshFix ? window._lastKnownGpsState.captureTime : null
+                    locationAvailable: permState === 'denied' ? false : Boolean(window._lastKnownGpsState.available && (Date.now() - (window._lastKnownGpsState.captureTime || 0) < 20000)),
+                    gpsPermission: permState,
+                    gpsError: permState === 'denied' ? 'Location permission denied' : (window._lastKnownGpsState.available ? null : 'Acquiring GPS fix')
                 });
-            }, 15000);
+
+                updateGps();
+                window.gpsInterval = setInterval(updateGps, 5000);
+                window._gpsHeartbeatInterval = setInterval(() => {
+                    if (!window.isTrackingActive) return;
+                    const fixAge = Date.now() - (window._lastKnownGpsState.captureTime || 0);
+                    const hasFreshFix = Boolean(window._lastKnownGpsState.available && fixAge < 95000);
+                    sendDriverHeartbeatToBackend({
+                        status: 'online',
+                        locationAvailable: hasFreshFix,
+                        gpsPermission: window._lastKnownGpsState.permission || permState,
+                        gpsError: hasFreshFix ? null : (window._lastKnownGpsState.error || 'Waiting for GPS fix'),
+                        lat: hasFreshFix ? window._lastKnownGpsState.lat : null,
+                        lng: hasFreshFix ? window._lastKnownGpsState.lng : null,
+                        accuracy: hasFreshFix ? window._lastKnownGpsState.accuracy : null,
+                        speed: hasFreshFix ? window._lastKnownGpsState.speed : 0,
+                        heading: hasFreshFix ? window._lastKnownGpsState.heading : 0,
+                        captureTime: hasFreshFix ? window._lastKnownGpsState.captureTime : null
+                    });
+                }, 15000);
+            }
             
             // Manage Online Presence robustly without premature onDisconnect drops
             const truckRef = db.ref(`trucks/${effTruckId}`);
