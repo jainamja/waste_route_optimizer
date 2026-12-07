@@ -775,6 +775,13 @@
         let map, routeLine, routeMarkers = [];
         let markerCluster;
         let currentRenderId = 0;
+        let driverStopMarkerMap = {};
+        window._plannedRouteSig = null;
+        window._renderedPlannedRouteSig = null;
+        window._routeGeoVersion = 0;
+        window._driverGeoCache = window._driverGeoCache || {};
+        window._lastCenteredStopKey = null;
+        window._driverRouteRetryTimer = null;
 
         // Setup Leaflet
         // Setup Leaflet safely (must never block or blank the Driver UI if offline)
@@ -852,6 +859,13 @@
             ensureDriverContainersVisible();
             
             // 1. Clear Map Route, Cluster, and Markers safely
+            if (window._driverRouteRetryTimer) {
+                clearTimeout(window._driverRouteRetryTimer);
+                window._driverRouteRetryTimer = null;
+            }
+            window._plannedRouteSig = null;
+            window._renderedPlannedRouteSig = null;
+            window._lastCenteredStopKey = null;
             if (routeLine && map) { 
                 try { map.removeLayer(routeLine); } catch(e){}
                 routeLine = null; 
@@ -863,6 +877,7 @@
                 routeMarkers.forEach(m => { try { map.removeLayer(m); } catch(e){} });
                 routeMarkers = [];
             }
+            driverStopMarkerMap = {};
             
             // 2. Render Clean Standby UI inside Bottom Sheet
             let container = document.getElementById('current-stop-container');
@@ -1018,7 +1033,9 @@
         async function loadDriverRouteFromBackendFallback() {
             const drvToken = window.currentDriverToken;
             if (!drvToken) {
-                showNoRouteAssigned();
+                if (window.hasAssignedRoute === false || !stops || stops.length === 0) {
+                    showNoRouteAssigned();
+                }
                 return;
             }
             try {
@@ -1038,7 +1055,9 @@
                 const sqlData = await res.json();
                 const customers = (sqlData && Array.isArray(sqlData.customers)) ? sqlData.customers : [];
                 if (customers.length === 0) {
-                    showNoRouteAssigned();
+                    if (window.hasAssignedRoute === false || !stops || stops.length === 0) {
+                        showNoRouteAssigned();
+                    }
                     return;
                 }
                 const mapObj = {};
@@ -1062,7 +1081,7 @@
                 console.warn("[ROUTE FALLBACK] Could not load SQL route stops:", fallbackErr);
                 if (window.hasAssignedRoute === false) {
                     showNoRouteAssigned();
-                } else {
+                } else if (!stops || stops.length === 0) {
                     showDriverLoadingCard("Waiting for connection to load your route...");
                 }
             }
@@ -1070,6 +1089,12 @@
 
         function init() {
             startGpsPolling();
+
+            if (window._activeRouteRef && window._activeRouteCb) {
+                try { window._activeRouteRef.off('value', window._activeRouteCb); } catch(e){}
+                window._activeRouteRef = null;
+                window._activeRouteCb = null;
+            }
 
             let firebaseDelivered = false;
             const fallbackTimer = setTimeout(() => {
@@ -1082,7 +1107,7 @@
             // Firebase Listener with explicit error callback and SQL fallback
             if (typeof db !== 'undefined' && db) {
                 const routeRef = db.ref(`routes/route_${truckId}/stops`);
-                routeRef.on('value', snapshot => {
+                const routeCb = snapshot => {
                     firebaseDelivered = true;
                     clearTimeout(fallbackTimer);
                     const data = snapshot.val();
@@ -1093,7 +1118,10 @@
                     } else {
                         showNoRouteAssigned();
                     }
-                }, fbErr => {
+                };
+                window._activeRouteRef = routeRef;
+                window._activeRouteCb = routeCb;
+                routeRef.on('value', routeCb, fbErr => {
                     firebaseDelivered = true;
                     clearTimeout(fallbackTimer);
                     console.warn("[FIREBASE] Route listener error; falling back to SQL route API:", fbErr);
@@ -1210,23 +1238,34 @@
             currentRenderId++;
             let thisRenderId = currentRenderId;
 
-            // 1. Draw Map Route safely (never abort UI rendering if Leaflet/offline)
+            // 1. Draw Map Route safely — separate persistent planned route geometry from stop statuses
             let latlngs = [];
             stops.forEach((s) => {
-                if (s.lat && s.lng) {
+                let latNum = parseFloat(s.lat);
+                let lngNum = parseFloat(s.lng);
+                if (!isNaN(latNum) && !isNaN(lngNum) && (latNum !== 0 || lngNum !== 0)) {
                     let isCanc = s.subStops ? s.subStops.every(ss => isStopSkippedByCancel(ss)) : isStopSkippedByCancel(s);
-                    if (s.status !== 'SKIPPED' && !isCanc) latlngs.push([s.lat, s.lng]);
+                    // Preserve complete planned route (completed AND skipped stops remain part of the planned line)
+                    if (!isCanc) latlngs.push([latNum, lngNum]);
                 }
             });
 
+            function swapDriverRouteLine(newLayer) {
+                if (!map || !newLayer) return;
+                try {
+                    newLayer.addTo(map);
+                    if (routeLine && routeLine !== newLayer) {
+                        try { map.removeLayer(routeLine); } catch(e){}
+                    }
+                    routeLine = newLayer;
+                } catch(e) {
+                    console.warn("[RENDER] swapDriverRouteLine warning:", e);
+                }
+            }
+
             if (typeof L !== 'undefined' && map) {
                 try {
-                    if (routeLine) map.removeLayer(routeLine);
-                    if (markerCluster) map.removeLayer(markerCluster);
-                    routeMarkers.forEach(m => map.removeLayer(m));
-                    routeMarkers = [];
-
-                    if (typeof L.markerClusterGroup === 'function') {
+                    if (typeof L.markerClusterGroup === 'function' && !markerCluster) {
                         markerCluster = L.markerClusterGroup({
                             maxClusterRadius: 25,
                             showCoverageOnHover: false,
@@ -1239,60 +1278,102 @@
                                 });
                             }
                         });
+                        map.addLayer(markerCluster);
+                    } else if (markerCluster && !map.hasLayer(markerCluster)) {
+                        map.addLayer(markerCluster);
                     }
 
+                    const activeMarkerKeys = new Set();
+                    const updatedMarkersList = [];
+
                     stops.forEach((s, idx) => {
-                        if (s.lat && s.lng) {
+                        let latNum = parseFloat(s.lat);
+                        let lngNum = parseFloat(s.lng);
+                        if (!isNaN(latNum) && !isNaN(lngNum)) {
                             let isCanc = false;
                             if (s.subStops) isCanc = s.subStops.every(ss => isStopSkippedByCancel(ss));
                             else isCanc = isStopSkippedByCancel(s);
-                            
+
                             let isCompleted = s.status !== 'PENDING';
                             let isCurrent = idx === currentIndex;
-                            
+
                             let stopItems = s.subStops ? s.subStops : [s];
                             let hasConfBag = stopItems.some(x => x.confirmation === 'CONFIRMED' && x.deliver_bag);
                             let hasCancBag = stopItems.some(x => x.confirmation === 'CANCELLED' && x.deliver_bag);
                             let hasNotBag = stopItems.some(x => x.confirmation !== 'CONFIRMED' && x.confirmation !== 'CANCELLED' && x.deliver_bag);
                             let hasAnyBag = hasConfBag || hasCancBag || hasNotBag;
 
-                            let color = isCurrent ? '#2F5FFF' : (isCompleted ? '#10b981' : (isCanc ? '#fca5a5' : '#64748b'));
-                            let extraShadow = '0 2px 4px rgba(0,0,0,0.3)';
+                            let isSkippedStop = s.status === 'SKIPPED';
+                            let color = isCurrent ? '#2F5FFF' : (isSkippedStop ? '#f59e0b' : (isCompleted ? '#10b981' : (isCanc ? '#fca5a5' : '#64748b')));
+                            let extraShadow = isCurrent ? '0 0 0 3px #2F5FFF, 0 2px 6px rgba(0,0,0,0.4)' : '0 2px 4px rgba(0,0,0,0.3)';
                             if (!isCompleted && !isCanc && hasAnyBag) {
                                 if (hasConfBag) color = 'linear-gradient(90deg, #10b981 50%, #f97316 50%)';
                                 else if (hasCancBag && !hasNotBag) color = '#f97316';
                                 else color = 'linear-gradient(90deg, #2F5FFF 50%, #f97316 50%)';
                                 if (isCurrent) extraShadow = '0 0 0 3px #2F5FFF, 0 2px 6px rgba(0,0,0,0.4)';
                             }
-                            
+
                             let isDepot = s.id < 0 || s.name === 'End Location / Depot';
                             let hasSeq = (s.sequence !== undefined && s.sequence !== null);
                             if (!hasSeq) console.warn("Stop missing sequence, falling back to index:", s);
                             let displaySeq = s.dynamicSr || (hasSeq ? s.sequence : '?');
 
-                            let markerHtml = '';
-                            if (isDepot) {
-                                markerHtml = `<div style="background-color:#f59e0b; width:16px; height:16px; border-radius:50%; border:2px solid white; box-shadow:0 0 4px rgba(0,0,0,0.5);"></div>`;
+                            let markerKey = String(s.id);
+                            activeMarkerKeys.add(markerKey);
+                            let pinSig = `${displaySeq}|${color}|${extraShadow}|${isDepot ? 1 : 0}|${latNum.toFixed(5)},${lngNum.toFixed(5)}`;
+                            let existingEntry = driverStopMarkerMap[markerKey];
+
+                            let buildMarkerIcon = () => {
+                                let markerHtml = '';
+                                if (isDepot) {
+                                    markerHtml = `<div style="background-color:#f59e0b; width:16px; height:16px; border-radius:50%; border:2px solid white; box-shadow:0 0 4px rgba(0,0,0,0.5);"></div>`;
+                                } else {
+                                    markerHtml = `<div style="background:${color}; width:24px; height:24px; border-radius:50%; border:3px solid white; box-shadow:${extraShadow}; color:white; display:flex; align-items:center; justify-content:center; font-size:10px; font-weight:bold;">${displaySeq}</div>`;
+                                }
+                                let iconSize = isDepot ? [20, 20] : [24, 24];
+                                let iconAnchor = isDepot ? [10, 10] : [12, 12];
+                                return L.divIcon({ html: markerHtml, className: 'custom-div-icon', iconSize: iconSize, iconAnchor: iconAnchor });
+                            };
+
+                            if (existingEntry && existingEntry.marker) {
+                                if (Math.abs(existingEntry.lat - latNum) > 1e-6 || Math.abs(existingEntry.lng - lngNum) > 1e-6) {
+                                    existingEntry.marker.setLatLng([latNum, lngNum]);
+                                    existingEntry.lat = latNum;
+                                    existingEntry.lng = lngNum;
+                                }
+                                if (existingEntry.pinSig !== pinSig) {
+                                    existingEntry.marker.setIcon(buildMarkerIcon());
+                                    existingEntry.pinSig = pinSig;
+                                }
+                                updatedMarkersList.push(existingEntry.marker);
                             } else {
-                                markerHtml = `<div style="background:${color}; width:24px; height:24px; border-radius:50%; border:3px solid white; box-shadow:${extraShadow}; color:white; display:flex; align-items:center; justify-content:center; font-size:10px; font-weight:bold;">${displaySeq}</div>`;
+                                let m = L.marker([latNum, lngNum], {icon: buildMarkerIcon()});
+                                if (markerCluster) {
+                                    markerCluster.addLayer(m);
+                                } else {
+                                    m.addTo(map);
+                                }
+                                driverStopMarkerMap[markerKey] = { marker: m, pinSig: pinSig, lat: latNum, lng: lngNum };
+                                updatedMarkersList.push(m);
                             }
-                            
-                            let iconSize = isDepot ? [20, 20] : [24, 24];
-                            let iconAnchor = isDepot ? [10, 10] : [12, 12];
-                            
-                            let icon = L.divIcon({ html: markerHtml, className: 'custom-div-icon', iconSize: iconSize, iconAnchor: iconAnchor });
-                            let m = L.marker([s.lat, s.lng], {icon: icon});
-                            if (markerCluster) {
-                                markerCluster.addLayer(m);
-                            } else {
-                                m.addTo(map);
-                            }
-                            routeMarkers.push(m);
                         }
                     });
-                    if (markerCluster) map.addLayer(markerCluster);
+
+                    Object.keys(driverStopMarkerMap).forEach(k => {
+                        if (!activeMarkerKeys.has(k)) {
+                            let entry = driverStopMarkerMap[k];
+                            if (entry && entry.marker) {
+                                try {
+                                    if (markerCluster) markerCluster.removeLayer(entry.marker);
+                                    else map.removeLayer(entry.marker);
+                                } catch(e){}
+                            }
+                            delete driverStopMarkerMap[k];
+                        }
+                    });
+                    routeMarkers = updatedMarkersList;
+
                     if (latlngs.length > 0) {
-                        // Deduplicate consecutive identical/near-identical waypoints (< 15m)
                         function haversineDistM(c1, c2) {
                             if (!c1 || !c2) return Infinity;
                             const R = 6371000;
@@ -1317,57 +1398,103 @@
                             }
                         }
 
-                        const chunkSize = 25;
-                        const chunks = [];
-                        for (let i = 0; i < routingWaypoints.length - 1; i += (chunkSize - 1)) {
-                            let slice = routingWaypoints.slice(i, i + chunkSize);
-                            if (slice.length >= 2) chunks.push(slice);
-                            if (i + chunkSize >= routingWaypoints.length) break;
+                        const plannedSig = routingWaypoints.map(pt => `${Number(pt[0]).toFixed(5)},${Number(pt[1]).toFixed(5)}`).join('|');
+                        window._plannedRouteSig = plannedSig;
+
+                        const routeLinePresent = Boolean(routeLine && map.hasLayer(routeLine));
+                        if (!routeLinePresent || window._renderedPlannedRouteSig !== plannedSig) {
+                            const cachedGeo = window._driverGeoCache[plannedSig];
+                            if (cachedGeo && cachedGeo.coordinates && cachedGeo.coordinates.length > 0) {
+                                swapDriverRouteLine(L.geoJSON(cachedGeo, { style: { color: '#2F5FFF', weight: 5, opacity: 0.85 } }));
+                                window._renderedPlannedRouteSig = plannedSig;
+                            } else {
+                                const fallbackPts = routingWaypoints.length >= 2 ? routingWaypoints : latlngs;
+                                if (!routeLinePresent && fallbackPts.length >= 2) {
+                                    swapDriverRouteLine(L.polyline(fallbackPts, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.65}));
+                                }
+
+                                const chunkSize = 25;
+                                const chunks = [];
+                                for (let i = 0; i < routingWaypoints.length - 1; i += (chunkSize - 1)) {
+                                    let slice = routingWaypoints.slice(i, i + chunkSize);
+                                    if (slice.length >= 2) chunks.push(slice);
+                                    if (i + chunkSize >= routingWaypoints.length) break;
+                                }
+
+                                if (chunks.length === 0) {
+                                    if (fallbackPts.length >= 2 && !routeLinePresent) {
+                                        swapDriverRouteLine(L.polyline(fallbackPts, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.65}));
+                                    }
+                                    window._renderedPlannedRouteSig = plannedSig;
+                                } else {
+                                    const reqGeoVer = ++window._routeGeoVersion;
+                                    const drvToken = window.currentDriverToken || '';
+                                    const backendUrl = getBackendUrl();
+                                    const backendGeoPromise = (truckId && drvToken)
+                                        ? fetch(`${backendUrl}/api/route_geometry/${truckId}?mode=active`, {
+                                            headers: { 'X-Driver-Token': drvToken, 'Authorization': 'Bearer ' + drvToken }
+                                        }).then(r => r.ok ? r.json() : null).catch(() => null)
+                                        : Promise.resolve(null);
+
+                                    backendGeoPromise.then(bgRes => {
+                                        if (bgRes && bgRes.success && bgRes.geometry && bgRes.is_road_geometry && bgRes.geometry.coordinates && bgRes.geometry.coordinates.length > 0) {
+                                            return bgRes.geometry;
+                                        }
+                                        return Promise.all(chunks.map(chunk => {
+                                            let coordsString = chunk.map(ll => `${ll[1]},${ll[0]}`).join(';');
+                                            let url = `https://router.project-osrm.org/route/v1/driving/${coordsString}?overview=full&geometries=geojson`;
+                                            return fetch(url).then(r => r.json()).catch(() => null);
+                                        })).then(results => {
+                                            let mergedCoords = [];
+                                            let allOk = true;
+                                            results.forEach((res, idx) => {
+                                                if (res && res.routes && res.routes[0] && res.routes[0].geometry) {
+                                                    let coords = res.routes[0].geometry.coordinates;
+                                                    if (idx === 0 || mergedCoords.length === 0) mergedCoords.push(...coords);
+                                                    else mergedCoords.push(...coords.slice(1));
+                                                } else {
+                                                    allOk = false;
+                                                }
+                                            });
+                                            if (allOk && mergedCoords.length > 0) {
+                                                return { type: 'LineString', coordinates: mergedCoords };
+                                            }
+                                            return null;
+                                        });
+                                    }).then(geometry => {
+                                        if (!map || window._plannedRouteSig !== plannedSig || window._routeGeoVersion !== reqGeoVer) return;
+                                        if (geometry && geometry.coordinates && geometry.coordinates.length > 0) {
+                                            window._driverGeoCache[plannedSig] = geometry;
+                                            swapDriverRouteLine(L.geoJSON(geometry, { style: { color: '#2F5FFF', weight: 5, opacity: 0.85 } }));
+                                            window._renderedPlannedRouteSig = plannedSig;
+                                        } else {
+                                            if (!routeLine || !map.hasLayer(routeLine)) {
+                                                swapDriverRouteLine(L.polyline(routingWaypoints, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.65}));
+                                            }
+                                            window._renderedPlannedRouteSig = plannedSig;
+                                        }
+                                    }).catch(e => {
+                                        if (!map || window._plannedRouteSig !== plannedSig || window._routeGeoVersion !== reqGeoVer) return;
+                                        console.warn('Route geometry fetch warning:', e);
+                                        if (!routeLine || !map.hasLayer(routeLine)) {
+                                            swapDriverRouteLine(L.polyline(routingWaypoints, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.65}));
+                                        }
+                                        window._renderedPlannedRouteSig = plannedSig;
+                                    });
+                                }
+                            }
                         }
 
-                        if (chunks.length === 0) {
-                            routeLine = L.polyline(routingWaypoints.length > 0 ? routingWaypoints : latlngs, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.6}).addTo(map);
-                        } else {
-                            Promise.all(chunks.map(chunk => {
-                                let coordsString = chunk.map(ll => `${ll[1]},${ll[0]}`).join(';');
-                                let url = `https://router.project-osrm.org/route/v1/driving/${coordsString}?overview=full&geometries=geojson`;
-                                return fetch(url).then(r => r.json()).catch(() => null);
-                            })).then(results => {
-                                if (thisRenderId !== currentRenderId || !map) return;
-                                let mergedCoords = [];
-                                let allOk = true;
-                                results.forEach((res, idx) => {
-                                    if (res && res.routes && res.routes[0] && res.routes[0].geometry) {
-                                        let coords = res.routes[0].geometry.coordinates;
-                                        if (idx === 0 || mergedCoords.length === 0) {
-                                            mergedCoords.push(...coords);
-                                        } else {
-                                            mergedCoords.push(...coords.slice(1));
-                                        }
-                                    } else {
-                                        allOk = false;
-                                    }
-                                });
-                                if (allOk && mergedCoords.length > 0) {
-                                    routeLine = L.geoJSON({ type: 'LineString', coordinates: mergedCoords }, { style: { color: '#2F5FFF', weight: 5, opacity: 0.85 } }).addTo(map);
-                                } else {
-                                    routeLine = L.polyline(routingWaypoints, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.6}).addTo(map);
-                                }
-                            }).catch(e => {
-                                if (thisRenderId !== currentRenderId || !map) return;
-                                console.warn('OSRM fetch error:', e);
-                                try {
-                                    routeLine = L.polyline(routingWaypoints, {color: '#2F5FFF', weight: 4, dashArray: '8, 8', opacity: 0.6}).addTo(map);
-                                } catch(pe){}
-                            });
-                        }
-                        
-                        // Center Map on Current Stop smoothly
-                        if (currentIndex < stops.length) {
-                            const currentStop = stops[currentIndex];
-                            map.flyTo([currentStop.lat, currentStop.lng], 14, {animate: true, duration: 1});
-                        } else if (routeLine && typeof routeLine.getBounds === 'function') {
-                            map.fitBounds(routeLine.getBounds(), {padding: [50, 50]});
+                        // Only move camera when active stop changes or initial route fit
+                        const curStopKey = currentIndex < stops.length ? String(stops[currentIndex].id) : '__COMPLETE__';
+                        if (window._lastCenteredStopKey !== curStopKey) {
+                            window._lastCenteredStopKey = curStopKey;
+                            if (currentIndex < stops.length) {
+                                const currentStop = stops[currentIndex];
+                                map.flyTo([currentStop.lat, currentStop.lng], 14, {animate: true, duration: 1});
+                            } else if (routeLine && typeof routeLine.getBounds === 'function') {
+                                try { map.fitBounds(routeLine.getBounds(), {padding: [50, 50]}); } catch(e){}
+                            }
                         }
                     }
                 } catch(mapRenderErr) {
@@ -1586,8 +1713,7 @@
                 const truckRef = db.ref(`trucks/${tId}`);
                 truckRef.update({
                     status: 'offline',
-                    lastUpdated: nowTs,
-                    routeCompleted: true
+                    lastUpdated: nowTs
                 }).catch(e=>{});
                 truckRef.child('status').onDisconnect().cancel().catch(e=>{});
             }
@@ -1610,9 +1736,15 @@
             // 5. Notify backend to clear assigned template
             try {
                 let backendUrl = getBackendUrl();
+                let finishHeaders = {'Content-Type': 'application/json'};
+                let drvToken = (window.currentDriverToken || localStorage.getItem('driver_token') || '').toString();
+                if (drvToken) {
+                    finishHeaders['X-Driver-Token'] = drvToken;
+                    finishHeaders['Authorization'] = 'Bearer ' + drvToken;
+                }
                 fetch(backendUrl + '/api/driver_finish_route', {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
+                    headers: finishHeaders,
                     body: JSON.stringify({ truck_id: tId, driver_id: dId })
                 }).catch(e=>{});
             } catch(e) {}
@@ -1628,7 +1760,7 @@
 
             const now = Date.now();
 
-            // 2. Primary Path: Firebase WebSocket write
+            // 2. Primary Path: Firebase WebSocket partial field update
             db.ref(`routes/route_${truckId}/stops`).update(updates).then(() => {
                 if (onFinished) onFinished(true);
             }).catch(err => {
@@ -1636,19 +1768,25 @@
                 if (onFinished) onFinished(false);
             });
 
-            // 3. Touch truck and driver timestamps in Firebase
+            // 3. Touch stop-action timestamp only (do not overwrite lastUpdated/GPS freshness)
             try {
-                let touch = { lastUpdated: now, lastStopAction: now };
+                let touch = { lastStopAction: now };
                 if (truckId) db.ref(`trucks/${truckId}`).update(touch).catch(e=>{});
                 if (driverId) db.ref(`driver_locations/${driverId}`).update(touch).catch(e=>{});
             } catch(e) {}
 
-            // 4. Secondary Direct Path: REST POST directly to server backend with keepalive
+            // 4. Secondary Direct Path: Authenticated REST POST directly to server backend with keepalive
             try {
                 let backendUrl = getBackendUrl();
+                let restHeaders = { 'Content-Type': 'application/json' };
+                let drvToken = (window.currentDriverToken || localStorage.getItem('driver_token') || '').toString();
+                if (drvToken) {
+                    restHeaders['X-Driver-Token'] = drvToken;
+                    restHeaders['Authorization'] = 'Bearer ' + drvToken;
+                }
                 fetch(backendUrl + '/api/mark_stop_status', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: restHeaders,
                     keepalive: true,
                     body: JSON.stringify({
                         truck_id: truckId,
@@ -1667,9 +1805,6 @@
             console.log("[MARK STOP] Tapped:", status, "| Current Index:", currentIndex);
             if (currentIndex < stops.length) {
                 const stop = stops[currentIndex];
-                const isLastStop = (currentIndex === stops.length - 1);
-                
-                let actionableSubStops = stop.subStops ? stop.subStops.filter(ss => ss.status === 'PENDING' && !isStopSkippedByCancel(ss)) : [];
                 
                 if (status === 'SKIPPED' && stop.subStops && stop.subStops.length > 1) {
                     // Open Group Skip Modal
@@ -1690,11 +1825,28 @@
                         updates[stop.id + "/status"] = status;
                     }
                 }
+
+                // Determine explicitly whether ANY other actionable stops remain PENDING after this update
+                let hasRemainingPending = false;
+                for (let i = 0; i < stops.length; i++) {
+                    if (i === currentIndex) continue;
+                    const s = stops[i];
+                    if (s.subStops) {
+                        if (s.subStops.some(ss => ss.status === 'PENDING' && !isStopSkippedByCancel(ss) && !updates[ss.id + "/status"])) {
+                            hasRemainingPending = true;
+                            break;
+                        }
+                    } else if (s.status === 'PENDING' && !isStopSkippedByCancel(s) && !updates[s.id + "/status"]) {
+                        hasRemainingPending = true;
+                        break;
+                    }
+                }
+                const allRouteDoneAfterThis = !hasRemainingPending && (currentIndex === stops.length - 1);
                 
                 snapSheet(snapPoints.peek);
 
                 submitStopStatusUpdate(updates, stop.id, status, () => {
-                    if (isLastStop) {
+                    if (allRouteDoneAfterThis) {
                         triggerImmediateAutoOffline();
                     }
                 });
@@ -1782,14 +1934,19 @@
                     let effectiveTruckId = (truckId || driverId || '').toString().trim();
                     if (!effectiveDriverId && !effectiveTruckId) {
                         console.warn("[BACKGROUND] Skipping background tracking start: driver/truck not assigned");
-                        return;
+                        return false;
                     }
                     if (window.Capacitor.Plugins.Geolocation) {
                         try {
                             let perm = await window.Capacitor.Plugins.Geolocation.checkPermissions();
                             let granted = perm && (perm.location === 'granted' || perm.coarseLocation === 'granted');
                             if (!granted) {
-                                await window.Capacitor.Plugins.Geolocation.requestPermissions({ permissions: ['location'] }).catch(e=>{});
+                                let reqPerm = await window.Capacitor.Plugins.Geolocation.requestPermissions({ permissions: ['location'] }).catch(e=>null);
+                                granted = Boolean(reqPerm && (reqPerm.location === 'granted' || reqPerm.coarseLocation === 'granted'));
+                            }
+                            if (!granted) {
+                                console.warn("[BACKGROUND] Location permission not granted yet");
+                                return false;
                             }
                         } catch(permErr) {
                             await window.Capacitor.Plugins.Geolocation.requestPermissions().catch(e=>{});
@@ -1813,10 +1970,13 @@
                         flaskToken: effectiveFlaskToken
                     });
                     console.log("[BACKGROUND] Foreground Service active for truck " + effectiveTruckId);
+                    return true;
                 } catch(err) {
                     console.warn("[BACKGROUND] Could not start BackgroundLocation service:", err);
+                    return false;
                 }
             }
+            return false;
         };
 
         window.openNavigation = function() {
@@ -1878,9 +2038,15 @@
             // Notify backend that route is finished
             try {
                 let backendUrl = getBackendUrl();
+                let endHeaders = {'Content-Type': 'application/json'};
+                let endTok = (window.currentDriverToken || localStorage.getItem('driver_token') || '').toString();
+                if (endTok) {
+                    endHeaders['X-Driver-Token'] = endTok;
+                    endHeaders['Authorization'] = 'Bearer ' + endTok;
+                }
                 fetch(backendUrl + '/api/driver_finish_route', {
                     method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
+                    headers: endHeaders,
                     body: JSON.stringify({ truck_id: truckId, driver_id: driverId })
                 }).catch(e=>{});
             } catch(e) {}
@@ -2041,7 +2207,10 @@
 
             // Automatically launch native Android foreground service so tracking continues in Google Maps
             const hasNativeBgPlugin = Boolean(window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.BackgroundLocation);
-            window.startBackgroundTracking();
+            let nativeBgStarted = false;
+            if (hasNativeBgPlugin) {
+                nativeBgStarted = await window.startBackgroundTracking();
+            }
 
             function computeBearing(lat1, lon1, lat2, lon2) {
                 const toRad = d => d * Math.PI / 180;
@@ -2195,8 +2364,7 @@
                 }
             };
 
-            // Start WebView watch/polling ONLY when native Android LocationService is unavailable (prevents two competing GPS pipelines on phone)
-            if (!hasNativeBgPlugin) {
+            const startWebViewFallback = () => {
                 try {
                     if (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Geolocation) {
                         window.Capacitor.Plugins.Geolocation.watchPosition({ enableHighAccuracy: true }, (position, err) => {
@@ -2237,6 +2405,14 @@
                         captureTime: hasFreshFix ? window._lastKnownGpsState.captureTime : null
                     });
                 }, 15000);
+            };
+
+            // Start WebView watch/polling when native Android LocationService is unavailable OR failed to start
+            if (!hasNativeBgPlugin) {
+                startWebViewFallback();
+            } else if (!nativeBgStarted) {
+                console.warn("[GPS] Native BackgroundLocation did not start cleanly; activating WebView GPS fallback");
+                startWebViewFallback();
             }
             
             // Manage Online Presence robustly without premature onDisconnect drops
@@ -2796,11 +2972,26 @@
         let driverMessagingAttached = false;
 
         function initDriverMessaging(tId) {
-            if (!tId || driverMessagingAttached) return;
+            if (!tId) return;
+            if (window._activeMsgTruckId === String(tId) && driverMessagingAttached) return;
+            if (window._activeMsgRef) {
+                try {
+                    if (window._activeMsgCb) window._activeMsgRef.off('child_added', window._activeMsgCb);
+                    if (window._activeMsgValCb) window._activeMsgRef.off('value', window._activeMsgValCb);
+                } catch(e){}
+                window._activeMsgRef = null;
+                window._activeMsgCb = null;
+                window._activeMsgValCb = null;
+            }
+            if (window._activeAlertRef && window._activeAlertCb) {
+                try { window._activeAlertRef.off('value', window._activeAlertCb); } catch(e){}
+                window._activeAlertRef = null;
+                window._activeAlertCb = null;
+            }
+            window._activeMsgTruckId = String(tId);
             driverMessagingAttached = true;
             const msgRef = db.ref(`trucks/${tId}/messages`);
-            
-            msgRef.on('child_added', snapshot => {
+            const msgCb = snapshot => {
                 const msg = snapshot.val();
                 if (!msg) return;
                 driverMessages[snapshot.key] = msg;
@@ -2841,15 +3032,20 @@
                     renderDriverChatMessages();
                     markAdminMessagesRead(tId);
                 }
-            });
+            };
+            msgRef.on('child_added', msgCb);
 
-            msgRef.on('value', snapshot => {
+            const msgValCb = snapshot => {
                 driverMessages = snapshot.val() || {};
                 updateDriverUnreadBadge();
                 if (driverChatOpen) {
                     renderDriverChatMessages();
                 }
-            });
+            };
+            msgRef.on('value', msgValCb);
+            window._activeMsgRef = msgRef;
+            window._activeMsgCb = msgCb;
+            window._activeMsgValCb = msgValCb;
             
             msgRef.once('value').then(() => {
                 setTimeout(() => {
@@ -2860,7 +3056,7 @@
             // Listen to latest_alert node for instant background/foreground trigger
             let lastDriverAlertTs = Date.now();
             const alertRef = db.ref(`trucks/${tId}/latest_alert`);
-            alertRef.on('value', snapshot => {
+            const alertCb = snapshot => {
                 const alertData = snapshot.val();
                 if (!alertData || alertData.read || alertData.sender !== 'admin') return;
                 
@@ -2881,7 +3077,10 @@
                         } catch(e) {}
                     }
                 }
-            });
+            };
+            alertRef.on('value', alertCb);
+            window._activeAlertRef = alertRef;
+            window._activeAlertCb = alertCb;
         }
 
         function checkAndPromptOverlayPermission() {

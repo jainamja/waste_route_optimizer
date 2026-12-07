@@ -46,7 +46,13 @@ public class GpsAccuracyValidator {
 
     private double lastValidLat = 0.0;
     private double lastValidLng = 0.0;
+    private float lastValidAccuracy = 0.0f;
     private long lastValidTimeMs = 0;
+
+    private double pendingJumpLat = 0.0;
+    private double pendingJumpLng = 0.0;
+    private long pendingJumpTimeMs = 0;
+    private int pendingJumpCount = 0;
 
     public synchronized ValidationResult validate(Location loc) {
         if (loc == null) {
@@ -97,7 +103,7 @@ public class GpsAccuracyValidator {
         boolean isWeak = accuracy > ACCURACY_GOOD_THRESHOLD_METERS;
         boolean isUnusableAccuracy = accuracy > ACCURACY_WEAK_THRESHOLD_METERS;
 
-        // 5. Jump / teleportation filter against last valid fix
+        // 5. Jump / teleportation filter against last valid fix (without trapping accurate GNSS behind a coarse cell/Wi-Fi anchor)
         if (lastValidTimeMs > 0 && Math.abs(lastValidLat) > 0.0001) {
             double distanceMeters = haversineMeters(lastValidLat, lastValidLng, lat, lng);
             long timeDeltaMs = captureTime - lastValidTimeMs;
@@ -106,12 +112,25 @@ public class GpsAccuracyValidator {
                 float timeDeltaSec = timeDeltaMs / 1000.0f;
                 double impliedSpeed = distanceMeters / timeDeltaSec;
 
-                // If implied speed exceeds 160 km/h with distance jump > 200m, flag as GPS jump
                 if (impliedSpeed > MAX_REASONABLE_SPEED_MPS && distanceMeters > 200.0) {
-                    safeLogW(TAG, String.format("Suspicious GPS jump: %.1fm in %.1fs (%.1f m/s). Rejected for live tracking.",
-                            distanceMeters, timeDeltaSec, impliedSpeed));
-                    return ValidationResult.validHistoricalOnly("SUSPICIOUS_JUMP",
-                            String.format("Implied speed %.1f m/s exceeds max threshold", impliedSpeed));
+                    boolean upgradingFromCoarse = accuracy <= ACCURACY_GOOD_THRESHOLD_METERS
+                            && lastValidAccuracy > ACCURACY_GOOD_THRESHOLD_METERS;
+                    boolean confirmedRelocation = pendingJumpCount >= 1
+                            && pendingJumpTimeMs > 0
+                            && (captureTime - pendingJumpTimeMs) > 0
+                            && (captureTime - pendingJumpTimeMs) <= 45_000L
+                            && haversineMeters(pendingJumpLat, pendingJumpLng, lat, lng) <= 250.0;
+
+                    if (!upgradingFromCoarse && !confirmedRelocation) {
+                        pendingJumpLat = lat;
+                        pendingJumpLng = lng;
+                        pendingJumpTimeMs = captureTime;
+                        pendingJumpCount = 1;
+                        safeLogW(TAG, String.format("Suspicious GPS jump: %.1fm in %.1fs (%.1f m/s). Rejected for live tracking.",
+                                distanceMeters, timeDeltaSec, impliedSpeed));
+                        return ValidationResult.validHistoricalOnly("SUSPICIOUS_JUMP",
+                                String.format("Implied speed %.1f m/s exceeds max threshold", impliedSpeed));
+                    }
                 }
             } else if (timeDeltaMs < -5000) {
                 return ValidationResult.validHistoricalOnly("OUT_OF_ORDER",
@@ -134,7 +153,10 @@ public class GpsAccuracyValidator {
         // Record as latest valid fix
         lastValidLat = lat;
         lastValidLng = lng;
+        lastValidAccuracy = accuracy;
         lastValidTimeMs = captureTime;
+        pendingJumpCount = 0;
+        pendingJumpTimeMs = 0;
 
         return ValidationResult.validLive(isWeak, isWeak ? "Weak accuracy" : "Accurate fix");
     }
@@ -153,7 +175,12 @@ public class GpsAccuracyValidator {
     public synchronized void reset() {
         lastValidLat = 0.0;
         lastValidLng = 0.0;
+        lastValidAccuracy = 0.0f;
         lastValidTimeMs = 0;
+        pendingJumpLat = 0.0;
+        pendingJumpLng = 0.0;
+        pendingJumpTimeMs = 0;
+        pendingJumpCount = 0;
     }
 
     private static void safeLogW(String tag, String msg) {

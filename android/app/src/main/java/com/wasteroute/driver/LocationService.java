@@ -92,6 +92,7 @@ public class LocationService extends Service {
     private volatile float lastLiveAccuracy = 0.0f;
     private volatile String lastProvider = null;
     private volatile String lastRejectionReason = null;
+    private volatile boolean needsLiveRecoverySync = true;
     private long lastProcessedAlertTime = 0;
     private boolean alertPollingStarted = false;
     private boolean heartbeatStarted = false;
@@ -274,19 +275,16 @@ public class LocationService extends Service {
 
                     if (!permOk) {
                         Log.w(TAG, "[GPS_DIAG] Heartbeat: permission=DENIED");
+                        needsLiveRecoverySync = true;
                         sendHeartbeatToBackend("online", false, "denied", "Location permission missing", null, null, null, null);
                     } else if (!locEnabled) {
                         Log.w(TAG, "[GPS_DIAG] Heartbeat: permission=GRANTED, deviceLocation=DISABLED");
+                        needsLiveRecoverySync = true;
                         sendHeartbeatToBackend("online", false, "granted", "Device location disabled", null, null, null, null);
                     } else if (lastLiveFixTimeMs > 0L && ageSinceLive <= 105_000L) {
                         // Gently request a fresh fix only after >45s without movement updates inside the 120s window.
                         if (ageSinceLive > 45_000L && fusedLocationClient != null) {
-                            try {
-                                fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
-                                        .addOnSuccessListener(loc -> {
-                                            if (loc != null) processIncomingLocation(loc);
-                                        });
-                            } catch (SecurityException ignored) {}
+                            requestSingleRecoveryLocationFix();
                         }
                         if (!Double.isNaN(lastLiveLat) && !Double.isNaN(lastLiveLng)) {
                             Log.d(TAG, String.format(Locale.US, "[GPS_DIAG] Heartbeat keepalive: provider=%s, fixAgeMs=%d, acc=%.1fm, queuePending=%d",
@@ -295,17 +293,13 @@ public class LocationService extends Service {
                         }
                     } else {
                         if (fusedLocationClient != null) {
-                            try {
-                                fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
-                                        .addOnSuccessListener(loc -> {
-                                            if (loc != null) processIncomingLocation(loc);
-                                        });
-                            } catch (SecurityException ignored) {}
+                            requestSingleRecoveryLocationFix();
                         }
                         String diagErr = lastRejectionReason != null ? lastRejectionReason : "Waiting for GPS satellite fix";
                         Log.w(TAG, String.format(Locale.US, "[GPS_DIAG] Heartbeat waiting: permOk=%b, locEnabled=%b, fixAgeMs=%d, reason=%s, queuePending=%d",
                                 permOk, locEnabled, lastLiveFixTimeMs > 0L ? ageSinceLive : -1L, diagErr, dbHelper != null ? dbHelper.getPendingCount() : 0));
                         if (lastLiveFixTimeMs > 0L || (System.currentTimeMillis() - serviceStartTimeMs) > 20_000L) {
+                            needsLiveRecoverySync = true;
                             sendHeartbeatToBackend("online", false, "granted", diagErr, null, null, null, null);
                         }
                     }
@@ -318,6 +312,26 @@ public class LocationService extends Service {
                 }
             }
         }).start();
+    }
+
+    @SuppressLint("MissingPermission")
+    private void requestSingleRecoveryLocationFix() {
+        if (fusedLocationClient == null || !hasLocationPermission()) return;
+        try {
+            fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                    .addOnSuccessListener(loc -> {
+                        if (loc != null) {
+                            processIncomingLocation(loc);
+                        } else {
+                            try {
+                                fusedLocationClient.getCurrentLocation(Priority.PRIORITY_BALANCED_POWER_ACCURACY, null)
+                                        .addOnSuccessListener(fallbackLoc -> {
+                                            if (fallbackLoc != null) processIncomingLocation(fallbackLoc);
+                                        });
+                            } catch (SecurityException ignored) {}
+                        }
+                    });
+        } catch (SecurityException ignored) {}
     }
 
     private void updateForegroundNotification(boolean isWeak) {
@@ -684,13 +698,18 @@ public class LocationService extends Service {
                     // Only report unavailable heartbeat if no recent fresh live fix is still active
                     long liveAgeMs = lastLiveFixTimeMs > 0L ? (wallNow - lastLiveFixTimeMs) : Long.MAX_VALUE;
                     if (lastLiveFixTimeMs == 0L || liveAgeMs > 105_000L) {
+                        needsLiveRecoverySync = true;
                         sendHeartbeatToBackend("online", false, "granted", lastRejectionReason,
                                 null, null, normAccuracy, null);
                     }
                 }
 
-                // 5. Trigger batched background synchronization (throttled to <= once per 5s to avoid request storms)
-                if (syncManager != null && (wallNow - lastSyncTriggerMs >= 5000L)) {
+                // 5. Trigger batched background synchronization immediately on live recovery or every >= 5s
+                boolean triggerImmediateRecovery = result.isLiveEligible && needsLiveRecoverySync;
+                if (syncManager != null && (triggerImmediateRecovery || (wallNow - lastSyncTriggerMs >= 5000L))) {
+                    if (result.isLiveEligible) {
+                        needsLiveRecoverySync = false;
+                    }
                     lastSyncTriggerMs = wallNow;
                     syncManager.triggerSync();
                 }

@@ -6746,7 +6746,7 @@ def sync_firebase_to_sql(template_id=None, force=False):
                                 fb_lng = stop_data.get('lng')
                                 fb_addr = stop_data.get('address')
                                 
-                                if fb_status and c.status != fb_status:
+                                if fb_status in ('PENDING', 'COMPLETED', 'SKIPPED') and c.status != fb_status:
                                     c.status = fb_status
                                 if fb_conf and c.confirmation != fb_conf:
                                     c.confirmation = fb_conf
@@ -6754,13 +6754,25 @@ def sync_firebase_to_sql(template_id=None, force=False):
                                     c.deliver_bag = bool(fb_bag)
                                 if fb_cust_status and getattr(c, 'customer_status', None) != fb_cust_status:
                                     c.customer_status = fb_cust_status
-                                if fb_seq is not None and c.stop_number != fb_seq:
-                                    c.stop_number = fb_seq
+                                if fb_seq is not None:
+                                    try:
+                                        seq_int = int(fb_seq)
+                                        if seq_int > 0 and c.stop_number != seq_int:
+                                            c.stop_number = seq_int
+                                    except (ValueError, TypeError):
+                                        pass
                                 if fb_lat is not None and fb_lng is not None:
-                                    if c.lat != fb_lat or c.lng != fb_lng:
-                                        c.lat = fb_lat
-                                        c.lng = fb_lng
-                                if fb_addr and c.address != fb_addr:
+                                    try:
+                                        lat_f = float(fb_lat)
+                                        lng_f = float(fb_lng)
+                                        if (-90.0 <= lat_f <= 90.0 and -180.0 <= lng_f <= 180.0
+                                                and (abs(lat_f) > 0.0001 or abs(lng_f) > 0.0001)):
+                                            if c.lat != lat_f or c.lng != lng_f:
+                                                c.lat = lat_f
+                                                c.lng = lng_f
+                                    except (ValueError, TypeError):
+                                        pass
+                                if fb_addr and str(fb_addr).strip() and c.address != fb_addr:
                                     c.address = fb_addr
 
                 # Keep driver-assigned instance SavedTemplates in sync with updated stop coordinates
@@ -7216,7 +7228,7 @@ def mark_completed(customer_id):
         
         id_token = get_firebase_token()
         if id_token:
-            requests.patch(f"{firebase_url}/routes/route_{customer.truck_id}/stops/{customer.id}.json?{get_firebase_auth_param(id_token)}", json={"status": "COMPLETED"})
+            requests.patch(f"{firebase_url}/routes/route_{customer.truck_id}/stops/{customer.id}.json?{get_firebase_auth_param(id_token)}", json={"status": "COMPLETED"}, timeout=5)
     except Exception as e:
         print("Firebase sync error in mark_completed:", e)
         
@@ -8900,7 +8912,7 @@ def mark_stop_status():
     data = request.get_json(silent=True) or {}
     truck_id = data.get('truck_id')
     driver_id = data.get('driver_id')
-    stop_id = data.get('stop_id')
+    stop_id = data.get('stop_id') or data.get('customer_id')
     status = (data.get('status') or 'COMPLETED').upper()
     updates = data.get('updates') or {}
 
@@ -8931,54 +8943,68 @@ def mark_stop_status():
         if not (user_has_permission(caller, 'routes.edit') or user_has_permission(caller, 'routes.view')):
             return jsonify({'error': 'Forbidden: You do not have permission to update stop status'}), 403
     
-    stop_ids_to_update = set()
-    if stop_id:
+    per_stop_statuses = {}
+    if stop_id is not None:
         try:
-            stop_ids_to_update.add(int(stop_id))
-        except:
+            per_stop_statuses[int(stop_id)] = status
+        except (ValueError, TypeError):
             pass
             
-    for k, v in updates.items():
-        if '/status' in k:
-            sid_str = k.split('/')[0]
-            try:
-                stop_ids_to_update.add(int(sid_str))
-            except:
-                pass
+    if isinstance(updates, dict):
+        for k, v in updates.items():
+            if isinstance(k, str) and '/status' in k:
+                sid_str = k.split('/')[0]
+                try:
+                    sid_int = int(sid_str)
+                except (ValueError, TypeError):
+                    continue
+                val_status = str(v or status).upper()
+                if val_status in VALID_STOP_STATUSES:
+                    per_stop_statuses[sid_int] = val_status
                 
-    if stop_ids_to_update:
-        q = Customer.query.filter(Customer.id.in_(list(stop_ids_to_update)))
-        if caller.role != 'ADMIN' and truck_id:
-            q = q.filter(Customer.truck_id == int(truck_id))
-        q.update({'status': status}, synchronize_session=False)
-        db.session.commit()
+    eff_truck_id = truck_id or getattr(caller, 'truck_id', None)
+    updated_ids = []
+    if per_stop_statuses:
+        q = Customer.query.filter(Customer.id.in_(list(per_stop_statuses.keys())))
+        if caller.role != 'ADMIN' and eff_truck_id:
+            q = q.filter(Customer.truck_id == int(eff_truck_id))
+        matching_rows = q.all()
+        for row in matching_rows:
+            target_status = per_stop_statuses.get(row.id, status)
+            # Only mutate status; preserve truck_id, stop_number, coords, confirmation, metadata
+            row.status = target_status
+            updated_ids.append(row.id)
+            if not eff_truck_id and row.truck_id is not None:
+                eff_truck_id = row.truck_id
+        if matching_rows:
+            db.session.commit()
         
     now_ms = int(time.time() * 1000)
     try:
         import requests
         firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
         id_token = get_firebase_token()
-        if id_token and truck_id:
+        if id_token and eff_truck_id:
             fb_patch = {}
-            for sid in stop_ids_to_update:
-                fb_patch[f"{sid}/status"] = status
+            for sid, sid_status in per_stop_statuses.items():
+                if not updated_ids or sid in updated_ids:
+                    fb_patch[f"{sid}/status"] = sid_status
             if fb_patch:
                 requests.patch(
-                    f"{firebase_url}/routes/route_{truck_id}/stops.json?{get_firebase_auth_param(id_token)}",
+                    f"{firebase_url}/routes/route_{eff_truck_id}/stops.json?{get_firebase_auth_param(id_token)}",
                     json=fb_patch,
                     timeout=5
                 )
             touch = {
-                "lastUpdated": now_ms,
                 "lastStopAction": now_ms
             }
-            requests.patch(f"{firebase_url}/trucks/{truck_id}.json?{get_firebase_auth_param(id_token)}", json=touch, timeout=4)
+            requests.patch(f"{firebase_url}/trucks/{eff_truck_id}.json?{get_firebase_auth_param(id_token)}", json=touch, timeout=4)
             if driver_id:
                 requests.patch(f"{firebase_url}/driver_locations/{driver_id}.json?{get_firebase_auth_param(id_token)}", json=touch, timeout=4)
     except Exception as e:
         print("mark_stop_status Firebase sync error:", e)
         
-    return jsonify({'success': True, 'updated': list(stop_ids_to_update), 'status': status})
+    return jsonify({'success': True, 'updated': updated_ids or list(per_stop_statuses.keys()), 'status': status})
 
 
 @app.route('/api/live_route_sync')

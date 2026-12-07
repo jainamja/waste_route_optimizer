@@ -118,4 +118,36 @@ public class GpsAccuracyValidatorTest {
         double dist = GpsAccuracyValidator.haversineMeters(23.0225, 72.5714, 23.0325, 72.5714);
         assertTrue("Distance should be ~1112m", dist > 1100 && dist < 1125);
     }
+
+    @Test
+    public void testCoarseCellTowerAnchorRecoveredByAccurateGps() {
+        long now = System.currentTimeMillis();
+        // Initial coarse network fix (~65m accuracy)
+        GpsAccuracyValidator.ValidationResult coarse = validator.validate(23.0225, 72.5714, 65.0f, 0.0f, 0.0f, now, "fused");
+        assertTrue(coarse.isLiveEligible);
+
+        // 2 seconds later, true GNSS fix (8m accuracy) 2km away must recover immediately instead of permanent jump lockout
+        GpsAccuracyValidator.ValidationResult gnss = validator.validate(23.0405, 72.5714, 8.0f, 10.0f, 0.0f, now + 2000L, "gps");
+        assertTrue(gnss.isValid);
+        assertTrue(gnss.isLiveEligible);
+        assertEquals("LIVE", gnss.status);
+    }
+
+    @Test
+    public void testConsecutiveRelocationConfirmedAfterSingleJumpRejection() {
+        long now = System.currentTimeMillis();
+        GpsAccuracyValidator.ValidationResult p1 = validator.validate(23.0225, 72.5714, 10.0f, 10.0f, 0.0f, now, "gps");
+        assertTrue(p1.isLiveEligible);
+
+        // First sudden 2km jump within 2s is rejected as suspicious
+        GpsAccuracyValidator.ValidationResult jump1 = validator.validate(23.0405, 72.5714, 12.0f, 10.0f, 0.0f, now + 2000L, "gps");
+        assertFalse(jump1.isLiveEligible);
+        assertEquals("SUSPICIOUS_JUMP", jump1.status);
+
+        // Second consistent reading 4s later at the new location confirms real relocation
+        GpsAccuracyValidator.ValidationResult jump2 = validator.validate(23.0408, 72.5715, 12.0f, 10.0f, 0.0f, now + 6000L, "gps");
+        assertTrue(jump2.isValid);
+        assertTrue(jump2.isLiveEligible);
+        assertEquals("LIVE", jump2.status);
+    }
 }

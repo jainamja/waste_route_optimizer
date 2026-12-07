@@ -2507,7 +2507,7 @@
             }
             
             let fleetTotal = 0, fleetComp = 0, fleetSkip = 0, fleetCanc = 0, fleetLeft = 0, fleetActionable = 0;
-            let cardsHtml = '';
+            let cardEntries = [];
             let tIds = Array.from(activeTruckIds).sort((a,b) => parseInt(a)-parseInt(b));
             
             let validTruckIds = new Set();
@@ -2601,7 +2601,7 @@
                     : 'Sync: RTDB Live';
                 let diagText = gpsInfo.diagStatus || gpsInfo.gpsStatusLabel || '';
                 let errNote = `<div style="margin-top:4px; font-size:10.5px; display:flex; justify-content:space-between; gap:6px; flex-wrap:wrap; opacity:0.9;">
-                    <span>${escHtml(diagText)} &bull; HB: ${hbAgeText}</span>
+                    <span>${escHtml(diagText)} &bull; HB: <span class="live-hb-age">${hbAgeText}</span></span>
                     <span>${syncLabel}</span>
                 </div>`;
 
@@ -2614,7 +2614,7 @@
                         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
                             <span title="Horizontal GPS Accuracy"><i class="fa-solid fa-crosshairs"></i> ${accText}</span>
                             ${speedHtml}
-                            <span title="Last Valid GPS Capture"><i class="fa-regular fa-clock"></i> Last GPS: ${lastGpsAgeText}</span>
+                            <span title="Last Valid GPS Capture"><i class="fa-regular fa-clock"></i> Last GPS: <span class="live-gps-age">${lastGpsAgeText}</span></span>
                         </div>
                         ${errNote}
                     </div>
@@ -2661,7 +2661,7 @@
                 let isOnlyThisRoute = (visibleRouteTrucks.size === 1 && visibleRouteTrucks.has(String(tId)));
                 let cardBorder = isRouteActive ? `border-left: 6px solid ${tColor}; box-shadow: 0 4px 16px rgba(0,0,0,0.12);` : '';
 
-                cardsHtml += `
+                let singleCardHtml = `
                     <div class="t-card ${isRouteActive ? 'route-active' : ''} ${isCardExpanded ? 'expanded' : ''}" style="${cardBorder}" onclick="handleCardClick('${tId}', event)">
                         <div class="t-card-header" style="display:flex; flex-direction:column; gap:10px; margin-bottom:10px;">
                             <div style="display:flex; justify-content:space-between; align-items:center; width:100%; gap:8px;">
@@ -2721,16 +2721,69 @@
                         </div>
                     </div>
                 `;
+                let cardStaticSig = singleCardHtml
+                    .replace(/<span class="live-hb-age">[\s\S]*?<\/span>/, '<span class="live-hb-age"></span>')
+                    .replace(/<span class="live-gps-age">[\s\S]*?<\/span>/, '<span class="live-gps-age"></span>');
+                cardEntries.push({
+                    tId: String(tId),
+                    html: singleCardHtml,
+                    staticSig: cardStaticSig,
+                    gpsAgeText: lastGpsAgeText,
+                    hbAgeText: hbAgeText
+                });
             });
             
-            if (!cardsHtml) {
-                cardsHtml = `<div style="text-align:center; padding: 30px 20px; color:var(--text-muted); font-size:14px;"><i class="fa-solid fa-truck" style="font-size:24px; opacity:0.4; margin-bottom:10px; display:block;"></i>All trucks are currently offline.<br><span style="font-size:12px;">Waiting for active fleet...</span></div>`;
-            }
-            
-            // Update truck cards only when HTML structure actually changes (prevents DOM thrashing and scroll jumps)
-            if (window._lastCardsHtml !== cardsHtml) {
-                document.getElementById('truck-list').innerHTML = cardsHtml;
-                window._lastCardsHtml = cardsHtml;
+            const truckListEl = document.getElementById('truck-list');
+            if (cardEntries.length === 0) {
+                const emptyHtml = `<div style="text-align:center; padding: 30px 20px; color:var(--text-muted); font-size:14px;"><i class="fa-solid fa-truck" style="font-size:24px; opacity:0.4; margin-bottom:10px; display:block;"></i>All trucks are currently offline.<br><span style="font-size:12px;">Waiting for active fleet...</span></div>`;
+                if (window._lastCardsHtml !== emptyHtml) {
+                    truckListEl.innerHTML = emptyHtml;
+                    window._lastCardsHtml = emptyHtml;
+                }
+            } else {
+                // Per-truck DOM diffing: update only changed truck cards & relative-age text nodes cleanly
+                window._lastCardsHtml = null;
+                const desiredOrder = cardEntries.map(e => e.tId);
+                const existingSlots = {};
+                Array.from(truckListEl.children).forEach(ch => {
+                    const cid = ch.getAttribute && ch.getAttribute('data-truck-card-slot');
+                    if (cid) existingSlots[cid] = ch;
+                    else truckListEl.removeChild(ch);
+                });
+                Object.keys(existingSlots).forEach(cid => {
+                    if (!desiredOrder.includes(cid)) {
+                        existingSlots[cid].remove();
+                        delete existingSlots[cid];
+                    }
+                });
+                cardEntries.forEach((entry, idx) => {
+                    let slot = existingSlots[entry.tId];
+                    if (!slot) {
+                        slot = document.createElement('div');
+                        slot.setAttribute('data-truck-card-slot', entry.tId);
+                        slot._staticSig = entry.staticSig;
+                        slot.innerHTML = entry.html;
+                        truckListEl.appendChild(slot);
+                    } else {
+                        if (slot._staticSig !== entry.staticSig) {
+                            slot._staticSig = entry.staticSig;
+                            slot.innerHTML = entry.html;
+                        } else {
+                            const gpsAgeEl = slot.querySelector('.live-gps-age');
+                            if (gpsAgeEl && gpsAgeEl.textContent !== entry.gpsAgeText) {
+                                gpsAgeEl.textContent = entry.gpsAgeText;
+                            }
+                            const hbAgeEl = slot.querySelector('.live-hb-age');
+                            if (hbAgeEl && hbAgeEl.textContent !== entry.hbAgeText) {
+                                hbAgeEl.textContent = entry.hbAgeText;
+                            }
+                        }
+                    }
+                    const currentAtIdx = truckListEl.children[idx];
+                    if (currentAtIdx !== slot) {
+                        truckListEl.insertBefore(slot, currentAtIdx || null);
+                    }
+                });
             }
             
             // Build Truck Filter Pills
@@ -3572,33 +3625,56 @@
             }
         }
 
-        function updateTruckStopPins(strId, pendingStops, depotStop, color) {
+        function updateTruckStopPins(strId, routeStops, depotStop, color) {
             const state = ensureTruckRouteState(strId);
             const pinSig = color + '|' + (depotStop ? `${depotStop.lat},${depotStop.lng}` : '') + '|' +
-                pendingStops.map(s => `${s.id}:${s.sequence}:${s.status}:${s.confirmation}`).join(',');
-            if (state.lastPinsSig === pinSig && (Object.keys(state.stopMarkers).length > 0 || pendingStops.length === 0)) {
+                routeStops.map(s => `${s.id}:${s.sequence}:${s.status}:${s.confirmation}`).join(',');
+            if (state.lastPinsSig === pinSig && (Object.keys(state.stopMarkers).length > 0 || routeStops.length === 0)) {
                 return;
             }
             state.lastPinsSig = pinSig;
             const currentIds = new Set();
-            const clusters = clusterPendingStops(pendingStops);
+            const clusters = clusterPendingStops(routeStops);
+
+            function statusBadgeForStop(c) {
+                if (c.status === 'COMPLETED') {
+                    return `<span style="background:#dcfce7; color:#15803d; font-size:10px; font-weight:800; border-radius:4px; padding:1px 5px;"><i class="fa-solid fa-check"></i> Completed</span>`;
+                }
+                if (c.status === 'SKIPPED') {
+                    return `<span style="background:#fef3c7; color:#b45309; font-size:10px; font-weight:800; border-radius:4px; padding:1px 5px;">Skipped</span>`;
+                }
+                return `<span style="background:#eff6ff; color:${color}; font-size:10px; font-weight:700; border-radius:4px; padding:1px 5px;">Pending</span>`;
+            }
 
             clusters.forEach(cl => {
                 const count = cl.customers.length;
                 const seq = cl.primarySequence || '';
                 const lat = cl.lat;
                 const lng = cl.lng;
+                const completedCount = cl.customers.filter(c => c.status === 'COMPLETED').length;
+                const skippedCount = cl.customers.filter(c => c.status === 'SKIPPED').length;
+                const pendingCount = count - completedCount - skippedCount;
+                const allCompleted = completedCount === count;
+                const allDoneOrSkipped = pendingCount === 0;
+                const pinBg = allCompleted ? '#10b981' : (allDoneOrSkipped ? '#94a3b8' : color);
+                const pinOpacity = allDoneOrSkipped ? '0.88' : '1';
 
                 let iconHtml = '';
                 if (count > 1) {
-                    iconHtml = `<div style="background:${color}; color:white; width:28px; height:28px; border-radius:50%; border:2px solid #ffffff; box-shadow:0 3px 8px rgba(0,0,0,0.35); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:11px; cursor:pointer; position:relative;" title="${count} Customers at this stop: ${cl.customers.map(c => '#' + c.sequence + ' ' + c.name).join(', ')}">
+                    const badgeBg = allCompleted ? '#059669' : (allDoneOrSkipped ? '#64748b' : '#ef4444');
+                    const badgeLabel = allCompleted ? '✓' : (pendingCount > 0 ? pendingCount : count);
+                    iconHtml = `<div style="background:${pinBg}; opacity:${pinOpacity}; color:white; width:28px; height:28px; border-radius:50%; border:2px solid #ffffff; box-shadow:0 3px 8px rgba(0,0,0,0.35); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:11px; cursor:pointer; position:relative;" title="${count} Customers (${completedCount} done, ${pendingCount} left): ${cl.customers.map(c => '#' + c.sequence + ' ' + c.name).join(', ')}">
                         ${seq}
-                        <span style="position:absolute; top:-7px; right:-7px; background:#ef4444; color:white; border-radius:10px; font-size:10px; font-weight:800; min-width:16px; height:16px; display:flex; align-items:center; justify-content:center; padding:0 3px; border:2px solid #ffffff; box-shadow:0 2px 4px rgba(0,0,0,0.3); line-height:1;">${count}</span>
+                        <span style="position:absolute; top:-7px; right:-7px; background:${badgeBg}; color:white; border-radius:10px; font-size:10px; font-weight:800; min-width:16px; height:16px; display:flex; align-items:center; justify-content:center; padding:0 3px; border:2px solid #ffffff; box-shadow:0 2px 4px rgba(0,0,0,0.3); line-height:1;">${badgeLabel}</span>
                     </div>`;
                 } else {
                     const single = cl.customers[0];
-                    iconHtml = `<div style="background:${color}; color:white; width:26px; height:26px; border-radius:50%; border:2px solid #ffffff; box-shadow:0 3px 8px rgba(0,0,0,0.35); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:11px; cursor:pointer;" title="Stop #${single.sequence}: ${single.name}">
-                        ${seq}
+                    const doneDot = allCompleted
+                        ? `<span style="position:absolute; bottom:-4px; right:-4px; background:#059669; color:white; border-radius:50%; font-size:8px; font-weight:900; width:13px; height:13px; display:flex; align-items:center; justify-content:center; border:1.5px solid #ffffff;">✓</span>`
+                        : (allDoneOrSkipped ? `<span style="position:absolute; bottom:-4px; right:-4px; background:#d97706; color:white; border-radius:50%; font-size:8px; font-weight:900; width:13px; height:13px; display:flex; align-items:center; justify-content:center; border:1.5px solid #ffffff;">–</span>` : '');
+                    const titlePrefix = allCompleted ? 'Completed ' : (allDoneOrSkipped ? 'Skipped ' : '');
+                    iconHtml = `<div style="background:${pinBg}; opacity:${pinOpacity}; color:white; width:26px; height:26px; border-radius:50%; border:2px solid #ffffff; box-shadow:0 3px 8px rgba(0,0,0,0.35); display:flex; align-items:center; justify-content:center; font-weight:800; font-size:11px; cursor:pointer; position:relative;" title="${titlePrefix}Stop #${single.sequence}: ${single.name}">
+                        ${seq}${doneDot}
                     </div>`;
                 }
 
@@ -3607,15 +3683,18 @@
                     popupHtml = `
                         <div style="font-family:inherit; min-width:210px; max-width:280px; padding:2px;">
                             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                                <span style="font-size:11px; font-weight:700; color:${color}; text-transform:uppercase;">Truck ${strId} &middot; Stop #${seq}</span>
-                                <span style="background:#ef4444; color:white; font-size:10px; font-weight:800; border-radius:10px; padding:1px 6px;">${count} Customers</span>
+                                <span style="font-size:11px; font-weight:700; color:${pinBg}; text-transform:uppercase;">Truck ${strId} &middot; Stop #${seq}</span>
+                                <span style="background:${allCompleted ? '#10b981' : '#ef4444'}; color:white; font-size:10px; font-weight:800; border-radius:10px; padding:1px 6px;">${completedCount}/${count} Done</span>
                             </div>
                             <div style="max-height:180px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; margin-bottom:6px;">
                                 ${cl.customers.map(c => `
                                     <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px; padding:6px 8px;">
-                                        <div style="display:flex; justify-content:space-between; align-items:center;">
+                                        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
                                             <div style="font-weight:700; font-size:13px; color:#0f172a;">${c.name}</div>
-                                            <span style="font-size:10px; font-weight:800; color:var(--primary); background:#eff6ff; border-radius:4px; padding:1px 4px;">#${c.sequence}</span>
+                                            <div style="display:flex; align-items:center; gap:4px;">
+                                                ${statusBadgeForStop(c)}
+                                                <span style="font-size:10px; font-weight:800; color:var(--primary); background:#eff6ff; border-radius:4px; padding:1px 4px;">#${c.sequence}</span>
+                                            </div>
                                         </div>
                                         <div style="font-size:11px; color:#64748b; margin-top:1px;">${c.address || 'No address'}</div>
                                         ${c.phone ? `<div style="margin-top:2px;"><a href="tel:${c.phone}" style="font-size:11px; color:var(--primary); font-weight:700; text-decoration:none;"><i class="fa-solid fa-phone"></i> ${c.phone}</a></div>` : ''}
@@ -3632,7 +3711,10 @@
                     const phoneLink = single.phone ? `<div style="margin-top:6px;"><a href="tel:${single.phone}" style="font-size:12px; color:var(--primary); font-weight:700; text-decoration:none;"><i class="fa-solid fa-phone"></i> ${single.phone}</a></div>` : '';
                     popupHtml = `
                         <div style="font-family:inherit; min-width:160px; padding:2px;">
-                            <div style="font-size:11px; font-weight:700; color:${color}; text-transform:uppercase;">Truck ${strId} &middot; Stop #${single.sequence}</div>
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                                <span style="font-size:11px; font-weight:700; color:${pinBg}; text-transform:uppercase;">Truck ${strId} &middot; Stop #${single.sequence}</span>
+                                ${statusBadgeForStop(single)}
+                            </div>
                             <div style="font-weight:700; font-size:14px; margin-top:2px; color:#0f172a;">${single.name}</div>
                             <div style="font-size:12px; color:#64748b; margin-top:2px;">${single.address || 'No address'}</div>
                             ${phoneLink}
@@ -3969,7 +4051,8 @@
                 const stopsObj = routeNode.stops || routeNode;
                 const stops = parseStops(stopsObj);
 
-                const pendingStops = stops.filter(s => s.id > -1000 && s.name !== 'End Location / Depot' && s.status !== 'COMPLETED' && s.status !== 'SKIPPED' && !(s.confirmation === 'CANCELLED' && !s.deliver_bag) && s.lat !== undefined && s.lng !== undefined && !isNaN(parseFloat(s.lat)) && !isNaN(parseFloat(s.lng)));
+                const plannedRouteStops = stops.filter(s => s.id > -1000 && s.name !== 'End Location / Depot' && !(s.confirmation === 'CANCELLED' && !s.deliver_bag) && s.lat !== undefined && s.lng !== undefined && !isNaN(parseFloat(s.lat)) && !isNaN(parseFloat(s.lng)));
+                const pendingStops = plannedRouteStops.filter(s => s.status !== 'COMPLETED' && s.status !== 'SKIPPED');
                 const depotStop = extractDepotStop(stopsObj);
 
                 const tData = getTruckData(strId);
@@ -3978,10 +4061,10 @@
 
                 const state = ensureTruckRouteState(strId);
 
-                // 1. Update stop & depot pins in place without rebuilding unchanged markers
-                updateTruckStopPins(strId, pendingStops, depotStop, color);
+                // 1. Update ALL assigned stop & depot pins in place (keeping completed/skipped visible with status badge)
+                updateTruckStopPins(strId, plannedRouteStops, depotStop, color);
 
-                // 2. Identify the driver's forward route progress (active destination)
+                // 2. Identify the driver's forward route progress (active destination for live approach leg only)
                 let lastCompletedSeq = -1;
                 stops.forEach(s => {
                     if (s.status === 'COMPLETED') {
@@ -4006,36 +4089,30 @@
                     }
                 }
 
-                // If truck is already at currentFirstStop (<= 45m), the truck is already there!
-                // The forward navigation target becomes the next upcoming stop after it.
+                // If truck is already at currentFirstStop (<= 45m), target moves to next upcoming stop.
                 let nextTargetStop = currentFirstStop;
-                let activeStartSeq = currentFirstStop ? Number(currentFirstStop.sequence || 0) : 0;
                 if (truckCoords && currentFirstStop) {
                     let distToFirst = haversineMeters(truckCoords, [parseFloat(currentFirstStop.lat), parseFloat(currentFirstStop.lng)]);
                     if (distToFirst <= 45) {
                         let nextStops = pendingStops.filter(s => Number(s.sequence || 0) > Number(currentFirstStop.sequence || 0));
                         if (nextStops.length > 0) {
                             nextTargetStop = nextStops[0];
-                            activeStartSeq = Number(nextTargetStop.sequence || 0);
                         }
                     }
                 }
 
-                // Forward remaining stops ONLY (stops from nextTargetStop onwards to depot).
-                // Never show legs leading into where the driver already came from.
-                const remainingStops = pendingStops.filter(s => Number(s.sequence || 0) >= activeStartSeq);
-
-                // Construct stops-path waypoints (forward remaining stops -> depot)
-                const stopsWaypoints = remainingStops.map(s => [parseFloat(s.lat), parseFloat(s.lng)]);
+                // A. Complete Assigned Planned Route Geometry (ALL assigned non-cancelled stops -> depot)
+                // NEVER rebuild or delete planned route geometry simply because a stop is completed or skipped.
+                const plannedWaypoints = plannedRouteStops.map(s => [parseFloat(s.lat), parseFloat(s.lng)]);
                 if (depotStop && depotStop.lat !== undefined && depotStop.lng !== undefined && !isNaN(parseFloat(depotStop.lat)) && !isNaN(parseFloat(depotStop.lng))) {
-                    stopsWaypoints.push([parseFloat(depotStop.lat), parseFloat(depotStop.lng)]);
+                    plannedWaypoints.push([parseFloat(depotStop.lat), parseFloat(depotStop.lng)]);
                 }
 
                 const allWaypoints = [];
                 if (truckCoords) allWaypoints.push(truckCoords);
-                stopsWaypoints.forEach(pt => allWaypoints.push(pt));
+                plannedWaypoints.forEach(pt => allWaypoints.push(pt));
 
-                if (remainingStops.length === 0 && stopsWaypoints.length < 2) {
+                if (plannedRouteStops.length === 0 && plannedWaypoints.length < 2) {
                     if (state.stopsLine) { map.removeLayer(state.stopsLine); state.stopsLine = null; }
                     if (state.approachLine) { map.removeLayer(state.approachLine); state.approachLine = null; }
                     if (state.prelimLine) { map.removeLayer(state.prelimLine); state.prelimLine = null; }
@@ -4047,29 +4124,29 @@
 
                 const currentFirstStopId = nextTargetStop ? nextTargetStop.id : null;
 
-                // Layer A: Forward Stops path (remainingStops -> depot)
-                if (stopsWaypoints.length >= 2) {
-                    const stopsSig = remainingStops.map(s => `${s.id}:${Number(s.lat).toFixed(5)},${Number(s.lng).toFixed(5)}`).join('|') +
+                // Layer A: Persistent Planned Stops Path (keyed by full route stops/depot coordinates, NOT status)
+                if (plannedWaypoints.length >= 2) {
+                    const plannedStopsSig = plannedRouteStops.map(s => `${s.id}:${Number(s.lat).toFixed(5)},${Number(s.lng).toFixed(5)}`).join('|') +
                         (depotStop && depotStop.lat !== undefined && depotStop.lng !== undefined ? `|depot:${Number(depotStop.lat).toFixed(5)},${Number(depotStop.lng).toFixed(5)}` : '');
-                    if (state.stopsSig !== stopsSig) {
+                    if (state.stopsSig !== plannedStopsSig) {
                         if (state.retryTimer) {
                             clearTimeout(state.retryTimer);
                             state.retryTimer = null;
                         }
                         state.retryAttempt = 0;
-                        state.stopsSig = stopsSig;
+                        state.stopsSig = plannedStopsSig;
                     }
 
-                    if (state.renderedStopsSig !== stopsSig) {
-                        const cachedGeo = getCachedStopsGeo(stopsSig);
+                    if (state.renderedStopsSig !== plannedStopsSig) {
+                        const cachedGeo = getCachedStopsGeo(plannedStopsSig);
                         if (cachedGeo) {
                             if (state.retryTimer) { clearTimeout(state.retryTimer); state.retryTimer = null; }
                             state.retryAttempt = 0;
-                            applyStopsRoadGeometry(strId, stopsSig, cachedGeo, color, currentFirstStopId);
+                            applyStopsRoadGeometry(strId, plannedStopsSig, cachedGeo, color, currentFirstStopId);
                             state.hasStartedInitialFetch = true;
-                        } else if (state.inFlightStopsSig !== stopsSig && !state.retryTimer) {
-                            ensurePrelimFallbackIfNeeded(strId, allWaypoints, color);
-                            state.inFlightStopsSig = stopsSig;
+                        } else if (state.inFlightStopsSig !== plannedStopsSig && !state.retryTimer) {
+                            ensurePrelimFallbackIfNeeded(strId, plannedWaypoints.length >= 2 ? plannedWaypoints : allWaypoints, color);
+                            state.inFlightStopsSig = plannedStopsSig;
                             const isFirstFetchForTruck = !state.hasStartedInitialFetch;
                             state.hasStartedInitialFetch = true;
                             const staggerDelay = isFirstFetchForTruck ? (initialFetchCountInPass++ * 80) : 0;
@@ -4077,12 +4154,12 @@
                                 if (state.staggerTimer) clearTimeout(state.staggerTimer);
                                 state.staggerTimer = setTimeout(() => {
                                     state.staggerTimer = null;
-                                    if (visibleRouteTrucks.has(strId) && activeRouteLayers[strId] && activeRouteLayers[strId].stopsSig === stopsSig) {
-                                        fetchStopsPathForTruck(strId, stopsSig, stopsWaypoints, allWaypoints, color, currentFirstStopId);
+                                    if (visibleRouteTrucks.has(strId) && activeRouteLayers[strId] && activeRouteLayers[strId].stopsSig === plannedStopsSig) {
+                                        fetchStopsPathForTruck(strId, plannedStopsSig, plannedWaypoints, allWaypoints, color, currentFirstStopId);
                                     }
                                 }, staggerDelay);
                             } else {
-                                fetchStopsPathForTruck(strId, stopsSig, stopsWaypoints, allWaypoints, color, currentFirstStopId);
+                                fetchStopsPathForTruck(strId, plannedStopsSig, plannedWaypoints, allWaypoints, color, currentFirstStopId);
                             }
                         }
                     }
@@ -4108,7 +4185,7 @@
                         const cachedApproach = getCachedApproachGeo(approachSig);
                         if (cachedApproach) {
                             applyApproachRoadGeometry(strId, approachSig, cachedApproach, color);
-                        } else if (haversineMeters(truckCoords, firstStopCoords) > 30 || stopsWaypoints.length < 2) {
+                        } else if (haversineMeters(truckCoords, firstStopCoords) > 30 || plannedWaypoints.length < 2) {
                             fetchApproachLegForTruck(strId, approachSig, truckCoords, nextTargetStop, allWaypoints, color);
                         }
                     } else {
@@ -4151,11 +4228,13 @@
             let truckCoords = stInfo.hasFreshGps ? getTruckCoords(tData) : null;
             let routeNode = routesData['route_' + strId] || {};
             let stops = parseStops(routeNode.stops || routeNode);
-            let pendingStops = stops.filter(s => s.id > -1000 && s.name !== 'End Location / Depot' && s.status !== 'COMPLETED' && s.status !== 'SKIPPED' && !(s.confirmation === 'CANCELLED' && !s.deliver_bag));
+            let plannedStops = stops.filter(s => s.id > -1000 && s.name !== 'End Location / Depot' && !(s.confirmation === 'CANCELLED' && !s.deliver_bag));
+            let pendingStops = plannedStops.filter(s => s.status !== 'COMPLETED' && s.status !== 'SKIPPED');
+            let boundStops = pendingStops.length > 0 ? pendingStops : plannedStops;
             
             let pts = [];
             if (truckCoords) pts.push(truckCoords);
-            pendingStops.forEach(s => { 
+            boundStops.forEach(s => {
                 if (s.lat !== undefined && s.lng !== undefined && !isNaN(parseFloat(s.lat)) && !isNaN(parseFloat(s.lng))) {
                     pts.push([parseFloat(s.lat), parseFloat(s.lng)]);
                 }

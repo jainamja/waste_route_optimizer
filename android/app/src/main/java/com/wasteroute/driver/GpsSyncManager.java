@@ -115,7 +115,7 @@ public class GpsSyncManager {
 
     private void runSyncLoop() {
         try {
-            while (isNetworkConnected.get()) {
+            while (isConnected()) {
                 int pendingCount = dbHelper.getPendingCount();
                 if (pendingCount == 0) {
                     break;
