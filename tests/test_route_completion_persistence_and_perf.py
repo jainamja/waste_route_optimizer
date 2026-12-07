@@ -1234,3 +1234,259 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
         server.shutdown()
 
     assert page_errors == []
+
+
+def test_20_customer_upcoming_route_acceptance_and_refresh(route_persist_env):
+    """
+    20-customer Acceptance Test:
+    - Route with 20 customers + depot.
+    - Complete 5 stops (#1, #2, #3, #6, #10) and skip 2 stops (#4, #7) via /api/mark_stop_status.
+    - Admin /live shows ONLY the 13 upcoming stops in original assigned sequence (#5, #8, #9, #11..#20),
+      with approachLine starting at the driver's latest valid GPS location and stopsLine excluding completed/skipped segments.
+    - Verified across page refresh, Firebase reconnect, Driver route preservation, and final all-complete cleanup.
+    """
+    playwright = pytest.importorskip('playwright.sync_api')
+    sync_playwright = playwright.sync_playwright
+
+    with app.app_context():
+        from waste_route_optimizer import Metadata
+        drv_acc = User.query.filter_by(username='persist_drv_20').first()
+        if not drv_acc:
+            drv_acc = User(username='persist_drv_20', password_hash='x', role='DRIVER', truck_id=33, assigned_template_id=route_persist_env['tpl1_id'], is_active=True)
+            db.session.add(drv_acc)
+        else:
+            drv_acc.truck_id = 33
+            drv_acc.assigned_template_id = route_persist_env['tpl1_id']
+        Customer.query.filter_by(truck_id=33).delete(synchronize_session=False)
+        Metadata.query.filter(Metadata.key.like('route_geo_33_%')).delete(synchronize_session=False)
+        db.session.flush()
+
+        stops_33 = []
+        for i in range(1, 21):
+            stops_33.append(Customer(
+                id=33000 + i,
+                name=f'Cust 33-{i}',
+                address=f'{i} Elm St',
+                lat=round(23.1000 + i * 0.0010, 6),
+                lng=round(72.6000 + (i % 5) * 0.0012, 6),
+                truck_id=33,
+                stop_number=i,
+                confirmation='CONFIRMED',
+                status='PENDING',
+                customer_status='ACTIVE',
+            ))
+        stops_33.append(Customer(
+            id=-3300,
+            name='End Location / Depot',
+            address='North Depot',
+            lat=23.1250,
+            lng=72.6060,
+            truck_id=33,
+            stop_number=21,
+            confirmation='CONFIRMED',
+            status='PENDING',
+        ))
+        db.session.add_all(stops_33)
+        now_ms = int(time.time() * 1000)
+        db.session.commit()
+        upsert_driver_live_state(
+            driver_id=drv_acc.id,
+            truck_id=33,
+            status='online',
+            location_available=True,
+            gps_permission='granted',
+            latitude=23.1025,
+            longitude=72.6010,
+            accuracy=7.0,
+            speed=18.0,
+            heartbeat_at=now_ms,
+            location_at=now_ms,
+            commit=True,
+        )
+        drv20_token = generate_auth_token(drv_acc)
+
+    app.config['TESTING'] = True
+    server = make_server('127.0.0.1', 0, app, threaded=True)
+    port = server.server_port
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    base_url = f'http://127.0.0.1:{port}'
+
+    completed_ids = [33001, 33002, 33003, 33006, 33010]
+    skipped_ids = [33004, 33007]
+    expected_remaining_ids = [33000 + i for i in range(1, 21) if (33000 + i) not in completed_ids and (33000 + i) not in skipped_ids]
+    assert len(expected_remaining_ids) == 13
+
+    try:
+        with app.test_client() as client:
+            for cid in completed_ids:
+                r = client.post(
+                    '/api/mark_stop_status',
+                    headers={'X-Driver-Token': drv20_token, 'Authorization': f'Bearer {drv20_token}'},
+                    json={'customer_id': cid, 'status': 'COMPLETED'},
+                )
+                assert r.status_code == 200
+            for cid in skipped_ids:
+                r = client.post(
+                    '/api/mark_stop_status',
+                    headers={'X-Driver-Token': drv20_token, 'Authorization': f'Bearer {drv20_token}'},
+                    json={'customer_id': cid, 'status': 'SKIPPED'},
+                )
+                assert r.status_code == 200
+
+        with app.app_context():
+            # Driver mode='active' STILL retains all 20 stops + depot
+            with patch('requests.get', side_effect=Exception("OSRM offline")):
+                drv_geo = get_or_compute_route_geometry(33, mode='active', force_refresh=True)
+                rem_geo = get_or_compute_route_geometry(33, mode='remaining', force_refresh=True)
+            assert len(drv_geo['stops']) == 21
+            assert [s['id'] for s in rem_geo['stops']] == expected_remaining_ids + [-3300]
+
+            rows33 = Customer.query.filter_by(truck_id=33).order_by(Customer.stop_number.asc()).all()
+            rtdb_stops = {
+                str(c.id): {
+                    'id': c.id, 'name': c.name, 'status': c.status, 'confirmation': c.confirmation,
+                    'deliver_bag': False, 'sequence': c.stop_number, 'lat': c.lat, 'lng': c.lng,
+                    'address': c.address or '', 'phone': '', 'customer_status': 'ACTIVE',
+                }
+                for c in rows33
+            }
+
+        initial_rtdb = {
+            'trucks': {
+                '33': {
+                    'truckId': 33, 'driverId': drv_acc.id, 'driverName': 'persist_drv_20',
+                    'status': 'online', 'currentLat': 23.1025, 'currentLng': 72.6010,
+                    'accuracy': 7, 'speed': 18, 'locationAvailable': True,
+                    'gpsTimestamp': now_ms, 'timestamp': now_ms, 'lastUpdated': now_ms,
+                }
+            },
+            'routes': {'route_33': {'stops': rtdb_stops}},
+            'messages': {},
+        }
+        leaflet_js = _create_leaflet_mock_js()
+        fb_mock_js = _create_firebase_mock_js(json.dumps(initial_rtdb), store_key='accept_20_rtdb_v1')
+
+        def _route_handler(route):
+            u = route.request.url
+            if 'leaflet.js' in u and 'markercluster' not in u:
+                route.fulfill(status=200, content_type='application/javascript', body=leaflet_js)
+            elif 'leaflet.markercluster.js' in u:
+                route.fulfill(status=200, content_type='application/javascript', body='/* mocked */')
+            elif 'firebase-app-compat.js' in u:
+                route.fulfill(status=200, content_type='application/javascript', body=fb_mock_js)
+            elif 'firebase-auth-compat.js' in u or 'firebase-database-compat.js' in u:
+                route.fulfill(status=200, content_type='application/javascript', body='/* mocked */')
+            elif u.endswith('.css') or 'fonts.googleapis.com' in u or 'google.com/vt' in u or 'firebaseio.com' in u:
+                route.abort()
+            elif 'router.project-osrm.org' in u:
+                coords_out = [[72.6010, 23.1025], [72.6012, 23.1050]]
+                if '/driving/' in u:
+                    raw_pts = u.split('/driving/', 1)[1].split('?', 1)[0].split(';')
+                    parsed_pts = [[float(x.split(',')[0]), float(x.split(',')[1])] for x in raw_pts if ',' in x]
+                    if len(parsed_pts) >= 2:
+                        coords_out = parsed_pts
+                route.fulfill(
+                    status=200,
+                    content_type='application/json',
+                    headers={'Access-Control-Allow-Origin': '*'},
+                    body=json.dumps({'code': 'Ok', 'routes': [{'geometry': {'type': 'LineString', 'coordinates': coords_out}}]}),
+                )
+            else:
+                route.continue_()
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = browser.new_context(viewport={'width': 1280, 'height': 900})
+            ctx.route('**/*', _route_handler)
+            page = ctx.new_page()
+            page.goto(f'{base_url}/login', wait_until='domcontentloaded')
+            page.fill('input[name="username"]', 'persist_adm')
+            page.fill('input[name="password"]', 'PersistAdm@2026!')
+            page.click('button[type="submit"]')
+            page.wait_for_url('**/admin**', wait_until='domcontentloaded', timeout=15000)
+
+            with patch('waste_route_optimizer.get_firebase_token', return_value='mock-fb'), \
+                 patch('requests.get', side_effect=Exception("Use mocked browser OSRM")):
+                page.goto(f'{base_url}/live', wait_until='domcontentloaded')
+                page.wait_for_function(
+                    "() => window._firebaseAuthReady === true && document.querySelector('[data-truck-card-slot=\"33\"] .btn-route-toggle')",
+                    timeout=12000,
+                )
+                page.click('[data-truck-card-slot="33"] .btn-route-toggle')
+                page.wait_for_function(
+                    "() => typeof activeRouteLayers !== 'undefined' && activeRouteLayers['33'] && activeRouteLayers['33'].stopsLine && activeRouteLayers['33'].approachLine",
+                    timeout=12000,
+                )
+
+                def _check_20_state():
+                    return page.evaluate("""() => {
+                        const st = activeRouteLayers['33'];
+                        const markerIds = Object.keys(st.stopMarkers || {}).sort();
+                        const coords = st.stopsRoadCoords || [];
+                        const approach = st.approachRoadCoords || [];
+                        return {
+                            markerIds,
+                            markerCount: markerIds.length,
+                            hasStopsLine: Boolean(st.stopsLine && map.hasLayer(st.stopsLine)),
+                            hasApproachLine: Boolean(st.approachLine && map.hasLayer(st.approachLine)),
+                            approachStartLat: approach.length ? approach[0][0] : null,
+                            approachStartLng: approach.length ? approach[0][1] : null,
+                            hasDone1: coords.some(pt => Math.abs(pt[0] - 23.1010) < 0.0002),
+                            hasDone2: coords.some(pt => Math.abs(pt[0] - 23.1020) < 0.0002),
+                            hasDone6: coords.some(pt => Math.abs(pt[0] - 23.1060) < 0.0002),
+                            hasSkip4: coords.some(pt => Math.abs(pt[0] - 23.1040) < 0.0002),
+                            hasSkip7: coords.some(pt => Math.abs(pt[0] - 23.1070) < 0.0002),
+                            hasPend5: coords.some(pt => Math.abs(pt[0] - 23.1050) < 0.0002),
+                            hasPend20: coords.some(pt => Math.abs(pt[0] - 23.1200) < 0.0002),
+                            stats: truckStats['33'],
+                        };
+                    }""")
+
+                st_init = _check_20_state()
+                assert st_init['markerCount'] == 13
+                assert st_init['markerIds'] == sorted(str(x) for x in expected_remaining_ids)
+                assert st_init['hasStopsLine'] is True
+                assert st_init['hasApproachLine'] is True
+                assert abs(st_init['approachStartLat'] - 23.1025) < 0.001
+                assert st_init['hasDone1'] is False and st_init['hasDone2'] is False and st_init['hasDone6'] is False
+                assert st_init['hasSkip4'] is False and st_init['hasSkip7'] is False
+                assert st_init['hasPend5'] is True and st_init['hasPend20'] is True
+                assert st_init['stats']['comp'] == 5 and st_init['stats']['skip'] == 2 and st_init['stats']['left'] == 13
+
+                # Repeat after Firebase reconnect
+                page.evaluate("() => { window._setFbConnected(false); window._setFbConnected(true); window.renderProgress(); }")
+                st_reconn = _check_20_state()
+                assert st_reconn['markerCount'] == 13 and st_reconn['hasDone1'] is False and st_reconn['hasSkip4'] is False
+
+                # Repeat after full page reload
+                page.reload(wait_until='domcontentloaded')
+                page.wait_for_function(
+                    "() => window._firebaseAuthReady === true && document.querySelector('[data-truck-card-slot=\"33\"] .btn-route-toggle')",
+                    timeout=12000,
+                )
+                page.click('[data-truck-card-slot="33"] .btn-route-toggle')
+                page.wait_for_function(
+                    "() => typeof activeRouteLayers !== 'undefined' && activeRouteLayers['33'] && activeRouteLayers['33'].stopsLine && activeRouteLayers['33'].approachLine",
+                    timeout=12000,
+                )
+                st_reload = _check_20_state()
+                assert st_reload['markerCount'] == 13 and st_reload['hasDone1'] is False and st_reload['hasSkip7'] is False
+
+                # Complete all remaining 13 stops -> remaining route & markers clear cleanly
+                all_rem_patch = {f"{cid}/status": "COMPLETED" for cid in expected_remaining_ids}
+                page.evaluate("(patch) => window._applyFbUpdate('routes/route_33/stops', patch)", all_rem_patch)
+                page.wait_for_function(
+                    "() => truckStats['33'] && truckStats['33'].left === 0 && !activeRouteLayers['33'].stopsLine && !activeRouteLayers['33'].approachLine",
+                    timeout=8000,
+                )
+                page.evaluate("() => window.cleanupLiveTracking()")
+            ctx.close()
+            browser.close()
+    finally:
+        server.shutdown()
+        with app.app_context():
+            Customer.query.filter_by(truck_id=33).delete(synchronize_session=False)
+            DriverLiveState.query.filter_by(truck_id=33).delete(synchronize_session=False)
+            Metadata.query.filter(Metadata.key.like('route_geo_33_%')).delete(synchronize_session=False)
+            db.session.commit()

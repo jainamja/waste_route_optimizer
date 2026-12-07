@@ -4163,10 +4163,8 @@
                     }
                 }
 
-                // A. Remaining Route Geometry (ONLY pending stops -> depot; never completed/skipped destinations)
-                const orderedRemainingStops = forwardPending.length > 0
-                    ? forwardPending.concat(pendingStops.filter(s => !forwardPending.includes(s)))
-                    : pendingStops;
+                // A. Remaining Route Geometry (ONLY pending stops in original assigned sequence -> depot)
+                const orderedRemainingStops = pendingStops;
                 const remainingWaypoints = orderedRemainingStops.map(s => [parseFloat(s.lat), parseFloat(s.lng)]);
                 if (orderedRemainingStops.length > 0 && depotStop && depotStop.lat !== undefined && depotStop.lng !== undefined && !isNaN(parseFloat(depotStop.lat)) && !isNaN(parseFloat(depotStop.lng))) {
                     remainingWaypoints.push([parseFloat(depotStop.lat), parseFloat(depotStop.lng)]);
