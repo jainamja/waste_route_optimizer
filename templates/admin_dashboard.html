@@ -1777,7 +1777,17 @@
             if(!confirm("Deploy this saved template as an Unassigned Route on the Route Dashboard (no driver/truck assigned yet)?")) return;
             try {
                 let res = await fetch('/api/deploy_template/' + id + '?mode=deploy', { method: 'POST' });
-                if (!res.ok) { let text = await res.text(); throw new Error(text); }
+                if (!res.ok) {
+                    let errMsg = '';
+                    try {
+                        let errData = await res.json();
+                        errMsg = errData.error || JSON.stringify(errData);
+                    } catch (_) {
+                        errMsg = await res.text();
+                    }
+                    alert("Cannot deploy route: " + errMsg);
+                    return;
+                }
                 let data = await res.json();
                 if(data.success) {
                     window.location.href = '/routes';

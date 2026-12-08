@@ -471,6 +471,18 @@ class SavedTemplate(db.Model):
     customers_json = db.Column(db.Text)
     is_assigned_instance = db.Column(db.Boolean, default=False, index=True)
 
+
+class RouteDeployment(db.Model):
+    __tablename__ = 'route_deployments'
+    id = db.Column(db.Integer, primary_key=True)
+    template_id = db.Column(db.Integer, nullable=False, index=True)
+    template_name = db.Column(db.String(200), nullable=False)
+    status = db.Column(db.String(20), nullable=False, default='ACTIVE', index=True)
+    route_keys_json = db.Column(db.Text, nullable=True)
+    deployed_at = db.Column(db.DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc), nullable=False)
+    deactivated_at = db.Column(db.DateTime, nullable=True)
+    deployed_by = db.Column(db.String(100), nullable=True)
+
 class MasterCustomer(db.Model):
     __tablename__ = 'master_customers'
     id = db.Column(db.Integer, primary_key=True)
@@ -1233,6 +1245,8 @@ with app.app_context():
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_customers_deployed_route_key ON customers (deployed_route_key);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_customers_status ON customers (status);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_saved_templates_assigned ON saved_templates (is_assigned_instance);"))
+        db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_route_deployments_status ON route_deployments (status);"))
+        db.session.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_route_deployments_single_active ON route_deployments (status) WHERE status = 'ACTIVE';"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_assignment_outbox_driver_id ON assignment_outbox (driver_id);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_assignment_outbox_status ON assignment_outbox (status);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_truck_telemetry_truck_capture ON truck_telemetry_history (truck_id, capture_time);"))
@@ -7151,6 +7165,7 @@ def get_data():
                 'message': f"{len(grp)} stops share identical geocoded coordinates ({pt[0]}, {pt[1]}): {', '.join(names)}..."
             })
 
+    active_dep = RouteDeployment.query.filter_by(status='ACTIVE').order_by(RouteDeployment.id.desc()).first()
     return jsonify({
         'customers': customers,
         'identical_coord_warnings': identical_coord_warnings,
@@ -7168,6 +7183,13 @@ def get_data():
         'is_from_template': metadata.get('is_from_template') == 'true',
         'current_template_id': metadata.get('current_template_id'),
         'current_template_name': metadata.get('current_template_name'),
+        'active_deployment': {
+            'id': active_dep.id,
+            'template_id': active_dep.template_id,
+            'template_name': active_dep.template_name,
+            'status': active_dep.status,
+            'deployed_at': active_dep.deployed_at.isoformat() if active_dep.deployed_at else None,
+        } if active_dep else None,
         'outlier_warnings': json.loads(metadata.get('outlier_warnings', '[]'))
     })
 
@@ -10113,223 +10135,248 @@ def delete_template(t_id):
 @any_permission_required('templates.deploy', 'routes.deploy')
 def deploy_template(t_id):
     mode = request.args.get('mode', 'deploy')
-    t = db.session.get(SavedTemplate, t_id)
-    if not t:
-        return jsonify({'error': 'Template not found'}), 404
+    caller = get_authenticated_identity()
+    deployed_by = (getattr(caller, 'username', None) or getattr(caller, 'name', None) or 'admin') if caller else 'admin'
 
-    import json
-    meta_dict = json.loads(t.metadata_json or '{}')
-    cust_list = json.loads(t.customers_json or '[]')
+    with assignment_sync_lock:
+        t = db.session.get(SavedTemplate, t_id)
+        if not t:
+            return jsonify({'error': 'Template not found'}), 404
 
-    # Protect trucks that are currently assigned to active drivers
-    protected_trucks = get_active_assigned_trucks()
-    PROTECTED_METADATA_KEYS = {
-        'pending_rtdb_sync', 'initial_templates_seeded',
-        'migration_in_progress', 'unassigned_routes'
-    }
+        import json
+        meta_dict = json.loads(t.metadata_json or '{}')
+        cust_list = json.loads(t.customers_json or '[]')
 
-    existing_ua_meta = []
-    if mode == 'deploy':
-        ua_row = Metadata.query.filter_by(key='unassigned_routes').first()
-        if ua_row and ua_row.value:
-            try:
-                existing_ua_meta = json.loads(ua_row.value)
-            except Exception:
-                existing_ua_meta = []
-        # Clean only same-template previously deployed unassigned stops or stale unprotected truck stops;
-        # keep other deployed unassigned routes and all protected active drivers intact.
-        Customer.query.filter(
-            Customer.truck_id.is_(None),
-            db.or_(
-                Customer.deployed_route_key.is_(None),
-                Customer.deployed_route_key.like(f"unassigned_{t.id}_%")
-            )
-        ).delete(synchronize_session=False)
-        if protected_trucks:
-            Customer.query.filter(
-                Customer.truck_id.isnot(None),
-                ~Customer.truck_id.in_(list(protected_trucks))
-            ).delete(synchronize_session=False)
+        # Protect trucks that are currently assigned to active drivers
+        protected_trucks = get_active_assigned_trucks()
+        PROTECTED_METADATA_KEYS = {
+            'pending_rtdb_sync', 'initial_templates_seeded',
+            'migration_in_progress', 'unassigned_routes'
+        }
+
+        if mode == 'deploy':
+            # Block replacement if any driver is currently completing an active route
+            if protected_trucks:
+                active_drivers = User.query.filter(
+                    User.role == 'DRIVER',
+                    User.truck_id.in_(list(protected_trucks)),
+                    User.assigned_template_id.isnot(None)
+                ).all()
+                driver_names = ", ".join(
+                    f"{d.name or d.username} (Truck {d.truck_id})" for d in active_drivers
+                ) or ", ".join(f"Truck {tid}" for tid in sorted(protected_trucks))
+                return jsonify({
+                    'success': False,
+                    'error': f"Cannot deploy a new route while driver(s) are actively completing a route: {driver_names}. Please complete or release the active route first.",
+                    'active_trucks': sorted(list(protected_trucks))
+                }), 409
+
+            # Deactivate all prior active deployments without deleting historical records
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            prior_active = RouteDeployment.query.filter_by(status='ACTIVE').all()
+            for dep in prior_active:
+                dep.status = 'DEACTIVATED'
+                dep.deactivated_at = now_utc
+
+            # Detach finished driver template pointers so get_assigned_routes does not self-heal old completed stops,
+            # while keeping SavedTemplate (is_assigned_instance=True) route reports and history intact.
+            User.query.filter(
+                User.role == 'DRIVER',
+                User.assigned_template_id.isnot(None)
+            ).update({User.assigned_template_id: None}, synchronize_session=False)
+
+            # Single-active-deployment rule: clear all prior active/unassigned/finished workspace stops atomically
+            Customer.query.delete(synchronize_session=False)
         else:
-            Customer.query.filter(Customer.truck_id.isnot(None)).delete(synchronize_session=False)
-        existing_ua_meta = [u for u in existing_ua_meta if str(u.get('template_id')) != str(t.id)]
-    else:
-        # Edit mode clears unassigned workspace draft stops and any unprotected stops
-        if protected_trucks:
-            Customer.query.filter(
-                db.or_(Customer.truck_id.is_(None), ~Customer.truck_id.in_(list(protected_trucks)))
-            ).delete(synchronize_session=False)
-        else:
-            Customer.query.delete()
-
-    Metadata.query.filter(Metadata.key.notin_(PROTECTED_METADATA_KEYS)).delete(synchronize_session=False)
-    db.session.flush()
-
-    # Preserve distinct sub-route slots in template as unassigned route groups WITHOUT assigning any truck_id
-    orig_slots = []
-    for c in cust_list:
-        slot = c.get('truck_id') if c.get('truck_id') is not None else 1
-        try:
-            slot_int = int(slot)
-        except Exception:
-            slot_int = 1
-        if slot_int not in orig_slots:
-            orig_slots.append(slot_int)
-    if not orig_slots:
-        orig_slots = [1]
-
-    # Do NOT allocate or auto-assign any truck_id; stops stay unassigned (truck_id = NULL) until explicit driver assignment
-    workspace_trucks = []
-
-    for k, v in meta_dict.items():
-        if k not in ['is_from_template', 'current_template_id', 'current_template_name', 'workspace_truck_ids', 'unassigned_routes'] and k not in PROTECTED_METADATA_KEYS:
-            row = Metadata.query.filter_by(key=k).first()
-            if row:
-                row.value = v
+            # Edit mode clears unassigned workspace draft stops and any unprotected stops
+            if protected_trucks:
+                Customer.query.filter(
+                    db.or_(Customer.truck_id.is_(None), ~Customer.truck_id.in_(list(protected_trucks)))
+                ).delete(synchronize_session=False)
             else:
-                db.session.add(Metadata(key=k, value=v))
+                Customer.query.delete(synchronize_session=False)
 
-    tmpl_starts = ['23.0225, 72.5714']
-    tmpl_ends = ['23.0225, 72.5714']
-    try:
-        if meta_dict.get('start_coords'):
-            tmpl_starts = json.loads(meta_dict['start_coords']) or tmpl_starts
-        elif meta_dict.get('start_coord'):
-            tmpl_starts = [meta_dict['start_coord']]
-    except Exception:
-        pass
-    try:
-        if meta_dict.get('end_coords'):
-            tmpl_ends = json.loads(meta_dict['end_coords']) or tmpl_ends
-        elif meta_dict.get('end_coord'):
-            tmpl_ends = [meta_dict['end_coord']]
-    except Exception:
-        pass
+        Metadata.query.filter(Metadata.key.notin_(PROTECTED_METADATA_KEYS)).delete(synchronize_session=False)
+        db.session.flush()
 
-    is_template_val = 'true' if mode == 'deploy' else 'false'
-    for k_exp, v_exp in [
-        ('is_from_template', is_template_val),
-        ('current_template_id', str(t.id)),
-        ('current_template_name', str(t.name)),
-        ('workspace_truck_ids', json.dumps(workspace_trucks))
-    ]:
-        row = Metadata.query.filter_by(key=k_exp).first()
-        if row:
-            row.value = v_exp
-        else:
-            db.session.add(Metadata(key=k_exp, value=v_exp))
+        # Preserve distinct sub-route slots in template as unassigned route groups WITHOUT assigning any truck_id
+        orig_slots = []
+        for c in cust_list:
+            slot = c.get('truck_id') if c.get('truck_id') is not None else 1
+            try:
+                slot_int = int(slot)
+            except Exception:
+                slot_int = 1
+            if slot_int not in orig_slots:
+                orig_slots.append(slot_int)
+        if not orig_slots:
+            orig_slots = [1]
 
-    new_ua_entries = []
-    route_keys = []
-    for s_idx, slot in enumerate(orig_slots):
-        r_key = f"unassigned_{t.id}_{slot}"
-        route_keys.append(r_key)
-        s_c = tmpl_starts[min(s_idx, len(tmpl_starts) - 1)]
-        e_c = tmpl_ends[min(s_idx, len(tmpl_ends) - 1)]
-        suffix = f" (Section {s_idx + 1})" if len(orig_slots) > 1 else ""
-        new_ua_entries.append({
-            'route_key': r_key,
-            'template_id': t.id,
-            'template_name': f"{t.name}{suffix}",
-            'start_coord': s_c,
-            'end_coord': e_c,
-            'distance_m': 0,
-            'duration_s': 0
-        })
+        # Do NOT allocate or auto-assign any truck_id; stops stay unassigned (truck_id = NULL) until explicit driver assignment
+        workspace_trucks = []
 
-    combined_ua = (existing_ua_meta + new_ua_entries) if mode == 'deploy' else new_ua_entries
-    ua_row = Metadata.query.filter_by(key='unassigned_routes').first()
-    if ua_row:
-        ua_row.value = json.dumps(combined_ua)
-    else:
-        db.session.add(Metadata(key='unassigned_routes', value=json.dumps(combined_ua)))
+        for k, v in meta_dict.items():
+            if k not in ['is_from_template', 'current_template_id', 'current_template_name', 'workspace_truck_ids', 'unassigned_routes'] and k not in PROTECTED_METADATA_KEYS:
+                row = Metadata.query.filter_by(key=k).first()
+                if row:
+                    row.value = v
+                else:
+                    db.session.add(Metadata(key=k, value=v))
 
-    existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
-    max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
-    if max_id < 0:
-        max_id = 0
-    max_id_tracker = [max_id]
-
-    for idx, c in enumerate(cust_list):
-        orig_slot = c.get('truck_id') if c.get('truck_id') is not None else 1
+        tmpl_starts = ['23.0225, 72.5714']
+        tmpl_ends = ['23.0225, 72.5714']
         try:
-            orig_slot_int = int(orig_slot)
+            if meta_dict.get('start_coords'):
+                tmpl_starts = json.loads(meta_dict['start_coords']) or tmpl_starts
+            elif meta_dict.get('start_coord'):
+                tmpl_starts = [meta_dict['start_coord']]
         except Exception:
-            orig_slot_int = 1
-        r_key = f"unassigned_{t.id}_{orig_slot_int}"
-        raw_id = int(c['id'])
-        is_depot = (raw_id <= -1000 or c.get('name') == 'End Location / Depot')
-        if not is_depot and raw_id > 0 and raw_id not in existing_ids:
-            cid = raw_id
-            existing_ids.add(cid)
-        elif is_depot:
-            cand = -(1000 + int(t.id) * 10 + orig_slot_int)
-            while cand in existing_ids:
-                cand -= 1
-            cid = cand
-            existing_ids.add(cid)
-        else:
-            max_id_tracker[0] += 1
-            cid = max_id_tracker[0]
-            existing_ids.add(cid)
-
-        stop_seq = c.get('stop_number')
-        if stop_seq is None:
-            stop_seq = idx + 1
-
-        new_cust = Customer(
-            id=cid, name=c['name'], phone=c.get('phone'), address=c.get('address'),
-            location_url=c.get('location_url'), lat=c.get('lat'), lng=c.get('lng'),
-            status='PENDING', truck_id=None, deployed_route_key=r_key, stop_number=stop_seq,
-            confirmation=c.get('confirmation', 'NOT_CONFIRMED'),
-            deliver_bag=bool(c.get('deliver_bag', False)),
-            customer_status=c.get('customer_status', 'ACTIVE'),
-            geocode_quality=c.get('geocode_quality', 'UNKNOWN'),
-            coord_source=c.get('coord_source', 'UNKNOWN'),
-            is_manually_corrected=c.get('is_manually_corrected', False),
-            master_customer_id=c.get('master_customer_id') or (raw_id if 0 < raw_id < 1000000 else None)
-        )
-        db.session.add(new_cust)
-
-    try:
-        db.session.commit()
-    except Exception as e:
-        db.session.rollback()
-        import traceback
-        traceback.print_exc()
-        return jsonify({'error': f'Database error during deploy: {str(e)}'}), 500
-
-    # Clean only stale unprotected routes in Firebase; NEVER publish unassigned routes or fake trucks to Firebase RTDB
-    if mode == 'deploy':
+            pass
         try:
-            import requests
-            firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
-            id_token = get_firebase_token()
-            if id_token:
-                routes_res = requests.get(f"{firebase_url}/routes.json?{get_firebase_auth_param(id_token)}", timeout=4)
-                if routes_res.status_code == 200 and routes_res.json():
-                    routes_data = routes_res.json()
-                    routes_items = routes_data.items() if isinstance(routes_data, dict) else enumerate(routes_data) if isinstance(routes_data, list) else []
-                    for rid, val in routes_items:
-                        if val is not None:
-                            try:
-                                tid_num = int(str(rid).replace('route_', ''))
-                                if tid_num in protected_trucks:
-                                    continue
-                            except Exception:
-                                pass
-                            requests.delete(f"{firebase_url}/routes/{rid}.json?{get_firebase_auth_param(id_token)}", timeout=4)
-        except Exception as e:
-            print("Deploy Firebase cleanup note:", e)
+            if meta_dict.get('end_coords'):
+                tmpl_ends = json.loads(meta_dict['end_coords']) or tmpl_ends
+            elif meta_dict.get('end_coord'):
+                tmpl_ends = [meta_dict['end_coord']]
+        except Exception:
+            pass
 
-    recompute_route_metrics()
-    return jsonify({
-        'success': True,
-        'unassigned': True,
-        'template_id': t.id,
-        'template_name': t.name,
-        'route_keys': route_keys
-    })
+        is_template_val = 'true' if mode == 'deploy' else 'false'
+        for k_exp, v_exp in [
+            ('is_from_template', is_template_val),
+            ('current_template_id', str(t.id)),
+            ('current_template_name', str(t.name)),
+            ('workspace_truck_ids', json.dumps(workspace_trucks))
+        ]:
+            row = Metadata.query.filter_by(key=k_exp).first()
+            if row:
+                row.value = v_exp
+            else:
+                db.session.add(Metadata(key=k_exp, value=v_exp))
+
+        new_ua_entries = []
+        route_keys = []
+        for s_idx, slot in enumerate(orig_slots):
+            r_key = f"unassigned_{t.id}_{slot}"
+            route_keys.append(r_key)
+            s_c = tmpl_starts[min(s_idx, len(tmpl_starts) - 1)]
+            e_c = tmpl_ends[min(s_idx, len(tmpl_ends) - 1)]
+            suffix = f" (Section {s_idx + 1})" if len(orig_slots) > 1 else ""
+            new_ua_entries.append({
+                'route_key': r_key,
+                'template_id': t.id,
+                'template_name': f"{t.name}{suffix}",
+                'start_coord': s_c,
+                'end_coord': e_c,
+                'distance_m': 0,
+                'duration_s': 0
+            })
+
+        # Single-active-deployment: never append previous template's unassigned routes
+        combined_ua = new_ua_entries
+        ua_row = Metadata.query.filter_by(key='unassigned_routes').first()
+        if ua_row:
+            ua_row.value = json.dumps(combined_ua)
+        else:
+            db.session.add(Metadata(key='unassigned_routes', value=json.dumps(combined_ua)))
+
+        existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
+        max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
+        if max_id < 0:
+            max_id = 0
+        max_id_tracker = [max_id]
+
+        for idx, c in enumerate(cust_list):
+            orig_slot = c.get('truck_id') if c.get('truck_id') is not None else 1
+            try:
+                orig_slot_int = int(orig_slot)
+            except Exception:
+                orig_slot_int = 1
+            r_key = f"unassigned_{t.id}_{orig_slot_int}"
+            raw_id = int(c['id'])
+            is_depot = (raw_id <= -1000 or c.get('name') == 'End Location / Depot')
+            if not is_depot and raw_id > 0 and raw_id not in existing_ids:
+                cid = raw_id
+                existing_ids.add(cid)
+            elif is_depot:
+                cand = -(1000 + int(t.id) * 10 + orig_slot_int)
+                while cand in existing_ids:
+                    cand -= 1
+                cid = cand
+                existing_ids.add(cid)
+            else:
+                max_id_tracker[0] += 1
+                cid = max_id_tracker[0]
+                existing_ids.add(cid)
+
+            stop_seq = c.get('stop_number')
+            if stop_seq is None:
+                stop_seq = idx + 1
+
+            new_cust = Customer(
+                id=cid, name=c['name'], phone=c.get('phone'), address=c.get('address'),
+                location_url=c.get('location_url'), lat=c.get('lat'), lng=c.get('lng'),
+                status='PENDING', truck_id=None, deployed_route_key=r_key, stop_number=stop_seq,
+                confirmation=c.get('confirmation', 'NOT_CONFIRMED'),
+                deliver_bag=bool(c.get('deliver_bag', False)),
+                customer_status=c.get('customer_status', 'ACTIVE'),
+                geocode_quality=c.get('geocode_quality', 'UNKNOWN'),
+                coord_source=c.get('coord_source', 'UNKNOWN'),
+                is_manually_corrected=c.get('is_manually_corrected', False),
+                master_customer_id=c.get('master_customer_id') or (raw_id if 0 < raw_id < 1000000 else None)
+            )
+            db.session.add(new_cust)
+
+        new_deployment = None
+        if mode == 'deploy':
+            new_deployment = RouteDeployment(
+                template_id=t.id,
+                template_name=t.name,
+                status='ACTIVE',
+                route_keys_json=json.dumps(route_keys),
+                deployed_by=deployed_by
+            )
+            db.session.add(new_deployment)
+
+        try:
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            import traceback
+            traceback.print_exc()
+            return jsonify({'error': f'Database error during deploy: {str(e)}'}), 500
+
+        # Clean only stale unprotected routes in Firebase; NEVER publish unassigned routes or fake trucks to Firebase RTDB
+        if mode == 'deploy':
+            try:
+                import requests
+                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                id_token = get_firebase_token()
+                if id_token:
+                    routes_res = requests.get(f"{firebase_url}/routes.json?{get_firebase_auth_param(id_token)}", timeout=4)
+                    if routes_res.status_code == 200 and routes_res.json():
+                        routes_data = routes_res.json()
+                        routes_items = routes_data.items() if isinstance(routes_data, dict) else enumerate(routes_data) if isinstance(routes_data, list) else []
+                        for rid, val in routes_items:
+                            if val is not None:
+                                try:
+                                    tid_num = int(str(rid).replace('route_', ''))
+                                    if tid_num in protected_trucks:
+                                        continue
+                                except Exception:
+                                    pass
+                                requests.delete(f"{firebase_url}/routes/{rid}.json?{get_firebase_auth_param(id_token)}", timeout=4)
+            except Exception as e:
+                print("Deploy Firebase cleanup note:", e)
+
+        recompute_route_metrics()
+        return jsonify({
+            'success': True,
+            'unassigned': True,
+            'template_id': t.id,
+            'template_name': t.name,
+            'deployment_id': new_deployment.id if new_deployment else None,
+            'route_keys': route_keys
+        })
 
 # ============================================================================
 # MASTER CUSTOMER LIST & DIRECT SAVED TEMPLATE INTEGRATION ENDPOINTS

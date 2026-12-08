@@ -268,27 +268,29 @@ def test_part2_and_part3_deploy_unassigned_then_explicit_driver_assignment(isola
         assert [c['name'] for c in add_res.get_json()['customers']] == ['Client One', 'Client Two Mid', 'Client Three']
 
     with patch('waste_route_optimizer.get_firebase_token', return_value=None):
-        # 1. Deploy BOTH templates without assigning drivers
-        d1 = isolated_client.post(f'/api/deploy_template/{t1_id}?mode=deploy')
-        assert d1.status_code == 200
-        assert d1.get_json()['unassigned'] is True
-        rk1 = d1.get_json()['route_keys'][0]
-
+        # 1. Deploy t2 first, then t1 -> single-active-deployment replaces t2 with t1
         d2 = isolated_client.post(f'/api/deploy_template/{t2_id}?mode=deploy')
         assert d2.status_code == 200
         assert d2.get_json()['unassigned'] is True
         rk2 = d2.get_json()['route_keys'][0]
 
-        # 2. Verify SQL stops have truck_id=None and exact stop sequence preserved
+        d1 = isolated_client.post(f'/api/deploy_template/{t1_id}?mode=deploy')
+        assert d1.status_code == 200
+        assert d1.get_json()['unassigned'] is True
+        rk1 = d1.get_json()['route_keys'][0]
+
+        # 2. Verify SQL stops have truck_id=None and exact stop sequence preserved (only t1 active)
         with app.app_context():
             stops_t1 = Customer.query.filter_by(deployed_route_key=rk1).order_by(Customer.stop_number.asc()).all()
             assert [s.name for s in stops_t1] == ['Client One', 'Client Two Mid', 'Client Three']
             assert all(s.truck_id is None for s in stops_t1)
+            assert Customer.query.filter_by(deployed_route_key=rk2).count() == 0
 
-        # 3. Verify /api/data reflects BOTH as UNASSIGNED with ZERO fake Truck IDs
+        # 3. Verify /api/data reflects ONLY t1 as UNASSIGNED with ZERO fake Truck IDs
         data_res = isolated_client.get('/api/data').get_json()
         assert data_res['assigned_count'] == 0
-        assert data_res['unassigned_count'] == 2
+        assert data_res['unassigned_count'] == 1
+        assert data_res['route_groups'][0]['route_key'] == rk1
         assert all(g['is_assigned'] is False and g['truck_id'] is None and g['status'] == 'UNASSIGNED' for g in data_res['route_groups'])
 
         # 4. Driver Bharat (truck_id=3) receives telemetry -> cannot leak to unassigned deployed stops
@@ -322,16 +324,13 @@ def test_part2_and_part3_deploy_unassigned_then_explicit_driver_assignment(isola
             assert assign_json['driver_id'] == bharat_id
             mock_grant.assert_any_call(bharat_id, 3)
 
-        # 6. Only rk1 received Truck 3 + sequence preserved; rk2 remains Unassigned
+        # 6. Only rk1 received Truck 3 + sequence preserved; 0 unassigned remaining
         data_after = isolated_client.get('/api/data').get_json()
         assert data_after['assigned_count'] == 1
-        assert data_after['unassigned_count'] == 1
+        assert data_after['unassigned_count'] == 0
         assigned_grp = next(g for g in data_after['route_groups'] if g['is_assigned'])
         assert assigned_grp['truck_id'] == 3
         assert assigned_grp['driver_name'] == 'Bharat Parmar'
-        unassigned_grp = next(g for g in data_after['route_groups'] if not g['is_assigned'])
-        assert unassigned_grp['route_key'] == rk2
-        assert unassigned_grp['truck_id'] is None
 
         with app.app_context():
             t3_stops = Customer.query.filter_by(truck_id=3).order_by(Customer.stop_number.asc()).all()
