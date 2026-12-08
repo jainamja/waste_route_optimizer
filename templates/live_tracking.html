@@ -244,46 +244,6 @@
         .truck-diag-summary:hover { color: var(--text-main); }
         .truck-diag-panel { margin-top: 4px; padding: 6px 8px; background: #f8fafc; border-radius: 6px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 8px; font-size: 11px; color: var(--text-main); }
         .truck-diag-err { grid-column: 1 / -1; color: #b91c1c; font-weight: 600; word-break: break-word; }
-
-        .map-layers-legend {
-            background: rgba(255, 255, 255, 0.94);
-            backdrop-filter: blur(8px);
-            border: 1px solid #cbd5e1;
-            border-radius: 12px;
-            padding: 8px 12px;
-            box-shadow: 0 4px 16px rgba(15, 23, 42, 0.14);
-            font-family: 'Inter', sans-serif;
-            font-size: 11px;
-            color: #0f172a;
-            max-width: min(310px, calc(100vw - 32px));
-            line-height: 1.35;
-        }
-        .map-layers-legend-row {
-            display: flex;
-            align-items: center;
-            gap: 7px;
-            margin-top: 4px;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
-        .map-layers-notice {
-            margin-top: 6px;
-            padding: 4px 7px;
-            border-radius: 6px;
-            background: #f8fafc;
-            border: 1px solid #e2e8f0;
-            color: #475569;
-            font-weight: 600;
-            font-size: 10.5px;
-        }
-        @media (max-width: 768px), (orientation: landscape) and (max-height: 540px) {
-            .map-layers-legend {
-                padding: 6px 9px;
-                font-size: 10px;
-                max-width: min(230px, calc(100vw - 24px));
-            }
-        }
         
         .t-stats { font-size: 13px; font-weight: 600; margin-top: 10px; }
         .t-stats-muted { font-size: 12px; color: var(--text-muted); margin-top: 2px; font-weight:500; }
@@ -729,28 +689,6 @@
             window._userInteractedWithMap = true;
             window.hasFitBounds = true;
         });
-        const MapLayersLegendControl = L.Control.extend({
-            options: { position: 'bottomleft' },
-            onAdd: function() {
-                const div = L.DomUtil.create('div', 'map-layers-legend');
-                div.id = 'map-layers-legend';
-                L.DomEvent.disableClickPropagation(div);
-                div.innerHTML = `
-                    <div style="font-weight:800; font-size:10.5px; letter-spacing:0.4px; text-transform:uppercase; color:#475569;">Map Layers</div>
-                    <div class="map-layers-legend-row">
-                        <span style="width:10px; height:10px; border-radius:50%; background:#10b981; border:1.5px solid #fff; box-shadow:0 0 0 1px #10b981; flex-shrink:0;"></span>
-                        <span><b>Live Truck</b>: <span id="legend-live-count">0 active</span></span>
-                    </div>
-                    <div class="map-layers-legend-row">
-                        <span style="width:14px; height:3px; border-radius:2px; background:#2563eb; flex-shrink:0;"></span>
-                        <span><b>Planned Route &amp; Stops</b>: <span id="legend-route-count">0 shown</span></span>
-                    </div>
-                    <div id="legend-live-notice" class="map-layers-notice" style="display:none;"></div>
-                `;
-                return div;
-            }
-        });
-        new MapLayersLegendControl().addTo(map);
         window.toggleProgressPanel = function(panelEl) {
             if (!panelEl) return;
             panelEl.classList.toggle('collapsed');
@@ -1667,33 +1605,6 @@
         scheduleNextRouteSync();
         setTimeout(syncRoutesHttp, 150);
 
-        function updateMapLayersLegend(liveCount, routeCount, onlineNoGpsCount, staleCount) {
-            const liveEl = document.getElementById('legend-live-count');
-            const routeEl = document.getElementById('legend-route-count');
-            const noticeEl = document.getElementById('legend-live-notice');
-            if (liveEl) {
-                liveEl.textContent = liveCount > 0 ? `${liveCount} active` : 'None (0 active)';
-                liveEl.style.color = liveCount > 0 ? '#059669' : '#64748b';
-                liveEl.style.fontWeight = '700';
-            }
-            if (routeEl) {
-                routeEl.textContent = routeCount > 0 ? `${routeCount} shown` : 'Hidden';
-            }
-            if (noticeEl) {
-                if (liveCount === 0 && (routeCount > 0 || onlineNoGpsCount > 0 || staleCount > 0)) {
-                    let msg = onlineNoGpsCount > 0
-                        ? 'Driver online without fresh GPS — awaiting valid coordinates.'
-                        : (staleCount > 0
-                            ? 'Last GPS is stale — awaiting fresh live truck coordinates.'
-                            : 'No active live GPS — planned route & stop markers only.');
-                    noticeEl.textContent = msg;
-                    noticeEl.style.display = 'block';
-                } else {
-                    noticeEl.style.display = 'none';
-                }
-            }
-        }
-
         function updateGlobalLiveIndicator() {
             const dot = document.getElementById('global-pulse-dot');
             const txt = document.getElementById('global-status-text');
@@ -1751,13 +1662,6 @@
                 txt.textContent = totalAssignedTrucks > 0 ? 'FLEET OFFLINE' : 'STANDBY';
                 txt.style.color = 'var(--text-muted, #64748b)';
             }
-
-            updateMapLayersLegend(
-                liveGpsCount,
-                visibleRouteTrucks ? visibleRouteTrucks.size : 0,
-                Math.max(0, activeOnlineCount - liveGpsCount),
-                staleCount
-            );
         }
 
         function attachRoutesListener() {

@@ -1080,9 +1080,11 @@ def test_e2e_driver_and_admin_route_persistence_and_75_stop_perf(route_persist_e
                         divIconCreates: window._leafletMetrics.divIconCreates,
                         setIconCalls: window._leafletMetrics.setIconCalls,
                         stats: truckStats['31'],
-                        stopMarkerCount: Object.keys(st.stopMarkers || {}).length
+                        stopMarkerCount: Object.keys(st.stopMarkers || {}).length,
+                        hasNoLegend: document.getElementById('map-layers-legend') === null
                     };
                 }""")
+                assert admin_after_first['hasNoLegend'] is True
                 assert admin_after_first['hasRouteVisible'] is True
                 assert admin_after_first['pin1Removed'] is True
                 assert admin_after_first['samePin2MarkerReused'] is True

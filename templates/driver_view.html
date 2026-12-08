@@ -914,7 +914,7 @@
             let btnIcon = document.querySelector('button[title="Refresh"] i');
             if (btnIcon) btnIcon.classList.add('fa-spin');
             try {
-                let token = window.currentDriverId;
+                let token = (window.currentDriverToken || localStorage.getItem('driver_token') || '').toString();
                 if (!token) {
                     window.location.reload();
                     return;
@@ -957,7 +957,11 @@
 
                 stops = allStops.filter(s => !isStopSkippedByCancel(s));
                 if (stops.length === 0) {
-                    showNoRouteAssigned();
+                    if (window.hasAssignedRoute === false) {
+                        showNoRouteAssigned();
+                    } else {
+                        loadDriverRouteFromBackendFallback();
+                    }
                     return;
                 }
 
@@ -1026,7 +1030,11 @@
                 }
                 render();
             } else {
-                showNoRouteAssigned();
+                if (window.hasAssignedRoute === false) {
+                    showNoRouteAssigned();
+                } else {
+                    loadDriverRouteFromBackendFallback();
+                }
             }
         }
 
@@ -1751,6 +1759,38 @@
         }
 
         window.submitStopStatusUpdate = function(updates, primaryStopId, status, onFinished) {
+            // 0. Optimistic local status update (mutates only status; never clears routeLine or stops)
+            try {
+                let localChanged = false;
+                (stops || []).forEach(s => {
+                    if (s.subStops) {
+                        s.subStops.forEach(ss => {
+                            const nextSt = updates && updates[ss.id + "/status"];
+                            if (nextSt && ss.status !== nextSt) { ss.status = nextSt; localChanged = true; }
+                        });
+                        if (s.subStops.every(ss => ss.status !== 'PENDING' || isStopSkippedByCancel(ss))) {
+                            s.status = status;
+                        }
+                    } else {
+                        const nextSt = updates && updates[s.id + "/status"];
+                        if (nextSt && s.status !== nextSt) { s.status = nextSt; localChanged = true; }
+                    }
+                });
+                if (localChanged) {
+                    let nextIdx = stops.length;
+                    for (let i = 0; i < stops.length; i++) {
+                        let isAct = stops[i].subStops
+                            ? stops[i].subStops.some(ss => ss.status === 'PENDING' && !isStopSkippedByCancel(ss))
+                            : (stops[i].status === 'PENDING' && !isStopSkippedByCancel(stops[i]));
+                        if (isAct) { nextIdx = i; break; }
+                    }
+                    currentIndex = nextIdx;
+                    render();
+                }
+            } catch(optErr) {
+                console.warn("[STOP UPDATE] Optimistic UI update warning:", optErr);
+            }
+
             // 1. Force Firebase WebSocket to awaken if dormant
             try {
                 if (typeof firebase !== 'undefined' && firebase.database) {
@@ -1761,7 +1801,9 @@
             const now = Date.now();
 
             // 2. Primary Path: Firebase WebSocket partial field update
+            let fbOk = false;
             db.ref(`routes/route_${truckId}/stops`).update(updates).then(() => {
+                fbOk = true;
                 if (onFinished) onFinished(true);
             }).catch(err => {
                 console.warn("[FB SYNC] WebSocket update error/delayed:", err);
@@ -1795,6 +1837,10 @@
                         status: status,
                         updates: updates
                     })
+                }).then(r => {
+                    if (r && r.ok && !fbOk) {
+                        loadDriverRouteFromBackendFallback();
+                    }
                 }).catch(err => {
                     console.warn("[REST SYNC] Mark stop status fallback failed:", err);
                 });
@@ -1805,12 +1851,20 @@
             console.log("[MARK STOP] Tapped:", status, "| Current Index:", currentIndex);
             if (currentIndex < stops.length) {
                 const stop = stops[currentIndex];
+                const stopLockKey = String(stop.id);
+                if (window._markStopInFlightKey === stopLockKey && (Date.now() - (window._markStopInFlightAt || 0)) < 1200) {
+                    console.log("[MARK STOP] Ignoring duplicate tap while same stop update settles:", stopLockKey);
+                    return;
+                }
                 
                 if (status === 'SKIPPED' && stop.subStops && stop.subStops.length > 1) {
                     // Open Group Skip Modal
                     openGroupSkipModal(stop);
                     return;
                 }
+
+                window._markStopInFlightKey = stopLockKey;
+                window._markStopInFlightAt = Date.now();
                 
                 let updates = {};
                 if (stop.subStops) {

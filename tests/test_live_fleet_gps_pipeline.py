@@ -449,10 +449,10 @@ def test_12_live_tracking_template_status_and_marker_contracts():
     assert 'btn-trail-toggle' not in html
     assert '/api/truck_telemetry' not in html
     assert 'id="stat-denom"' in html
-    assert 'map-layers-legend' in html
-    legend_html = html.split("div.id = 'map-layers-legend';")[1].split('return div;')[0]
-    assert 'Last Known' not in legend_html
-    assert 'Trail' not in legend_html
+    assert 'map-layers-legend' not in html
+    assert 'MapLayersLegendControl' not in html
+    assert 'updateMapLayersLegend' not in html
+    assert 'legend-live-notice' not in html
     # getTruckCoords must never fall back to Ahmedabad center defaults
     coords_fn = html.split('function getTruckCoords(')[1].split('\n        function ')[0]
     assert '23.0225' not in coords_fn
