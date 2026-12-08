@@ -96,6 +96,8 @@ public class LocationService extends Service {
     private long lastProcessedAlertTime = 0;
     private boolean alertPollingStarted = false;
     private boolean heartbeatStarted = false;
+    private volatile Thread heartbeatThread = null;
+    private volatile Thread alertPollingThread = null;
 
     private GpsDatabaseHelper dbHelper;
     private GpsAccuracyValidator accuracyValidator;
@@ -121,6 +123,42 @@ public class LocationService extends Service {
             if (instance.syncManager != null) {
                 instance.syncManager.triggerSync();
             }
+        }
+    }
+
+    /**
+     * Immediately halts all active tracking threads, listeners, tokens, and sync timers on explicit logout.
+     */
+    public static void forceStopFromLogout() {
+        ForegroundServiceGuard.clearCachedTokens();
+        LocationService instance = activeInstance;
+        if (instance != null) {
+            instance.isRunning = false;
+            instance.isForegroundStarted = false;
+            instance.flaskToken = null;
+            instance.idToken = null;
+            instance.tokenExpiresAt = 0L;
+            if (instance.syncManager != null) {
+                instance.syncManager.unregister();
+            }
+            if (instance.fusedLocationClient != null && instance.locationCallback != null) {
+                try {
+                    instance.fusedLocationClient.removeLocationUpdates(instance.locationCallback);
+                } catch (Exception ignored) {}
+                instance.locationCallback = null;
+            }
+            if (instance.heartbeatThread != null) {
+                instance.heartbeatThread.interrupt();
+            }
+            if (instance.alertPollingThread != null) {
+                instance.alertPollingThread.interrupt();
+            }
+            try {
+                instance.stopForeground(STOP_FOREGROUND_REMOVE);
+            } catch (Exception ignored) {}
+            try {
+                instance.stopSelf();
+            } catch (Exception ignored) {}
         }
     }
 
@@ -204,7 +242,7 @@ public class LocationService extends Service {
             if (syncManager != null) {
                 syncManager.triggerSync();
             }
-            return START_STICKY;
+            return START_NOT_STICKY;
         }
 
         if (directive != ForegroundServiceGuard.StartDirective.START_TRACKING) {
@@ -257,11 +295,11 @@ public class LocationService extends Service {
             syncManager.triggerSync();
         }
 
-        return START_STICKY;
+        return START_NOT_STICKY;
     }
 
     private void startHeartbeatLoop() {
-        new Thread(() -> {
+        heartbeatThread = new Thread(() -> {
             while (isRunning) {
                 try {
                     long ageSinceLive = System.currentTimeMillis() - lastLiveFixTimeMs;
@@ -311,7 +349,8 @@ public class LocationService extends Service {
                     try { Thread.sleep(15_000L); } catch (Exception ignored) {}
                 }
             }
-        }).start();
+        });
+        heartbeatThread.start();
     }
 
     @SuppressLint("MissingPermission")
@@ -368,7 +407,7 @@ public class LocationService extends Service {
     }
 
     private void startAlertPolling() {
-        new Thread(() -> {
+        alertPollingThread = new Thread(() -> {
             Log.i(TAG, "Started native background alert polling thread for truck: " + truckId);
             while (isRunning) {
                 try {
@@ -381,7 +420,8 @@ public class LocationService extends Service {
                     try { Thread.sleep(3000); } catch (Exception ignored) {}
                 }
             }
-        }).start();
+        });
+        alertPollingThread.start();
     }
 
     private void checkIncomingAlerts() {
@@ -982,6 +1022,15 @@ public class LocationService extends Service {
             activeInstance = null;
         }
 
+        if (heartbeatThread != null) {
+            heartbeatThread.interrupt();
+            heartbeatThread = null;
+        }
+        if (alertPollingThread != null) {
+            alertPollingThread.interrupt();
+            alertPollingThread = null;
+        }
+
         if (syncManager != null) {
             syncManager.unregister();
         }
@@ -1005,7 +1054,7 @@ public class LocationService extends Service {
         final String stopFlaskToken = flaskToken;
         final String stopIdToken = idToken;
 
-        if (effectiveDriverId != null || effectiveTruckId != null) {
+        if ((stopFlaskToken != null && !stopFlaskToken.isEmpty()) && (effectiveDriverId != null || effectiveTruckId != null)) {
             new Thread(() -> {
                 try {
                     sendHeartbeatToBackendWithToken(stopFlaskToken, "offline", false,

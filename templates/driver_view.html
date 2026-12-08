@@ -3339,10 +3339,23 @@
                     ]);
                 }
 
-                // 2b. Report explicit offline status to backend heartbeat
+                // 2b. Invalidate driver session/token on backend and mark offline BEFORE deleting local tokens
+                const logoutHeaders = { 'Content-Type': 'application/json' };
+                const activeTok = (typeof driverToken !== 'undefined' && driverToken)
+                    ? driverToken
+                    : (() => { try { return localStorage.getItem('driver_token'); } catch(e) { return null; } })();
+                if (activeTok) {
+                    logoutHeaders['Authorization'] = `Bearer ${activeTok}`;
+                    logoutHeaders['X-Driver-Token'] = activeTok;
+                }
                 await Promise.race([
-                    sendDriverHeartbeatToBackend({ status: 'offline', locationAvailable: false }),
-                    new Promise(resolve => setTimeout(resolve, 1000))
+                    fetch('/api/driver/logout', {
+                        method: 'POST',
+                        headers: logoutHeaders,
+                        credentials: 'same-origin',
+                        keepalive: true
+                    }).catch(e=>{}),
+                    new Promise(resolve => setTimeout(resolve, 1500))
                 ]);
 
                 // 3. Mark offline in Firebase immediately (bounded so offline networks never hang logout)

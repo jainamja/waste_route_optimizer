@@ -102,12 +102,13 @@ public class BackgroundLocationPlugin extends Plugin {
     @PluginMethod
     public void stop(PluginCall call) {
         try {
+            ForegroundServiceGuard.clearCachedTokens();
+            LocationService.forceStopFromLogout();
             Context ctx = getContext();
             if (ctx != null) {
                 Intent intent = new Intent(ctx, LocationService.class);
                 ctx.stopService(intent);
             }
-            ForegroundServiceGuard.clearCachedTokens();
             call.resolve();
         } catch (Exception e) {
             Log.w(TAG, "stop LocationService warning: " + e.getMessage());

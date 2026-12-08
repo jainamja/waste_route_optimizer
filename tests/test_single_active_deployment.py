@@ -26,7 +26,8 @@ def deploy_client():
         SavedTemplate.query.filter(
             SavedTemplate.name.in_([
                 'Tuesday Route', 'Wednesday Route', 'Thursday Route',
-                'Day One Route', 'Day Two Route', 'Conc One', 'Conc Two'
+                'Day One Route', 'Day Two Route', 'Conc One', 'Conc Two',
+                'Next Day Route', 'Replacement Route', 'After Firebase Sync Route', 'Clean Next Route'
             ])
         ).delete(synchronize_session=False)
         SavedTemplate.query.filter_by(is_assigned_instance=True).delete(synchronize_session=False)
@@ -143,13 +144,18 @@ def test_tuesday_wednesday_thursday_single_active_deployment(deploy_client):
         assert all(d.deactivated_at is not None for d in deact_deps)
 
 
-def test_active_driver_route_blocks_replacement_and_finished_route_allows_replacement(deploy_client):
-    """If a driver is actively completing a route, deploying another template returns 409; once finished, deploy succeeds and preserves route report."""
+def test_active_driver_route_is_preserved_and_does_not_block_new_deployment(deploy_client):
+    """Deploying a new template while a driver has an active assigned route succeeds (200),
+    keeps the driver's assigned route/stops/template intact, does not auto-assign the new route,
+    and still allows the driver to complete/skip their existing stops."""
     t1_id = _seed_template('Day One Route', [
         {'id': 9101, 'master_customer_id': 9101, 'name': 'Stop A', 'address': '1 A St', 'lat': 23.03, 'lng': 72.53, 'truck_id': 1, 'stop_number': 1},
     ])
     t2_id = _seed_template('Day Two Route', [
         {'id': 9102, 'master_customer_id': 9102, 'name': 'Stop B', 'address': '2 B St', 'lat': 23.04, 'lng': 72.54, 'truck_id': 1, 'stop_number': 1},
+    ])
+    t3_id = _seed_template('Thursday Route', [
+        {'id': 9103, 'master_customer_id': 9103, 'name': 'Stop C', 'address': '3 C St', 'lat': 23.05, 'lng': 72.55, 'truck_id': 1, 'stop_number': 1},
     ])
 
     with patch('waste_route_optimizer.get_firebase_token', return_value=None):
@@ -169,37 +175,47 @@ def test_active_driver_route_blocks_replacement_and_finished_route_allows_replac
             assign_res = deploy_client.post('/api/assign_driver', json={'route_key': rk1, 'driver_id': drv_id})
             assert assign_res.status_code == 200
 
-        # Driver still has PENDING stop -> deploying Day Two must be safely blocked (409)
-        blocked = deploy_client.post(f'/api/deploy_template/{t2_id}?mode=deploy')
-        assert blocked.status_code == 409
-        blocked_json = blocked.get_json()
-        assert blocked_json['success'] is False
-        assert 'Active Driver' in blocked_json['error']
-        assert 2 in blocked_json['active_trucks']
-
-        # Active route stays intact
-        d_still = deploy_client.get('/api/data').get_json()
-        assert d_still['assigned_count'] == 1
-        assert [c['name'] for c in d_still['customers']] == ['Stop A']
-
-        # Now mark driver's stop COMPLETED -> deploying Day Two succeeds cleanly
         with app.app_context():
-            stop_a = Customer.query.filter_by(truck_id=2).first()
-            stop_a.status = 'COMPLETED'
-            db.session.commit()
+            orig_assigned_tpl_id = db.session.get(User, drv_id).assigned_template_id
+            assert orig_assigned_tpl_id is not None
 
+        # Deploying Day Two while driver has PENDING Stop A must SUCCEED (200) and NOT interrupt driver
         res2 = deploy_client.post(f'/api/deploy_template/{t2_id}?mode=deploy')
         assert res2.status_code == 200
-        d_after = deploy_client.get('/api/data').get_json()
-        assert d_after['assigned_count'] == 0
-        assert d_after['unassigned_count'] == 1
-        assert [c['name'] for c in d_after['customers']] == ['Stop B']
+        assert res2.get_json()['success'] is True
 
+        # Deploying Thursday replaces Day Two unassigned deployment, still without interrupting driver
+        res3 = deploy_client.post(f'/api/deploy_template/{t3_id}?mode=deploy')
+        assert res3.status_code == 200
+        assert res3.get_json()['success'] is True
+
+        d_after = deploy_client.get('/api/data').get_json()
+        assert d_after['assigned_count'] == 1
+        assert d_after['unassigned_count'] == 1
+        assert d_after['current_template_name'] == 'Thursday Route'
+        assert d_after['active_deployment']['template_id'] == t3_id
+        # Driver still has Stop A on Truck 2; Stop C is unassigned (truck_id=None); Day Two (Stop B) is gone
+        names_by_truck = {c['name']: c['truck'] for c in d_after['customers']}
+        assert names_by_truck == {'Stop A': 2, 'Stop C': None}
+
+        # Driver's assigned_template_id & stop completion still work uninterrupted
         with app.app_context():
-            # Assigned route report (is_assigned_instance=True) was preserved
+            assert db.session.get(User, drv_id).assigned_template_id == orig_assigned_tpl_id
+            stop_a = Customer.query.filter_by(truck_id=2, name='Stop A').first()
+            assert stop_a is not None
+            stop_a_id = stop_a.id
+
+        upd_res = deploy_client.post('/api/mark_stop_status', json={
+            'truck_id': 2,
+            'stop_id': stop_a_id,
+            'status': 'COMPLETED',
+        })
+        assert upd_res.status_code == 200
+        with app.app_context():
+            assert db.session.get(Customer, stop_a_id).status == 'COMPLETED'
             assert SavedTemplate.query.filter_by(is_assigned_instance=True).count() >= 1
             assert RouteDeployment.query.filter_by(status='ACTIVE').count() == 1
-            assert RouteDeployment.query.filter_by(status='ACTIVE').first().template_id == t2_id
+            assert RouteDeployment.query.filter_by(status='ACTIVE').first().template_id == t3_id
 
 
 def test_concurrent_deploy_requests_leave_only_one_active(deploy_client):
@@ -238,3 +254,172 @@ def test_concurrent_deploy_requests_leave_only_one_active(deploy_client):
         assert RouteDeployment.query.filter_by(status='ACTIVE').count() == 1
         assert RouteDeployment.query.filter_by(status='DEACTIVATED').count() == 1
         assert Customer.query.count() == 1
+
+
+def _assign_stops_to_driver(driver_id, truck_id, tpl_name, stop_defs):
+    """Helper to create an assigned route snapshot + SQL Customer stops for a driver."""
+    with app.app_context():
+        drv = db.session.get(User, driver_id)
+        drv.truck_id = truck_id
+        snap = SavedTemplate(
+            name=tpl_name,
+            metadata_json=json.dumps({'start_coords': json.dumps(['23.02, 72.52']), 'end_coords': json.dumps(['23.08, 72.58'])}),
+            customers_json=json.dumps(stop_defs),
+            is_assigned_instance=True,
+        )
+        db.session.add(snap)
+        db.session.flush()
+        drv.assigned_template_id = snap.id
+        for s in stop_defs:
+            db.session.add(Customer(
+                id=s['id'],
+                name=s['name'],
+                address=s.get('address', 'Addr'),
+                lat=s.get('lat', 23.03),
+                lng=s.get('lng', 72.53),
+                status=s.get('status', 'PENDING'),
+                confirmation=s.get('confirmation', 'NOT_CONFIRMED'),
+                deliver_bag=bool(s.get('deliver_bag', False)),
+                customer_status=s.get('customer_status', 'ACTIVE'),
+                truck_id=truck_id,
+                stop_number=s.get('stop_number', 1),
+            ))
+        db.session.commit()
+        return snap.id
+
+
+def test_genuine_pending_and_mixed_stops_do_not_block_and_stay_preserved(deploy_client):
+    """Existing driver with mixed completed+pending stops does not block new deployment and keeps their pending stop."""
+    next_tpl_id = _seed_template('Next Day Route', [
+        {'id': 9301, 'master_customer_id': 9301, 'name': 'Next Stop', 'address': '1 N St', 'lat': 23.03, 'lng': 72.53, 'truck_id': 1, 'stop_number': 1},
+    ])
+    with app.app_context():
+        drv_id = User.query.filter_by(username='9111222333').first().id
+
+    snap_id = _assign_stops_to_driver(drv_id, 2, 'Active Mixed Route', [
+        {'id': 9311, 'name': 'Done Stop', 'status': 'COMPLETED', 'stop_number': 1},
+        {'id': 9312, 'name': 'Still Pending', 'status': 'PENDING', 'stop_number': 2},
+    ])
+
+    with patch('waste_route_optimizer.get_firebase_token', return_value=None):
+        res = deploy_client.post(f'/api/deploy_template/{next_tpl_id}?mode=deploy')
+        assert res.status_code == 200
+        assert res.get_json()['success'] is True
+
+    with app.app_context():
+        assert db.session.get(User, drv_id).assigned_template_id == snap_id
+        assert db.session.get(Customer, 9312).truck_id == 2
+        assert Customer.query.filter_by(truck_id=None, name='Next Stop').count() == 1
+
+
+@pytest.mark.parametrize('final_statuses', [
+    [{'status': 'COMPLETED', 'confirmation': 'CONFIRMED', 'deliver_bag': False}],
+    [{'status': 'SKIPPED', 'confirmation': 'NOT_CONFIRMED', 'deliver_bag': False}],
+    [{'status': 'PENDING', 'confirmation': 'CANCELLED', 'deliver_bag': False}],
+    [
+        {'status': 'COMPLETED', 'confirmation': 'CONFIRMED', 'deliver_bag': False},
+        {'status': 'SKIPPED', 'confirmation': 'NOT_CONFIRMED', 'deliver_bag': False},
+        {'status': 'PENDING', 'confirmation': 'CANCELLED', 'deliver_bag': False},
+    ],
+])
+def test_completed_skipped_or_cancelled_routes_do_not_block_deployment(deploy_client, final_statuses):
+    """Completed, skipped, and cancelled-without-bag routes with stale assigned_template_id do not block deploy."""
+    next_tpl_id = _seed_template('Replacement Route', [
+        {'id': 9401, 'master_customer_id': 9401, 'name': 'Fresh Stop', 'address': '1 F St', 'lat': 23.03, 'lng': 72.53, 'truck_id': 1, 'stop_number': 1},
+    ])
+    with app.app_context():
+        drv_id = User.query.filter_by(username='9111222333').first().id
+
+    stops = [
+        {
+            'id': 9410 + idx,
+            'name': f'Old Stop {idx}',
+            'status': item['status'],
+            'confirmation': item['confirmation'],
+            'deliver_bag': item['deliver_bag'],
+            'stop_number': idx + 1,
+        }
+        for idx, item in enumerate(final_statuses)
+    ]
+    snap_id = _assign_stops_to_driver(drv_id, 2, 'Finished Route', stops)
+
+    with patch('waste_route_optimizer.get_firebase_token', return_value=None):
+        res = deploy_client.post(f'/api/deploy_template/{next_tpl_id}?mode=deploy')
+        assert res.status_code == 200
+        assert res.get_json()['success'] is True
+
+    with app.app_context():
+        # Historical assigned snapshot preserved, stale pointer cleared, new route active
+        assert db.session.get(SavedTemplate, snap_id) is not None
+        assert db.session.get(User, drv_id).assigned_template_id is None
+        assert [c.name for c in Customer.query.all()] == ['Fresh Stop']
+
+
+def test_firebase_completed_stops_synced_before_409_check_and_no_resurrection_on_reconnect(deploy_client):
+    """If Firebase already shows stops completed/skipped, deploy syncs first and succeeds; reconnect does not resurrect old route."""
+    next_tpl_id = _seed_template('After Firebase Sync Route', [
+        {'id': 9501, 'master_customer_id': 9501, 'name': 'New Day Stop', 'address': '1 ND St', 'lat': 23.03, 'lng': 72.53, 'truck_id': 1, 'stop_number': 1},
+    ])
+    with app.app_context():
+        drv_id = User.query.filter_by(username='9111222333').first().id
+
+    # SQLite still has PENDING, but Firebase has COMPLETED
+    snap_id = _assign_stops_to_driver(drv_id, 2, 'Mobile Completed Route', [
+        {'id': 9511, 'name': 'Mobile Stop 1', 'status': 'PENDING', 'stop_number': 1},
+    ])
+
+    class _FakeResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+        def json(self):
+            return self._payload
+
+    fb_routes_payload = {
+        'route_2': {
+            'stops': {
+                '9511': {'name': 'Mobile Stop 1', 'status': 'COMPLETED'}
+            }
+        }
+    }
+
+    with patch('waste_route_optimizer.get_firebase_token', return_value='fake_tok'), \
+         patch('waste_route_optimizer._fb_http_get', return_value=_FakeResp(200, fb_routes_payload)), \
+         patch('requests.get', return_value=_FakeResp(200, fb_routes_payload)), \
+         patch('requests.delete', return_value=_FakeResp(200, None)):
+        res = deploy_client.post(f'/api/deploy_template/{next_tpl_id}?mode=deploy')
+        assert res.status_code == 200
+
+    # Simulate Firebase reconnect still returning stale route_2 data -> must NOT resurrect old stops or assignment
+    with patch('waste_route_optimizer.get_firebase_token', return_value='fake_tok'), \
+         patch('waste_route_optimizer._fb_http_get', return_value=_FakeResp(200, fb_routes_payload)):
+        from waste_route_optimizer import sync_firebase_to_sql
+        with app.app_context():
+            sync_firebase_to_sql(force=True)
+            assert db.session.get(SavedTemplate, snap_id) is not None
+            assert db.session.get(User, drv_id).assigned_template_id is None
+            assert [c.name for c in Customer.query.all()] == ['New Day Stop']
+
+
+def test_historical_route_snapshot_never_blocks_deployment(deploy_client):
+    """Orphaned historical SavedTemplate (is_assigned_instance=True) never blocks new deployment."""
+    next_tpl_id = _seed_template('Clean Next Route', [
+        {'id': 9601, 'master_customer_id': 9601, 'name': 'Clean Stop', 'address': '1 Clean St', 'lat': 23.03, 'lng': 72.53, 'truck_id': 1, 'stop_number': 1},
+    ])
+    with app.app_context():
+        hist_snap = SavedTemplate(
+            name='Old Historical Snapshot',
+            metadata_json='{}',
+            customers_json=json.dumps([{'id': 9611, 'name': 'Old Stop', 'status': 'PENDING', 'truck_id': 2}]),
+            is_assigned_instance=True,
+        )
+        db.session.add(hist_snap)
+        db.session.commit()
+        hist_id = hist_snap.id
+
+    with patch('waste_route_optimizer.get_firebase_token', return_value=None):
+        res = deploy_client.post(f'/api/deploy_template/{next_tpl_id}?mode=deploy')
+        assert res.status_code == 200
+
+    with app.app_context():
+        assert db.session.get(SavedTemplate, hist_id) is not None

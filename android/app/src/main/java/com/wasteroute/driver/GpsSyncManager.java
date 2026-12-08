@@ -41,6 +41,7 @@ public class GpsSyncManager {
 
     private final AtomicBoolean isNetworkConnected = new AtomicBoolean(false);
     private final AtomicBoolean isSyncing = new AtomicBoolean(false);
+    private final AtomicBoolean isStopped = new AtomicBoolean(false);
 
     private ConnectivityManager.NetworkCallback networkCallback;
     private int backoffSeconds = 1;
@@ -70,6 +71,7 @@ public class GpsSyncManager {
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
+                    if (isStopped.get()) return;
                     Log.i(TAG, "🌐 Network connectivity RESTORED. Triggering automatic background sync.");
                     isNetworkConnected.set(true);
                     backoffSeconds = 1;
@@ -104,7 +106,7 @@ public class GpsSyncManager {
     }
 
     public void triggerSync() {
-        if (!isConnected()) {
+        if (isStopped.get() || !isConnected()) {
             return;
         }
 
@@ -115,7 +117,7 @@ public class GpsSyncManager {
 
     private void runSyncLoop() {
         try {
-            while (isConnected()) {
+            while (!isStopped.get() && isConnected()) {
                 int pendingCount = dbHelper.getPendingCount();
                 if (pendingCount == 0) {
                     break;
@@ -173,6 +175,10 @@ public class GpsSyncManager {
         int code = uploadBatchToBackend(batch);
         if (code == 401 || code == 403) {
             tokenProvider.refreshTokens();
+            String refreshed = tokenProvider.getFlaskToken();
+            if (refreshed == null || refreshed.isEmpty() || isStopped.get()) {
+                return false;
+            }
             code = uploadBatchToBackend(batch);
         }
         return code >= 200 && code < 300;
@@ -245,6 +251,7 @@ public class GpsSyncManager {
     }
 
     public void unregister() {
+        isStopped.set(true);
         try {
             if (networkCallback != null) {
                 ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);

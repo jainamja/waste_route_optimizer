@@ -654,6 +654,14 @@ def normalize_timestamp_ms(val, now_ms=None, allow_legacy_small_int=False):
     return ms_val, True, 'ok'
 
 
+class RevokedToken(db.Model):
+    """Persists explicitly logged-out token JTIs so stale background requests cannot re-authenticate."""
+    __tablename__ = 'revoked_tokens'
+    jti = db.Column(db.String(64), primary_key=True)
+    user_id = db.Column(db.Integer, nullable=False, index=True)
+    revoked_at = db.Column(db.BigInteger, nullable=False, default=lambda: int(time.time() * 1000))
+
+
 class DriverLiveState(db.Model):
     """Latest authoritative driver presence, GPS availability, and validated coordinates."""
     __tablename__ = 'driver_live_states'
@@ -672,6 +680,8 @@ class DriverLiveState(db.Model):
     heartbeat_at = db.Column(db.BigInteger, default=0, nullable=False)
     location_at = db.Column(db.BigInteger, default=0, nullable=False)
     updated_at = db.Column(db.BigInteger, default=0, nullable=False)
+    active_session_id = db.Column(db.String(64), nullable=True)
+    logged_out_at = db.Column(db.BigInteger, default=0, nullable=False)
 
     def to_dict(self, now_ms=None):
         ref_now = int(now_ms if now_ms is not None else time.time() * 1000)
@@ -1239,6 +1249,16 @@ with app.app_context():
         db.session.commit()
     except Exception:
         db.session.rollback()
+
+    for _dls_col_sql in (
+        "ALTER TABLE driver_live_states ADD COLUMN active_session_id VARCHAR(64);",
+        "ALTER TABLE driver_live_states ADD COLUMN logged_out_at BIGINT DEFAULT 0 NOT NULL;",
+    ):
+        try:
+            db.session.execute(text(_dls_col_sql))
+            db.session.commit()
+        except Exception:
+            db.session.rollback()
 
     try:
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_customers_truck_id ON customers (truck_id);"))
@@ -2430,7 +2450,7 @@ def get_token_fingerprint(user):
 def generate_auth_token(user):
     """
     Generates a cryptographically signed, timestamped, tamper-proof auth token.
-    Contains user identity and session fingerprint.
+    Contains user identity, session fingerprint, and unique per-login jti.
     """
     s = get_auth_serializer()
     return s.dumps({
@@ -2438,8 +2458,20 @@ def generate_auth_token(user):
         'username': user.username,
         'role': user.role,
         'fp': get_token_fingerprint(user),
-        'av': getattr(user, 'auth_version', 1)
+        'av': getattr(user, 'auth_version', 1),
+        'jti': uuid.uuid4().hex
     })
+
+
+def _extract_token_jti(token_str, max_age=86400):
+    if not token_str:
+        return None
+    s = get_auth_serializer()
+    try:
+        data = s.loads(str(token_str).strip(), max_age=max_age)
+        return data.get('jti')
+    except Exception:
+        return None
 
 def verify_auth_token(token_str, max_age=86400):
     """
@@ -2481,6 +2513,11 @@ def verify_auth_token(token_str, max_age=86400):
 
         # Verify current server-side role matches token claim
         if user.role != data.get('role'):
+            return None
+
+        # Check explicit per-session logout revocation
+        jti = data.get('jti')
+        if jti and db.session.get(RevokedToken, str(jti)) is not None:
             return None
 
         return user
@@ -4004,23 +4041,56 @@ def any_permission_required(*permission_keys):
 
 leg_cache = {}
 
-def get_active_assigned_trucks(exclude_template_id=None):
-    q = User.query.filter(User.role == 'DRIVER', User.assigned_template_id != None, User.truck_id != None)
+def _is_actionable_pending_stop(c):
+    """Return True only if Customer stop c is an active, actionable pending stop."""
+    if c is None:
+        return False
+    if (c.id is not None and c.id <= -1000) or (c.name or '').strip() == 'End Location / Depot':
+        return False
+    if (getattr(c, 'customer_status', 'ACTIVE') or 'ACTIVE').strip().upper() in ('INACTIVE', 'ARCHIVED'):
+        return False
+    st = (getattr(c, 'status', 'PENDING') or 'PENDING').strip().upper()
+    if st in ('COMPLETED', 'DONE', 'COMPLETE', 'SKIPPED', 'SKIP', 'CANCELLED', 'CANCELED'):
+        return False
+    conf = (getattr(c, 'confirmation', 'NOT_CONFIRMED') or 'NOT_CONFIRMED').strip().upper()
+    if conf in ('CANCELLED', 'CANCELED') and not bool(getattr(c, 'deliver_bag', False)):
+        return False
+    return st == 'PENDING'
+
+
+def _get_active_assigned_driver_details(exclude_template_id=None):
+    """Return list of dicts for active drivers who genuinely have >= 1 actionable pending stop."""
+    q = User.query.filter(
+        User.role == 'DRIVER',
+        User.is_active == True,
+        User.assigned_template_id != None,
+        User.truck_id != None
+    )
     if exclude_template_id is not None:
         try:
             q = q.filter(User.assigned_template_id != int(exclude_template_id))
-        except:
+        except Exception:
             pass
-    active_trucks = set()
+    details = []
     for d in q.all():
-        pending_cnt = Customer.query.filter(
+        truck_stops = Customer.query.filter(
             Customer.truck_id == d.truck_id,
-            Customer.id > -1000,
-            Customer.status == 'PENDING'
-        ).count()
+            Customer.id > -1000
+        ).all()
+        pending_cnt = sum(1 for c in truck_stops if _is_actionable_pending_stop(c))
         if pending_cnt > 0:
-            active_trucks.add(int(d.truck_id))
-    return active_trucks
+            details.append({
+                'driver_id': d.id,
+                'driver_name': d.name or d.username,
+                'truck_id': int(d.truck_id),
+                'assigned_template_id': d.assigned_template_id,
+                'pending_stops': pending_cnt,
+            })
+    return details
+
+
+def get_active_assigned_trucks(exclude_template_id=None):
+    return {d['truck_id'] for d in _get_active_assigned_driver_details(exclude_template_id=exclude_template_id)}
 
 def allocate_customer_id(raw_id, is_depot, truck_id, existing_ids, max_id_tracker):
     """
@@ -9671,6 +9741,10 @@ def driver_telemetry_sync():
         drv_id = int(latest_fix.get('driver_id') or caller.id)
         existing_st = db.session.get(DriverLiveState, drv_id)
         prev_sql_loc_ts = int(existing_st.location_at or 0) if (existing_st and existing_st.truck_id == tid) else 0
+        logged_out_at_ms = int(getattr(existing_st, 'logged_out_at', 0) or 0) if existing_st else 0
+        if existing_st and existing_st.status == 'offline' and int(latest_fix['capture_time']) <= logged_out_at_ms:
+            # Stale pre-logout fix: historical TruckTelemetryHistory is preserved, but do not flip offline driver back online
+            continue
 
         fix_age = max(0, now_ms - int(latest_fix['capture_time']))
         if fix_age <= GPS_FRESHNESS_THRESHOLD_MS:
@@ -9781,6 +9855,93 @@ def driver_telemetry_sync():
     })
 
 
+@app.route('/api/driver/logout', methods=['POST'])
+def driver_logout_api():
+    """
+    Explicit authenticated driver logout:
+    1. Validates caller token or session.
+    2. Revokes the presented token's jti so stale background services/retries get 401.
+    3. Marks DriverLiveState offline (clearing live coordinates, preserving history & route assignments),
+       unless a different authenticated session is currently active on another device.
+    4. Mirrors offline presence to Firebase RTDB.
+    """
+    auth_header = request.headers.get('Authorization', '')
+    token = None
+    if auth_header.startswith('Bearer '):
+        token = auth_header[7:].strip()
+    token = token or request.headers.get('X-Driver-Token')
+
+    caller = verify_auth_token(token) if token else (db.session.get(User, session.get('user_id')) if session.get('user_id') else None)
+    if not caller or not getattr(caller, 'is_active', True):
+        return jsonify({'error': 'Unauthorized: Valid active driver or admin token required'}), 401
+
+    req_jti = _extract_token_jti(token) if token else None
+    now_ms = int(time.time() * 1000)
+
+    if req_jti and db.session.get(RevokedToken, str(req_jti)) is None:
+        db.session.add(RevokedToken(jti=str(req_jti), user_id=caller.id, revoked_at=now_ms))
+
+    # Clear cookie session if logout was called with a cookie session
+    if session.get('user_id') == caller.id:
+        session.clear()
+
+    state = db.session.get(DriverLiveState, caller.id)
+    other_session_active = bool(
+        state
+        and state.status != 'offline'
+        and state.active_session_id
+        and req_jti
+        and state.active_session_id != req_jti
+    )
+
+    marked_offline = False
+    if not other_session_active:
+        eff_truck_id = caller.truck_id if caller.truck_id is not None else (state.truck_id if state else None)
+        state = upsert_driver_live_state(
+            driver_id=caller.id,
+            truck_id=eff_truck_id,
+            status='offline',
+            location_available=False,
+            heartbeat_at=now_ms,
+            clear_coords=True,
+            commit=False
+        )
+        state.active_session_id = None
+        state.logged_out_at = now_ms
+        marked_offline = True
+
+        if eff_truck_id is not None and not (app.config.get('TESTING') and not app.config.get('ENABLE_RTDB_SYNC_IN_TESTS', False)):
+            try:
+                id_token = get_firebase_token()
+                if id_token:
+                    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                    auth_q = get_firebase_auth_param(id_token)
+                    fb_offline = {
+                        "status": "offline",
+                        "lastUpdated": now_ms,
+                        "heartbeatAt": now_ms,
+                        "locationAvailable": False,
+                        "currentLat": None,
+                        "currentLng": None,
+                        "lat": None,
+                        "lng": None,
+                        "speed": None,
+                        "heading": None
+                    }
+                    _fb_http_patch(f"{firebase_url}/trucks/{int(eff_truck_id)}.json?{auth_q}", fb_offline, timeout=3)
+                    _fb_http_patch(f"{firebase_url}/driver_locations/{int(caller.id)}.json?{auth_q}", fb_offline, timeout=3)
+            except Exception as fb_err:
+                app.logger.debug(f"Driver logout Firebase mirror note: {fb_err}")
+
+    db.session.commit()
+    return jsonify({
+        'success': True,
+        'logged_out': True,
+        'marked_offline': marked_offline,
+        'other_session_active': other_session_active
+    })
+
+
 @app.route('/api/driver/heartbeat', methods=['POST'])
 def driver_heartbeat():
     """
@@ -9793,6 +9954,7 @@ def driver_heartbeat():
         token = auth_header[7:].strip()
     token = token or request.headers.get('X-Driver-Token')
 
+    req_jti = _extract_token_jti(token) if token else None
     caller = verify_auth_token(token) if token else (db.session.get(User, session.get('user_id')) if session.get('user_id') else None)
     if not caller or not getattr(caller, 'is_active', True):
         return jsonify({'error': 'Unauthorized: Valid active driver or admin token required'}), 401
@@ -9865,8 +10027,15 @@ def driver_heartbeat():
         heartbeat_at=now_ms,
         location_at=hb_loc_ts,
         clear_coords=clear_coords,
-        commit=True
+        commit=False
     )
+    if status_in == 'offline':
+        if not req_jti or not state.active_session_id or state.active_session_id == req_jti:
+            state.active_session_id = None
+            state.logged_out_at = now_ms
+    elif req_jti:
+        state.active_session_id = req_jti
+    db.session.commit()
 
     # Best-effort Firebase RTDB mirror (uses valid schema fields under Admin token)
     if truck_id_val is not None and not (app.config.get('TESTING') and not app.config.get('ENABLE_RTDB_SYNC_IN_TESTS', False)):
@@ -10155,21 +10324,19 @@ def deploy_template(t_id):
         }
 
         if mode == 'deploy':
-            # Block replacement if any driver is currently completing an active route
-            if protected_trucks:
-                active_drivers = User.query.filter(
-                    User.role == 'DRIVER',
-                    User.truck_id.in_(list(protected_trucks)),
-                    User.assigned_template_id.isnot(None)
-                ).all()
-                driver_names = ", ".join(
-                    f"{d.name or d.username} (Truck {d.truck_id})" for d in active_drivers
-                ) or ", ".join(f"Truck {tid}" for tid in sorted(protected_trucks))
-                return jsonify({
-                    'success': False,
-                    'error': f"Cannot deploy a new route while driver(s) are actively completing a route: {driver_names}. Please complete or release the active route first.",
-                    'active_trucks': sorted(list(protected_trucks))
-                }), 409
+            # Sync latest stop statuses from Firebase so finished routes are not falsely kept as protected
+            try:
+                sync_firebase_to_sql(force=True)
+            except Exception as sync_err:
+                try:
+                    db.session.rollback()
+                except Exception:
+                    pass
+                app.logger.debug(f"Pre-deploy Firebase sync skipped: {sync_err}")
+
+            # Recompute genuinely active driver trucks after Firebase sync;
+            # existing driver assignments stay intact and NEVER block admin from deploying a new template.
+            protected_trucks = get_active_assigned_trucks()
 
             # Deactivate all prior active deployments without deleting historical records
             now_utc = datetime.datetime.now(datetime.timezone.utc)
@@ -10178,15 +10345,23 @@ def deploy_template(t_id):
                 dep.status = 'DEACTIVATED'
                 dep.deactivated_at = now_utc
 
-            # Detach finished driver template pointers so get_assigned_routes does not self-heal old completed stops,
-            # while keeping SavedTemplate (is_assigned_instance=True) route reports and history intact.
-            User.query.filter(
-                User.role == 'DRIVER',
-                User.assigned_template_id.isnot(None)
-            ).update({User.assigned_template_id: None}, synchronize_session=False)
-
-            # Single-active-deployment rule: clear all prior active/unassigned/finished workspace stops atomically
-            Customer.query.delete(synchronize_session=False)
+            # Detach finished/unprotected driver template pointers so get_assigned_routes does not self-heal
+            # old completed stops, while leaving genuinely active drivers (in protected_trucks) completely intact.
+            if protected_trucks:
+                User.query.filter(
+                    User.role == 'DRIVER',
+                    User.assigned_template_id.isnot(None),
+                    db.or_(User.truck_id.is_(None), ~User.truck_id.in_(list(protected_trucks)))
+                ).update({User.assigned_template_id: None}, synchronize_session=False)
+                Customer.query.filter(
+                    db.or_(Customer.truck_id.is_(None), ~Customer.truck_id.in_(list(protected_trucks)))
+                ).delete(synchronize_session=False)
+            else:
+                User.query.filter(
+                    User.role == 'DRIVER',
+                    User.assigned_template_id.isnot(None)
+                ).update({User.assigned_template_id: None}, synchronize_session=False)
+                Customer.query.delete(synchronize_session=False)
         else:
             # Edit mode clears unassigned workspace draft stops and any unprotected stops
             if protected_trucks:
@@ -10212,8 +10387,9 @@ def deploy_template(t_id):
         if not orig_slots:
             orig_slots = [1]
 
-        # Do NOT allocate or auto-assign any truck_id; stops stay unassigned (truck_id = NULL) until explicit driver assignment
-        workspace_trucks = []
+        # Keep genuinely active driver trucks visible in /api/data during deploy mode,
+        # while newly deployed template stops stay unassigned (truck_id = NULL) until explicit driver assignment.
+        workspace_trucks = sorted(list(protected_trucks)) if mode == 'deploy' else []
 
         for k, v in meta_dict.items():
             if k not in ['is_from_template', 'current_template_id', 'current_template_name', 'workspace_truck_ids', 'unassigned_routes'] and k not in PROTECTED_METADATA_KEYS:
