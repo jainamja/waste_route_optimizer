@@ -480,6 +480,9 @@
         </button>
     </div>
 
+    <!-- Dedicated Full-Screen Route Selection View (No Map Visible Behind It) -->
+    <div id="driver-route-selection-screen" style="display:none; position:fixed; top:calc(56px + max(env(safe-area-inset-top, 0px), 0px)); left:0; right:0; bottom:0; z-index:3000; background:#f8fafc; overflow-y:auto; padding:16px 16px max(24px, env(safe-area-inset-bottom)); box-sizing:border-box;"></div>
+
     <!-- FAB -->
     <button id="fab" onclick="openNavigation()"><i class="fa-solid fa-location-arrow"></i></button>
 
@@ -857,77 +860,110 @@
             }
         }
 
-        window.showDriverRouteSelection = async function() {
+        function hideDriverMapAndSheetForSelection() {
+            const routeScreen = document.getElementById('driver-route-selection-screen');
+            if (routeScreen) routeScreen.style.display = 'block';
+            const mapEl = document.getElementById('map');
+            if (mapEl) mapEl.style.display = 'none';
+            const bsEl = document.getElementById('bottom-sheet');
+            if (bsEl) bsEl.style.display = 'none';
+            const fabEl = document.getElementById('fab');
+            if (fabEl) fabEl.style.display = 'none';
+            const upEl = document.getElementById('upcoming-stops-panel');
+            if (upEl) upEl.style.display = 'none';
+        }
+
+        function showDriverMapRouteContainers() {
+            const routeScreen = document.getElementById('driver-route-selection-screen');
+            if (routeScreen) routeScreen.style.display = 'none';
             ensureDriverContainersVisible();
-            const container = document.getElementById('current-stop-container');
+            const fabEl = document.getElementById('fab');
+            if (fabEl) fabEl.style.display = '';
+        }
+
+        window.showDriverRouteSelection = async function() {
+            hideDriverMapAndSheetForSelection();
+            const container = document.getElementById('driver-route-selection-screen');
             if (!container) return;
             const drvToken = (window.currentDriverToken || localStorage.getItem('driver_token') || '').toString();
             if (!drvToken) {
-                showNoRouteAssigned();
+                container.innerHTML = `
+                    <div style="max-width:520px; margin:40px auto; text-align:center; background:#fff; border:1px solid #e2e8f0; border-radius:16px; padding:28px 20px;">
+                        <h2 style="margin:0 0 8px 0; font-size:20px; font-weight:800; color:#0f172a;">No Routes Assigned</h2>
+                        <p style="margin:0; font-size:14px; color:#64748b;">Your administrator has not assigned any routes to you yet.</p>
+                    </div>`;
                 return;
             }
+            container.innerHTML = `<div style="max-width:520px; margin:24px auto; text-align:center; color:#64748b; font-weight:600;"><i class="fa-solid fa-spinner fa-spin"></i> Loading My Assigned Routes...</div>`;
             try {
                 const backendUrl = getBackendUrl();
                 const res = await fetch(backendUrl + '/api/driver/routes', {
                     headers: { 'Authorization': 'Bearer ' + drvToken, 'X-Driver-Token': drvToken }
                 });
                 if (!res.ok) {
-                    showNoRouteAssigned();
+                    container.innerHTML = `
+                        <div style="max-width:520px; margin:40px auto; text-align:center; background:#fff; border:1px solid #e2e8f0; border-radius:16px; padding:28px 20px;">
+                            <h2 style="margin:0 0 8px 0; font-size:20px; font-weight:800; color:#0f172a;">No Routes Assigned</h2>
+                            <p style="margin:0; font-size:14px; color:#64748b;">Your administrator has not assigned any routes to you yet.</p>
+                        </div>`;
                     return;
                 }
                 const data = await res.json();
-                const schedule = Array.isArray(data.schedule) ? data.schedule : [];
+                const assignments = Array.isArray(data.assignments) ? data.assignments : [];
                 const statusBadge = (st) => {
-                    if (st === 'IN_PROGRESS') return '<span style="background:#dbeafe; color:#1d4ed8; padding:3px 8px; border-radius:12px; font-size:11px; font-weight:800;">IN PROGRESS</span>';
-                    if (st === 'ASSIGNED') return '<span style="background:#dcfce7; color:#15803d; padding:3px 8px; border-radius:12px; font-size:11px; font-weight:800;">ASSIGNED</span>';
-                    if (st === 'COMPLETED') return '<span style="background:#f1f5f9; color:#475569; padding:3px 8px; border-radius:12px; font-size:11px; font-weight:800;">COMPLETED</span>';
-                    return '<span style="background:#fef2f2; color:#b91c1c; padding:3px 8px; border-radius:12px; font-size:11px; font-weight:700;">NOT ASSIGNED YET</span>';
+                    if (st === 'IN_PROGRESS') return '<span style="background:#dbeafe; color:#1d4ed8; padding:4px 10px; border-radius:12px; font-size:11px; font-weight:800;">IN PROGRESS</span>';
+                    if (st === 'ASSIGNED') return '<span style="background:#dcfce7; color:#15803d; padding:4px 10px; border-radius:12px; font-size:11px; font-weight:800;">ASSIGNED</span>';
+                    if (st === 'COMPLETED') return '<span style="background:#f1f5f9; color:#475569; padding:4px 10px; border-radius:12px; font-size:11px; font-weight:800;">COMPLETED</span>';
+                    return '';
                 };
-                let cardsHtml = schedule.map(item => {
-                    const st = item.status || 'NOT_ASSIGNED_YET';
-                    const isAssigned = (item.id && st === 'ASSIGNED');
-                    const isActive = (item.id && st === 'IN_PROGRESS');
-                    const isDone = (item.id && st === 'COMPLETED');
-                    const onClick = item.id
-                        ? `previewDriverAssignment(${item.id})`
-                        : `showUnassignedRouteNotice('${String(item.day_label || '').replace(/'/g, '')}')`;
+
+                if (assignments.length === 0) {
+                    container.innerHTML = `
+                        <div style="max-width:520px; margin:24px auto;">
+                            <h2 style="margin:0 0 14px 0; font-size:21px; font-weight:800; color:#0f172a;">My Assigned Routes</h2>
+                            <div style="text-align:center; background:#fff; border:1px solid #e2e8f0; border-radius:16px; padding:32px 20px; box-shadow:0 2px 10px rgba(15,23,42,0.04);">
+                                <div style="width:56px; height:56px; border-radius:50%; background:#f1f5f9; display:inline-flex; align-items:center; justify-content:center; margin-bottom:12px;">
+                                    <i class="fa-solid fa-route" style="font-size:24px; color:#64748b;"></i>
+                                </div>
+                                <h3 style="margin:0 0 8px 0; font-size:18px; font-weight:800; color:#0f172a;">No Routes Assigned</h3>
+                                <p style="margin:0; font-size:14px; color:#64748b; line-height:1.5;">Your administrator has not assigned any routes to you yet.</p>
+                            </div>
+                        </div>`;
+                    return;
+                }
+
+                let cardsHtml = assignments.map(item => {
+                    const st = item.status || 'ASSIGNED';
+                    const isActive = (st === 'IN_PROGRESS');
                     return `
-                        <div onclick="${onClick}" style="display:flex; align-items:center; justify-content:space-between; padding:12px 14px; border:1px solid ${isActive ? '#3b82f6' : '#e2e8f0'}; background:${isActive ? '#eff6ff' : '#fff'}; border-radius:12px; cursor:pointer; margin-bottom:8px;">
+                        <div onclick="previewDriverAssignment(${item.id})" style="display:flex; align-items:center; justify-content:space-between; padding:14px 16px; border:1px solid ${isActive ? '#3b82f6' : '#e2e8f0'}; background:${isActive ? '#eff6ff' : '#ffffff'}; border-radius:14px; cursor:pointer; margin-bottom:10px; box-shadow:0 1px 4px rgba(15,23,42,0.04);">
                             <div>
-                                <div style="font-weight:800; font-size:15px; color:#0f172a;">${item.day_label || 'Route'}</div>
-                                <div style="font-size:12px; color:#64748b; margin-top:2px;">${item.route_name || ''}</div>
+                                <div style="font-weight:800; font-size:16px; color:#0f172a;">${item.day_label || 'Assigned Day'}</div>
+                                <div style="font-size:13px; color:#475569; margin-top:3px;">${item.route_name || ''}</div>
+                                ${item.truck_id ? `<div style="font-size:11px; color:#64748b; margin-top:2px;">Truck ${item.truck_id}</div>` : ''}
                             </div>
                             <div style="display:flex; align-items:center; gap:8px;">
                                 ${statusBadge(st)}
-                                ${isAssigned ? `<button onclick="event.stopPropagation(); startDriverAssignedRoute(${item.id})" class="btn btn-primary" style="padding:6px 10px; font-size:12px; border-radius:8px;">Start Route</button>` : ''}
-                                ${isDone ? `<span style="font-size:11px; color:#64748b;"><i class="fa-solid fa-check-double"></i></span>` : ''}
+                                <i class="fa-solid fa-chevron-right" style="color:#94a3b8; font-size:13px;"></i>
                             </div>
                         </div>`;
                 }).join('');
                 container.innerHTML = `
-                    <div style="padding:8px 4px;">
-                        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
-                            <h3 style="margin:0; font-size:17px; font-weight:800;">My Assigned Routes</h3>
-                            ${window.hasAssignedRoute ? `<button onclick="loadDriverRouteFromBackendFallback()" class="btn" style="padding:5px 10px; font-size:12px; background:#e2e8f0; border-radius:8px;">Active Route</button>` : ''}
+                    <div style="max-width:520px; margin:8px auto 24px auto;">
+                        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:14px;">
+                            <h2 style="margin:0; font-size:21px; font-weight:800; color:#0f172a;">My Assigned Routes</h2>
+                            <span style="font-size:12px; font-weight:700; color:#64748b;">${assignments.length} route${assignments.length === 1 ? '' : 's'}</span>
                         </div>
-                        <div id="driver-unassigned-alert" style="display:none; background:#fef2f2; border:1px solid #fecaca; color:#991b1b; padding:10px 12px; border-radius:10px; font-size:13px; font-weight:600; margin-bottom:10px;"></div>
                         <div id="driver-route-preview-box"></div>
-                        <div>${cardsHtml}</div>
+                        <div id="driver-assigned-cards-list">${cardsHtml}</div>
                     </div>`;
             } catch (e) {
-                console.warn("[ROUTE SELECTION] Fallback:", e);
-                showNoRouteAssigned();
-            }
-        };
-
-        window.showUnassignedRouteNotice = function(dayLabel) {
-            const alertEl = document.getElementById('driver-unassigned-alert');
-            const msg = "This route has not been assigned to you yet. Please contact your administrator.";
-            if (alertEl) {
-                alertEl.innerText = (dayLabel ? dayLabel + ": " : "") + msg;
-                alertEl.style.display = 'block';
-            } else {
-                alert(msg);
+                console.warn("[ROUTE SELECTION] Error:", e);
+                container.innerHTML = `
+                    <div style="max-width:520px; margin:40px auto; text-align:center; background:#fff; border:1px solid #e2e8f0; border-radius:16px; padding:28px 20px;">
+                        <h2 style="margin:0 0 8px 0; font-size:20px; font-weight:800; color:#0f172a;">No Routes Assigned</h2>
+                        <p style="margin:0; font-size:14px; color:#64748b;">Your administrator has not assigned any routes to you yet.</p>
+                    </div>`;
             }
         };
 
@@ -941,28 +977,38 @@
                 });
                 const data = await res.json();
                 if (!res.ok || !data.success) {
-                    showUnassignedRouteNotice('');
+                    alert(data.error || "This route has not been assigned to you yet. Please contact your administrator.");
                     return;
                 }
                 const a = data.assignment || {};
                 const custs = (data.customers || []).filter(c => Number(c.id) >= 0 && c.name !== 'End Location / Depot');
                 const actionBtn = a.status === 'ASSIGNED'
-                    ? `<button onclick="startDriverAssignedRoute(${a.id})" class="btn btn-primary" style="width:100%; margin-top:8px; padding:10px; border-radius:10px; font-weight:700;">Start Route (${a.day_label})</button>`
+                    ? `<button onclick="startDriverAssignedRoute(${a.id})" class="btn btn-primary" style="width:100%; margin-top:10px; padding:12px; border-radius:10px; font-weight:700;">Start Route (${a.day_label})</button>`
                     : (a.status === 'IN_PROGRESS'
-                        ? `<button onclick="loadDriverRouteFromBackendFallback()" class="btn btn-primary" style="width:100%; margin-top:8px; padding:10px; border-radius:10px; font-weight:700;">Resume Active Route</button>`
-                        : `<div style="margin-top:8px; font-size:12px; color:#475569; font-weight:700;">Route Completed & History Preserved</div>`);
+                        ? `<button onclick="openActiveDriverRouteMap()" class="btn btn-primary" style="width:100%; margin-top:10px; padding:12px; border-radius:10px; font-weight:700;">Open Active Route</button>`
+                        : `<div style="margin-top:10px; font-size:12px; color:#475569; font-weight:700; text-align:center; padding:8px; background:#f1f5f9; border-radius:8px;">Route Completed & History Preserved</div>`);
                 box.innerHTML = `
-                    <div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:12px; padding:12px; margin-bottom:12px;">
-                        <div style="font-weight:800; font-size:14px;">${a.route_name || a.day_label} · ${custs.length} stops</div>
-                        <div style="max-height:120px; overflow-y:auto; margin-top:6px; font-size:12px; color:#334155;">
-                            ${custs.slice(0, 15).map((c, idx) => `<div>${idx + 1}. ${c.name} — ${c.address || ''} (${c.status || 'PENDING'})</div>`).join('')}
-                            ${custs.length > 15 ? `<div>...and ${custs.length - 15} more stops</div>` : ''}
+                    <div style="background:#ffffff; border:1px solid #cbd5e1; border-radius:14px; padding:14px; margin-bottom:14px; box-shadow:0 2px 8px rgba(15,23,42,0.06);">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                            <div style="font-weight:800; font-size:15px; color:#0f172a;">${a.route_name || a.day_label}</div>
+                            <button onclick="document.getElementById('driver-route-preview-box').innerHTML=''" style="background:none; border:none; color:#64748b; font-size:12px; font-weight:700; cursor:pointer;">Close</button>
+                        </div>
+                        <div style="font-size:12px; color:#64748b; margin-bottom:8px;">${a.day_label || ''} · ${custs.length} customer stops</div>
+                        <div style="max-height:200px; overflow-y:auto; font-size:13px; color:#334155; border-top:1px solid #f1f5f9; padding-top:8px;">
+                            ${custs.map((c, idx) => `<div style="padding:4px 0; border-bottom:1px solid #f8fafc;"><b>${idx + 1}. ${c.name}</b> — ${c.address || ''} <span style="color:#64748b; font-size:11px;">(${c.status || 'PENDING'})</span></div>`).join('')}
                         </div>
                         ${actionBtn}
                     </div>`;
             } catch (e) {
                 console.warn("Preview assignment error:", e);
             }
+        };
+
+        window.openActiveDriverRouteMap = function() {
+            showDriverMapRouteContainers();
+            try { initMap(); } catch(e) { console.warn("initMap error:", e); }
+            try { init(); } catch(e) { console.warn("init error:", e); }
+            loadDriverRouteFromBackendFallback();
         };
 
         window.startDriverAssignedRoute = async function(assignId) {
@@ -985,6 +1031,8 @@
                     truckId = String(data.truck_id);
                     window.currentTruckId = truckId;
                 }
+                showDriverMapRouteContainers();
+                try { initMap(); } catch(e) { console.warn("initMap error:", e); }
                 init();
                 loadDriverRouteFromBackendFallback();
             } catch (e) {
@@ -3025,10 +3073,18 @@
                 window.hasAssignedRoute = Boolean(data.has_assigned_route);
                 document.getElementById('login-overlay').style.display = 'none';
                 document.getElementById('truck-title').innerText = truckId ? ("Truck " + truckId) : "Driver Dashboard";
-                ensureDriverContainersVisible();
 
-                // Initialize map & UI immediately without blocking on Firebase Auth CDN/network
-                try { initMap(); } catch(e) { console.warn("initMap error:", e); }
+                // Always land on full-screen My Assigned Routes after login/cold launch (no map behind it, no GPS started yet);
+                // only open direct map view when explicitly deep-linked with ?token= AND an active route already exists.
+                const hasDeepLinkToken = Boolean(urlParams.get('token')) && !options.fromLogin;
+                const openDirectMapView = Boolean(hasDeepLinkToken && truckId && data.has_assigned_route);
+
+                if (openDirectMapView) {
+                    showDriverMapRouteContainers();
+                    try { initMap(); } catch(e) { console.warn("initMap error:", e); }
+                } else {
+                    hideDriverMapAndSheetForSelection();
+                }
 
                 if (data.firebase_custom_token && typeof firebase !== 'undefined' && firebase.auth) {
                     try {
@@ -3045,11 +3101,10 @@
                     }
                 }
                 
-                // If backend confirms no active IN PROGRESS route, show day-wise Route Selection screen
-                if (!truckId || !data.has_assigned_route) {
-                    showDriverRouteSelection();
-                } else {
+                if (openDirectMapView) {
                     showDriverLoadingCard("Loading stops for Truck " + truckId + "...");
+                } else {
+                    await showDriverRouteSelection();
                 }
                 
                 // Periodically check if route or token status changed (every 12s)
@@ -3086,14 +3141,17 @@
                                     if (truckId) {
                                         driverMessagingAttached = false;
                                         try { initDriverMessaging(truckId); } catch(e) {}
-                                        try { startGpsPolling(); } catch(e) {}
                                     }
                                 }
-                                if (!truckId || !fresh.has_assigned_route) {
-                                    showNoRouteAssigned();
-                                } else if (truckChanged || (!prevAssigned && fresh.has_assigned_route)) {
-                                    init();
-                                    loadDriverRouteFromBackendFallback();
+                                const selEl = document.getElementById('driver-route-selection-screen');
+                                const onSelectionScreen = Boolean(selEl && selEl.style.display !== 'none');
+                                if (!onSelectionScreen) {
+                                    if (!truckId || !fresh.has_assigned_route) {
+                                        showDriverRouteSelection();
+                                    } else if (truckChanged || (!prevAssigned && fresh.has_assigned_route)) {
+                                        init();
+                                        loadDriverRouteFromBackendFallback();
+                                    }
                                 }
                             }
                         } catch(e) {
@@ -3102,11 +3160,9 @@
                     }, 12000);
                 }
 
-                // Start normal app logic safely isolated
-                if (truckId && data.has_assigned_route) {
+                // Start normal app logic only when map route view was explicitly opened (never start GPS on login/selection screen)
+                if (openDirectMapView && truckId && data.has_assigned_route) {
                     try { init(); } catch(e) { console.warn("init error:", e); loadDriverRouteFromBackendFallback(); }
-                } else if (truckId) {
-                    try { startGpsPolling(); } catch(e) { console.warn("startGpsPolling error:", e); }
                 }
                 if (truckId) {
                     try { initDriverMessaging(truckId); } catch(e) { console.warn("initDriverMessaging error:", e); }

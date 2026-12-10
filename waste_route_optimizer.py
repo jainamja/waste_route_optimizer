@@ -9314,37 +9314,13 @@ def api_driver_routes():
             pass
 
     rows = DriverRouteAssignment.query.filter_by(driver_id=target_driver_id).order_by(DriverRouteAssignment.id.asc()).all()
-    assigned_by_day = {}
-    for r in rows:
-        d_key = (r.day_label or '').strip().lower()
-        prev = assigned_by_day.get(d_key)
-        prio = {'IN_PROGRESS': 3, 'ASSIGNED': 2, 'COMPLETED': 1}
-        if not prev or prio.get(r.status, 0) >= prio.get(prev.status, 0):
-            assigned_by_day[d_key] = r
-
-    weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
-    schedule = []
-    for wd in weekdays:
-        match = assigned_by_day.get(wd.lower())
-        if match:
-            schedule.append(match.to_dict())
-        else:
-            schedule.append({
-                'id': None,
-                'driver_id': target_driver_id,
-                'day_label': wd,
-                'route_name': f'{wd} Route',
-                'status': 'NOT_ASSIGNED_YET',
-                'is_active_session': False,
-                'message': 'This route has not been assigned to you yet. Please contact your administrator.'
-            })
-
+    assigned_list = [r.to_dict() for r in rows]
     active_row = next((r for r in rows if r.is_active_session and r.status == 'IN_PROGRESS'), None)
     return jsonify({
         'success': True,
         'driver_id': target_driver_id,
-        'assignments': [r.to_dict() for r in rows],
-        'schedule': schedule,
+        'assignments': assigned_list,
+        'schedule': assigned_list,
         'active_assignment_id': active_row.id if active_row else None,
         'active_route_session_id': active_row.route_session_id if active_row else None
     })

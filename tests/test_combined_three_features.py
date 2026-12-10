@@ -126,12 +126,15 @@ def test_feature1_and_feature2_multiday_and_final_stop_gps_shutdown(feature_clie
     r_dup = client.post('/api/admin/driver_assignments', json={'driver_id': d1_id, 'template_id': tue_id, 'day_label': 'Tuesday'})
     assert r_dup.status_code == 409
 
-    # Driver 1 sees Tuesday ASSIGNED and Thursday NOT_ASSIGNED_YET
+    # Driver 1 sees ONLY explicitly assigned Tuesday (unassigned weekdays like Monday/Wednesday/Thursday are NOT returned)
     r_list = client.get('/api/driver/routes', headers={'Authorization': f'Bearer {tok1}'})
     assert r_list.status_code == 200
-    sched = {item['day_label']: item for item in r_list.get_json()['schedule']}
+    sched = {item['day_label']: item for item in r_list.get_json()['assignments']}
+    assert list(sched.keys()) == ['Tuesday']
     assert sched['Tuesday']['status'] == 'ASSIGNED'
-    assert sched['Thursday']['status'] == 'NOT_ASSIGNED_YET'
+    assert 'Thursday' not in sched
+    assert 'Monday' not in sched
+    assert 'Wednesday' not in sched
 
     # Driver 2 cannot view or start Driver 1's assignment (403)
     assert client.get(f'/api/driver/routes/{tue_assign_id}', headers={'Authorization': f'Bearer {tok2}'}).status_code == 403
