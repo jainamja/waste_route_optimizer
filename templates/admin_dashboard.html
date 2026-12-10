@@ -835,11 +835,33 @@
                     </div>
                 </div>
 
-                <!-- Search & Filter Bar -->
-                <div class="search-filter-bar" style="background: white; border-radius: 12px; border: 1px solid var(--border); padding: 10px 16px; margin-bottom: 16px; display: flex; gap: 12px; align-items: center; box-shadow: var(--shadow-soft);">
-                    <i class="fa-solid fa-magnifying-glass" style="color: var(--text-muted);"></i>
-                    <input type="text" id="master-cust-search" placeholder="Search customers by name, address, or phone..." oninput="onSearchCustomerInput()" style="border: none; outline: none; width: 100%; font-size: 14px; font-family: 'Inter', sans-serif;">
-                    <button id="master-cust-clear-search" onclick="clearCustomerSearch()" style="display:none; background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:14px;"><i class="fa-solid fa-xmark"></i></button>
+                <!-- View Switcher + Search & Filter Bar -->
+                <div style="display:flex; flex-wrap:wrap; gap:12px; align-items:center; margin-bottom:16px;">
+                    <div class="search-filter-bar" style="flex:1; min-width:240px; background: white; border-radius: 12px; border: 1px solid var(--border); padding: 10px 16px; display: flex; gap: 12px; align-items: center; box-shadow: var(--shadow-soft);">
+                        <i class="fa-solid fa-magnifying-glass" style="color: var(--text-muted);"></i>
+                        <input type="text" id="master-cust-search" placeholder="Search customers by name, address, or phone..." oninput="onSearchCustomerInput()" style="border: none; outline: none; width: 100%; font-size: 14px; font-family: 'Inter', sans-serif;">
+                        <button id="master-cust-clear-search" onclick="clearCustomerSearch()" style="display:none; background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:14px;"><i class="fa-solid fa-xmark"></i></button>
+                    </div>
+                    <div style="display:inline-flex; background:#f1f5f9; padding:4px; border-radius:10px; border:1px solid var(--border);">
+                        <button id="btn-cust-list-view" onclick="switchMasterCustomerView('list')" class="btn btn-primary" style="padding:7px 14px; font-size:13px; border-radius:8px;"><i class="fa-solid fa-list"></i> List View</button>
+                        <button id="btn-cust-map-view" onclick="switchMasterCustomerView('map')" class="btn btn-outline" style="padding:7px 14px; font-size:13px; border-radius:8px; border:none; background:transparent;"><i class="fa-solid fa-map-location-dot"></i> Map View</button>
+                    </div>
+                </div>
+
+                <!-- Color-Coded Customer Distribution Map View (No Route Polylines) -->
+                <div id="master-customer-map-wrapper" style="display:none; margin-bottom:16px;">
+                    <div style="background:white; border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:12px; box-shadow:var(--shadow-soft);">
+                        <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; margin-bottom:10px;">
+                            <div style="font-weight:700; font-size:14px; color:var(--text-main);">Customer Distribution by Saved Route</div>
+                            <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+                                <button id="map-filter-all" onclick="setCustomerMapFilter('ALL')" class="btn btn-primary" style="padding:5px 12px; font-size:12px; border-radius:20px;">Show All</button>
+                                <button id="map-filter-unassigned" onclick="setCustomerMapFilter('UNASSIGNED')" class="btn btn-outline" style="padding:5px 12px; font-size:12px; border-radius:20px; background:white;">Unassigned Only</button>
+                                <span id="map-missing-coords-badge" style="font-size:12px; background:#f8fafc; border:1px solid var(--border); padding:4px 10px; border-radius:20px; color:var(--text-muted);">No coordinates: 0</span>
+                            </div>
+                        </div>
+                        <div id="master-customer-map-legend" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;"></div>
+                    </div>
+                    <div id="master-customer-map" style="height:520px; width:100%; border-radius:12px; border:1px solid var(--border); overflow:hidden; background:#f8fafc;"></div>
                 </div>
 
                 <div class="driver-list" id="master-customer-list">
@@ -1750,6 +1772,7 @@
                         data.templates.forEach(t => {
                             let actionBtns = `<button onclick="viewTemplate(${t.id})" class="btn btn-outline" style="padding:8px 14px; font-size:13px; background:white;"><i class="fa-solid fa-map-location-dot"></i> View Stops & Map</button>`;
                             if (canDeploy) actionBtns += `<button onclick="deployTemplate(${t.id})" class="btn btn-primary" style="padding:8px 16px; font-size:14px;"><i class="fa-solid fa-paper-plane"></i> Deploy</button>`;
+                            if (canDeploy) actionBtns += `<button onclick="assignTemplateToDriverPrompt(${t.id}, '${String(t.name).replace(/'/g, '')}')" class="btn btn-outline" style="padding:8px 14px; font-size:13px; background:white;"><i class="fa-solid fa-user-check"></i> Assign Driver</button>`;
                             if (canEdit) actionBtns += `<button onclick="editTemplate(${t.id})" class="btn btn-outline" style="padding:8px 16px; font-size:14px; background:white;"><i class="fa-solid fa-pen"></i> Edit</button>`;
                             if (canDelete) actionBtns += `<button onclick="deleteTemplate(${t.id})" style="background:none; border:none; color:var(--red, #ef4444); cursor:pointer; font-size:16px; padding:4px;" title="Delete Template"><i class="fa-solid fa-trash-can"></i></button>`;
 
@@ -2846,6 +2869,9 @@ Do you want to proceed and apply these changes permanently?`;
                 if (res.ok && data.success) {
                     closeEditCustomerModal();
                     loadMasterCustomers();
+                    if (window._masterCustomerMapViewActive) {
+                        loadMasterCustomerMapData();
+                    }
                 } else {
                     errDiv.innerText = data.error || data.message || 'Error updating customer';
                     errDiv.style.display = 'block';
@@ -2856,6 +2882,211 @@ Do you want to proceed and apply these changes permanently?`;
             } finally {
                 btn.disabled = false;
                 btn.innerHTML = '<i class="fa-solid fa-floppy-disk"></i> Save Changes';
+            }
+        }
+
+        window._masterCustomerMapViewActive = false;
+        let _masterCustomerMap = null;
+        let _masterCustomerMapLayer = null;
+        let _masterCustomerMapPayload = null;
+        let _masterCustomerMapFilter = 'ALL'; // 'ALL' | 'UNASSIGNED' | Set of visible templateIds
+        let _visibleMapTemplateIds = new Set();
+
+        function switchMasterCustomerView(mode) {
+            const listEl = document.getElementById('master-customer-list');
+            const pagEl = document.getElementById('master-cust-pagination');
+            const mapWrap = document.getElementById('master-customer-map-wrapper');
+            const btnList = document.getElementById('btn-cust-list-view');
+            const btnMap = document.getElementById('btn-cust-map-view');
+            const isMap = (mode === 'map');
+            window._masterCustomerMapViewActive = isMap;
+
+            if (listEl) listEl.style.display = isMap ? 'none' : 'block';
+            if (pagEl) pagEl.style.display = isMap ? 'none' : 'flex';
+            if (mapWrap) mapWrap.style.display = isMap ? 'block' : 'none';
+            if (btnList) {
+                btnList.className = isMap ? 'btn btn-outline' : 'btn btn-primary';
+                btnList.style.border = isMap ? 'none' : '';
+                btnList.style.background = isMap ? 'transparent' : '';
+            }
+            if (btnMap) {
+                btnMap.className = isMap ? 'btn btn-primary' : 'btn btn-outline';
+                btnMap.style.border = isMap ? '' : 'none';
+                btnMap.style.background = isMap ? '' : 'transparent';
+            }
+            if (isMap) {
+                initMasterCustomerMapIfNeeded();
+                loadMasterCustomerMapData();
+            }
+        }
+
+        function initMasterCustomerMapIfNeeded() {
+            if (_masterCustomerMap || typeof L === 'undefined') return;
+            const el = document.getElementById('master-customer-map');
+            if (!el) return;
+            _masterCustomerMap = L.map('master-customer-map').setView([23.0225, 72.5714], 12);
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                maxZoom: 19,
+                attribution: '&copy; OpenStreetMap contributors'
+            }).addTo(_masterCustomerMap);
+            _masterCustomerMapLayer = L.layerGroup().addTo(_masterCustomerMap);
+        }
+
+        function loadMasterCustomerMapData() {
+            const q = document.getElementById('master-cust-search') ? document.getElementById('master-cust-search').value.trim() : '';
+            let url = '/api/master_customers/map_data';
+            if (q) url += `?q=${encodeURIComponent(q)}`;
+            fetch(url)
+                .then(r => r.json())
+                .then(data => {
+                    if (!data || !data.success) return;
+                    _masterCustomerMapPayload = data;
+                    _visibleMapTemplateIds = new Set((data.templates || []).map(t => t.id));
+                    renderMasterCustomerMapLegend();
+                    renderMasterCustomerMapPins(true);
+                })
+                .catch(e => console.error('Failed to load customer map data:', e));
+        }
+
+        function setCustomerMapFilter(mode) {
+            _masterCustomerMapFilter = mode;
+            const btnAll = document.getElementById('map-filter-all');
+            const btnUn = document.getElementById('map-filter-unassigned');
+            if (btnAll) {
+                btnAll.className = mode === 'ALL' ? 'btn btn-primary' : 'btn btn-outline';
+                btnAll.style.background = mode === 'ALL' ? '' : 'white';
+            }
+            if (btnUn) {
+                btnUn.className = mode === 'UNASSIGNED' ? 'btn btn-primary' : 'btn btn-outline';
+                btnUn.style.background = mode === 'UNASSIGNED' ? '' : 'white';
+            }
+            if (mode === 'ALL' && _masterCustomerMapPayload) {
+                _visibleMapTemplateIds = new Set((_masterCustomerMapPayload.templates || []).map(t => t.id));
+            }
+            renderMasterCustomerMapLegend();
+            renderMasterCustomerMapPins(false);
+        }
+
+        function toggleCustomerMapTemplate(tplId) {
+            if (_masterCustomerMapFilter !== 'CUSTOM') {
+                _masterCustomerMapFilter = 'CUSTOM';
+                _visibleMapTemplateIds = new Set([tplId]);
+            } else if (_visibleMapTemplateIds.has(tplId)) {
+                _visibleMapTemplateIds.delete(tplId);
+            } else {
+                _visibleMapTemplateIds.add(tplId);
+            }
+            renderMasterCustomerMapLegend();
+            renderMasterCustomerMapPins(false);
+        }
+
+        function renderMasterCustomerMapLegend() {
+            const legendEl = document.getElementById('master-customer-map-legend');
+            const missEl = document.getElementById('map-missing-coords-badge');
+            if (!_masterCustomerMapPayload || !legendEl) return;
+            const d = _masterCustomerMapPayload;
+            if (missEl) missEl.innerText = `No coordinates: ${d.missing_coords_count || 0}`;
+
+            let html = (d.templates || []).map(t => {
+                const active = (_masterCustomerMapFilter === 'ALL') || (_masterCustomerMapFilter === 'CUSTOM' && _visibleMapTemplateIds.has(t.id));
+                return `
+                    <button onclick="toggleCustomerMapTemplate(${t.id})" style="display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:20px; border:1px solid ${active ? t.color : '#cbd5e1'}; background:${active ? '#ffffff' : '#f1f5f9'}; opacity:${active ? '1' : '0.55'}; cursor:pointer; font-size:12px; font-weight:600; color:#0f172a;">
+                        <span style="width:10px; height:10px; border-radius:50%; background:${t.color}; display:inline-block;"></span>
+                        <span>${escapeHtml(t.name)}</span>
+                        <span style="color:#64748b;">(${t.count})</span>
+                    </button>`;
+            }).join('');
+
+            html += `
+                <button onclick="setCustomerMapFilter('UNASSIGNED')" style="display:inline-flex; align-items:center; gap:6px; padding:4px 10px; border-radius:20px; border:1px solid ${d.unassigned_color}; background:white; cursor:pointer; font-size:12px; font-weight:600; color:#0f172a;">
+                    <span style="width:10px; height:10px; border-radius:50%; background:${d.unassigned_color}; display:inline-block;"></span>
+                    <span>Unassigned</span>
+                    <span style="color:#64748b;">(${d.unassigned_count || 0})</span>
+                </button>`;
+            legendEl.innerHTML = html;
+        }
+
+        function renderMasterCustomerMapPins(shouldFitBounds) {
+            if (!_masterCustomerMap || !_masterCustomerMapLayer || !_masterCustomerMapPayload) return;
+            _masterCustomerMap.invalidateSize();
+            _masterCustomerMapLayer.clearLayers();
+            const bounds = [];
+
+            (_masterCustomerMapPayload.customers || []).forEach(c => {
+                if (!c.has_coords || c.lat == null || c.lng == null) return;
+                if (_masterCustomerMapFilter === 'UNASSIGNED' && c.is_assigned) return;
+                if (_masterCustomerMapFilter === 'CUSTOM') {
+                    const hasMatch = (c.template_ids || []).some(tid => _visibleMapTemplateIds.has(tid));
+                    if (!hasMatch) return;
+                }
+
+                const borderColor = c.is_multi_template ? '#0f172a' : '#ffffff';
+                const marker = L.circleMarker([c.lat, c.lng], {
+                    radius: c.is_multi_template ? 8 : 7,
+                    fillColor: c.primary_color,
+                    color: borderColor,
+                    weight: c.is_multi_template ? 3 : 2,
+                    opacity: 1,
+                    fillOpacity: 0.9
+                });
+
+                const routeNamesText = c.template_names && c.template_names.length > 0
+                    ? c.template_names.map(n => escapeHtml(n)).join(', ')
+                    : 'Unassigned';
+                const statusText = c.is_multi_template
+                    ? `Assigned (${c.template_names.length} routes)`
+                    : (c.is_assigned ? 'Assigned' : 'Unassigned');
+
+                const popupHtml = `
+                    <div style="min-width:190px; font-family:Inter, sans-serif;">
+                        <div style="font-weight:700; font-size:14px; color:#0f172a; margin-bottom:4px;">${escapeHtml(c.name)}</div>
+                        <div style="font-size:12px; color:#475569; margin-bottom:4px;">${escapeHtml(c.address || 'No address')}</div>
+                        ${c.phone ? `<div style="font-size:12px; color:#475569; margin-bottom:4px;">Phone: ${escapeHtml(c.phone)}</div>` : ''}
+                        <div style="font-size:12px; margin-bottom:4px;"><b>Routes:</b> ${routeNamesText}</div>
+                        <div style="font-size:11px; color:#64748b; margin-bottom:8px;"><b>Status:</b> ${statusText}</div>
+                        <button onclick="editMasterCustomer(${c.id})" class="btn btn-primary" style="width:100%; padding:5px 10px; font-size:12px;">Edit Customer</button>
+                    </div>`;
+                marker.bindPopup(popupHtml);
+                marker.addTo(_masterCustomerMapLayer);
+                bounds.push([c.lat, c.lng]);
+            });
+
+            if (shouldFitBounds && bounds.length > 0) {
+                try { _masterCustomerMap.fitBounds(bounds, { padding: [32, 32], maxZoom: 15 }); } catch (e) {}
+            }
+        }
+
+        async function assignTemplateToDriverPrompt(templateId, templateName) {
+            try {
+                const drvRes = await fetch('/api/drivers');
+                const drvData = await drvRes.json();
+                const drivers = Array.isArray(drvData.drivers) ? drvData.drivers : [];
+                if (drivers.length === 0) {
+                    alert('No drivers found.');
+                    return;
+                }
+                const listStr = drivers.map(d => `${d.id}: ${d.name || d.username} (Truck ${d.truck_id || 'None'})`).join('\n');
+                const chosenId = prompt(`Assign "${templateName}" to which Driver ID?\n\n${listStr}`);
+                if (!chosenId) return;
+                const dayLabel = prompt(`Enter day label for "${templateName}" (e.g. Tuesday, Wednesday, Thursday):`, templateName);
+                if (!dayLabel) return;
+                const res = await fetch('/api/admin/driver_assignments', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        driver_id: parseInt(chosenId, 10),
+                        template_id: templateId,
+                        day_label: dayLabel.trim()
+                    })
+                });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    alert(data.error || 'Failed to assign route.');
+                    return;
+                }
+                alert(`Assigned "${templateName}" (${data.assignment.day_label}) to driver successfully.`);
+            } catch (e) {
+                alert('Error assigning route: ' + e.message);
             }
         }
 

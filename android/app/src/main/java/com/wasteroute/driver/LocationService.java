@@ -127,17 +127,14 @@ public class LocationService extends Service {
     }
 
     /**
-     * Immediately halts all active tracking threads, listeners, tokens, and sync timers on explicit logout.
+     * Stops active tracking threads, location updates, sync manager, and foreground service
+     * without clearing driver login credentials (used when the final stop of a route completes).
      */
-    public static void forceStopFromLogout() {
-        ForegroundServiceGuard.clearCachedTokens();
+    public static void stopTrackingOnly() {
         LocationService instance = activeInstance;
         if (instance != null) {
             instance.isRunning = false;
             instance.isForegroundStarted = false;
-            instance.flaskToken = null;
-            instance.idToken = null;
-            instance.tokenExpiresAt = 0L;
             if (instance.syncManager != null) {
                 instance.syncManager.unregister();
             }
@@ -160,6 +157,20 @@ public class LocationService extends Service {
                 instance.stopSelf();
             } catch (Exception ignored) {}
         }
+    }
+
+    /**
+     * Immediately halts all active tracking threads, listeners, tokens, and sync timers on explicit logout.
+     */
+    public static void forceStopFromLogout() {
+        ForegroundServiceGuard.clearCachedTokens();
+        LocationService instance = activeInstance;
+        if (instance != null) {
+            instance.flaskToken = null;
+            instance.idToken = null;
+            instance.tokenExpiresAt = 0L;
+        }
+        stopTrackingOnly();
     }
 
     @Override
@@ -907,6 +918,16 @@ public class LocationService extends Service {
                 Log.w(TAG, "[GPS_DIAG] Backend heartbeat (" + statusStr + ", locAvail=" + locationAvailable + ") -> HTTP " + code);
             } else {
                 Log.d(TAG, "[GPS_DIAG] Backend heartbeat (" + statusStr + ", locAvail=" + locationAvailable + ") -> HTTP " + code);
+                if (!"offline".equalsIgnoreCase(statusStr)) {
+                    try (InputStream is = conn.getInputStream();
+                         java.util.Scanner sc = new java.util.Scanner(is, "UTF-8").useDelimiter("\\A")) {
+                        String respStr = sc.hasNext() ? sc.next() : "";
+                        if (respStr.contains("\"route_completed\":true") || respStr.contains("\"route_completed\": true")) {
+                            Log.i(TAG, "[AUTO-OFFLINE] Backend confirmed route completed; stopping LocationService tracking.");
+                            stopTrackingOnly();
+                        }
+                    } catch (Exception ignored) {}
+                }
             }
         } catch (Exception e) {
             Log.w(TAG, "Backend heartbeat error: " + e.getMessage());
