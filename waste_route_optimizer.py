@@ -495,6 +495,7 @@ class DriverRouteAssignment(db.Model):
     snapshot_template_id = db.Column(db.Integer, nullable=True, index=True)
     route_name = db.Column(db.String(200), nullable=False)
     status = db.Column(db.String(24), nullable=False, default='ASSIGNED', index=True)  # ASSIGNED | IN_PROGRESS | COMPLETED
+    route_date = db.Column(db.String(20), nullable=True, index=True)  # YYYY-MM-DD actual route date
     route_session_id = db.Column(db.String(64), nullable=True, index=True)
     is_active_session = db.Column(db.Boolean, default=False, nullable=False, index=True)
     assigned_at = db.Column(db.DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc), nullable=False)
@@ -502,6 +503,12 @@ class DriverRouteAssignment(db.Model):
     completed_at = db.Column(db.DateTime, nullable=True)
 
     def to_dict(self):
+        eff_route_dt = self.route_date or (
+            self.started_at.strftime('%Y-%m-%d') if self.started_at
+            else (self.assigned_at.strftime('%Y-%m-%d') if self.assigned_at else None)
+        )
+        comp_date = self.completed_at.strftime('%Y-%m-%d') if self.completed_at else None
+        comp_time = self.completed_at.strftime('%H:%M:%S') if self.completed_at else None
         return {
             'id': self.id,
             'driver_id': self.driver_id,
@@ -511,6 +518,9 @@ class DriverRouteAssignment(db.Model):
             'snapshot_template_id': self.snapshot_template_id,
             'route_name': self.route_name,
             'status': self.status,
+            'route_date': eff_route_dt,
+            'completion_date': comp_date,
+            'completion_time': comp_time,
             'route_session_id': self.route_session_id,
             'is_active_session': bool(self.is_active_session),
             'assigned_at': self.assigned_at.isoformat() if self.assigned_at else None,
@@ -1296,6 +1306,7 @@ with app.app_context():
         "ALTER TABLE driver_live_states ADD COLUMN completed_route_session_id VARCHAR(64);",
         "ALTER TABLE driver_live_states ADD COLUMN completed_token_jti VARCHAR(64);",
         "ALTER TABLE driver_live_states ADD COLUMN route_completed_at BIGINT DEFAULT 0 NOT NULL;",
+        "ALTER TABLE driver_route_assignments ADD COLUMN route_date VARCHAR(20);",
     ):
         try:
             db.session.execute(text(_dls_col_sql))
@@ -1310,6 +1321,7 @@ with app.app_context():
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_saved_templates_assigned ON saved_templates (is_assigned_instance);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_route_deployments_status ON route_deployments (status);"))
         db.session.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_route_deployments_single_active ON route_deployments (status) WHERE status = 'ACTIVE';"))
+        db.session.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_driver_active_route_session ON driver_route_assignments (driver_id) WHERE status = 'IN_PROGRESS' AND is_active_session = 1;"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_assignment_outbox_driver_id ON assignment_outbox (driver_id);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_assignment_outbox_status ON assignment_outbox (status);"))
         db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_truck_telemetry_truck_capture ON truck_telemetry_history (truck_id, capture_time);"))
@@ -6582,23 +6594,22 @@ def assign_driver():
             meta_rows = Metadata.query.all()
             meta_dict = {m.key: m.value for m in meta_rows}
 
+            new_snap_needed = True
+            day_lbl = _extract_day_label(template_name)
             if driver.assigned_template_id:
                 old_inst = db.session.get(SavedTemplate, driver.assigned_template_id)
-                if old_inst and getattr(old_inst, 'is_assigned_instance', False):
+                in_use_by_other = DriverRouteAssignment.query.filter(
+                    DriverRouteAssignment.driver_id == driver.id,
+                    DriverRouteAssignment.snapshot_template_id == driver.assigned_template_id,
+                    DriverRouteAssignment.day_label != day_lbl,
+                    DriverRouteAssignment.status.in_(['ASSIGNED', 'IN_PROGRESS'])
+                ).first()
+                if old_inst and getattr(old_inst, 'is_assigned_instance', False) and not in_use_by_other:
                     old_inst.name = template_name
                     old_inst.metadata_json = json.dumps(meta_dict)
                     old_inst.customers_json = json.dumps(cust_list)
-                else:
-                    auto_t = SavedTemplate(
-                        name=template_name,
-                        metadata_json=json.dumps(meta_dict),
-                        customers_json=json.dumps(cust_list),
-                        is_assigned_instance=True
-                    )
-                    db.session.add(auto_t)
-                    db.session.flush()
-                    driver.assigned_template_id = auto_t.id
-            else:
+                    new_snap_needed = False
+            if new_snap_needed:
                 auto_t = SavedTemplate(
                     name=template_name,
                     metadata_json=json.dumps(meta_dict),
@@ -6609,12 +6620,14 @@ def assign_driver():
                 db.session.flush()
                 driver.assigned_template_id = auto_t.id
 
-            # Record/update independent DriverRouteAssignment and clear any completed-route GPS lock
+            # Record/update independent DriverRouteAssignment without overwriting another active IN_PROGRESS route
             new_route_sess_id = uuid.uuid4().hex
-            day_lbl = _extract_day_label(template_name)
-            DriverRouteAssignment.query.filter_by(driver_id=driver.id, is_active_session=True).update(
-                {DriverRouteAssignment.is_active_session: False}, synchronize_session=False
-            )
+            other_in_progress = DriverRouteAssignment.query.filter(
+                DriverRouteAssignment.driver_id == driver.id,
+                DriverRouteAssignment.day_label != day_lbl,
+                DriverRouteAssignment.status == 'IN_PROGRESS',
+                DriverRouteAssignment.is_active_session == True
+            ).first()
             existing_da = DriverRouteAssignment.query.filter(
                 DriverRouteAssignment.driver_id == driver.id,
                 DriverRouteAssignment.day_label == day_lbl,
@@ -6624,11 +6637,15 @@ def assign_driver():
                 existing_da.truck_id = truck_id
                 existing_da.snapshot_template_id = driver.assigned_template_id
                 existing_da.route_name = template_name
-                existing_da.status = 'IN_PROGRESS'
-                existing_da.route_session_id = new_route_sess_id
-                existing_da.is_active_session = True
-                existing_da.started_at = datetime.datetime.now(datetime.timezone.utc)
+                if not other_in_progress:
+                    existing_da.status = 'IN_PROGRESS'
+                    existing_da.route_session_id = new_route_sess_id
+                    existing_da.is_active_session = True
+                    existing_da.started_at = datetime.datetime.now(datetime.timezone.utc)
+                    if not existing_da.route_date:
+                        existing_da.route_date = existing_da.started_at.strftime('%Y-%m-%d')
             else:
+                now_assign_dt = datetime.datetime.now(datetime.timezone.utc)
                 db.session.add(DriverRouteAssignment(
                     driver_id=driver.id,
                     truck_id=truck_id,
@@ -6636,13 +6653,14 @@ def assign_driver():
                     source_template_id=int(curr.value) if (curr and curr.value and str(curr.value).isdigit()) else None,
                     snapshot_template_id=driver.assigned_template_id,
                     route_name=template_name,
-                    status='IN_PROGRESS',
-                    route_session_id=new_route_sess_id,
-                    is_active_session=True,
-                    started_at=datetime.datetime.now(datetime.timezone.utc)
+                    status='ASSIGNED' if other_in_progress else 'IN_PROGRESS',
+                    route_date=now_assign_dt.strftime('%Y-%m-%d'),
+                    route_session_id=None if other_in_progress else new_route_sess_id,
+                    is_active_session=False if other_in_progress else True,
+                    started_at=None if other_in_progress else now_assign_dt
                 ))
             drv_live = db.session.get(DriverLiveState, driver.id)
-            if drv_live:
+            if drv_live and not other_in_progress:
                 drv_live.active_route_session_id = new_route_sess_id
                 drv_live.completed_route_session_id = None
                 drv_live.completed_token_jti = None
@@ -7033,6 +7051,17 @@ def get_data():
     if not end_coords:
         end_coords = ['23.0225, 72.5714']
         
+    unassigned_meta_list = []
+    if 'unassigned_routes' in metadata and metadata['unassigned_routes']:
+        try:
+            unassigned_meta_list = json.loads(metadata['unassigned_routes'])
+        except Exception:
+            unassigned_meta_list = []
+    ua_keys_filter = [
+        u.get('route_key') for u in unassigned_meta_list
+        if isinstance(u, dict) and u.get('route_key')
+    ]
+
     query = Customer.query
     ws_trucks_filter = None
     if req_truck_id:
@@ -7049,10 +7078,15 @@ def get_data():
             ws_trucks = json.loads(metadata['workspace_truck_ids'])
             if ws_trucks is not None:
                 ws_trucks_filter = [int(t) for t in ws_trucks if t is not None]
+                ua_cond = (
+                    db.and_(Customer.truck_id.is_(None), Customer.deployed_route_key.in_(ua_keys_filter))
+                    if (metadata.get('is_from_template') == 'true' and ua_keys_filter)
+                    else Customer.truck_id.is_(None)
+                )
                 if ws_trucks_filter:
-                    query = query.filter(db.or_(Customer.truck_id.is_(None), Customer.truck_id.in_(ws_trucks_filter)))
+                    query = query.filter(db.or_(ua_cond, Customer.truck_id.in_(ws_trucks_filter)))
                 else:
-                    query = query.filter(Customer.truck_id.is_(None))
+                    query = query.filter(ua_cond)
         except Exception:
             pass
 
@@ -7064,12 +7098,6 @@ def get_data():
         if dd.get('truck_id') is not None and dd.get('assigned_template_id'):
             driver_by_truck[int(dd['truck_id'])] = dd
 
-    unassigned_meta_list = []
-    if 'unassigned_routes' in metadata and metadata['unassigned_routes']:
-        try:
-            unassigned_meta_list = json.loads(metadata['unassigned_routes'])
-        except Exception:
-            unassigned_meta_list = []
     unassigned_meta_by_key = {
         u.get('route_key'): u for u in unassigned_meta_list
         if isinstance(u, dict) and u.get('route_key')
@@ -8924,81 +8952,131 @@ def get_assigned_routes():
             pass
         print("sync_firebase_to_sql error in get_assigned_routes:", e)
 
-    try:
-        drivers = User.query.filter(User.assigned_template_id != None, User.truck_id != None).all()
-    except Exception as e:
-        try:
-            db.session.rollback()
-        except Exception:
-            pass
-        drivers = User.query.filter(User.assigned_template_id != None, User.truck_id != None).all()
-    
     res = []
-    for d in drivers:
-        try:
-            t = db.session.get(SavedTemplate, d.assigned_template_id)
-        except Exception as e:
-            db.session.rollback()
-            t = None
+    seen_driver_snapshots = set()
+    drivers_with_assignments = set()
+
+    # 1. Return ALL active/upcoming DriverRouteAssignment rows (supports multiple routes per driver)
+    active_assignments = DriverRouteAssignment.query.filter(
+        DriverRouteAssignment.status.in_(['ASSIGNED', 'IN_PROGRESS'])
+    ).order_by(DriverRouteAssignment.driver_id.asc(), DriverRouteAssignment.id.asc()).all()
+
+    for da in active_assignments:
+        drv = db.session.get(User, da.driver_id)
+        if not drv or not getattr(drv, 'is_active', True):
+            continue
+        drivers_with_assignments.add(drv.id)
+        eff_truck_id = drv.truck_id if drv.truck_id is not None else da.truck_id
+        snap = db.session.get(SavedTemplate, da.snapshot_template_id) if da.snapshot_template_id else None
+        if snap:
+            seen_driver_snapshots.add((drv.id, snap.id))
+
+        total_stops = 0
+        pending_stops = 0
+        if da.is_active_session and da.status == 'IN_PROGRESS' and eff_truck_id is not None:
+            stops_q = Customer.query.filter(Customer.truck_id == int(eff_truck_id), Customer.id > -1000).all()
+            if not stops_q and snap and snap.customers_json:
+                try:
+                    t_custs = json.loads(snap.customers_json or '[]')
+                except Exception:
+                    t_custs = []
+                if t_custs:
+                    existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
+                    max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
+                    if max_id < 0:
+                        max_id = 0
+                    max_id_tracker = [max_id]
+                    for c in t_custs:
+                        raw_id = int(c['id'])
+                        is_depot = (raw_id <= -1000 or c.get('name') == 'End Location / Depot')
+                        cid = allocate_customer_id(raw_id, is_depot, int(eff_truck_id), existing_ids, max_id_tracker)
+                        db.session.add(Customer(
+                            id=cid, name=c.get('name', 'Stop'), phone=c.get('phone'), address=c.get('address'),
+                            location_url=c.get('location_url'), lat=c.get('lat'), lng=c.get('lng'),
+                            status=c.get('status', 'PENDING'), truck_id=int(eff_truck_id), stop_number=c.get('stop_number'),
+                            confirmation=c.get('confirmation', 'NOT_CONFIRMED'),
+                            deliver_bag=bool(c.get('deliver_bag', False)),
+                            customer_status=c.get('customer_status', 'ACTIVE')
+                        ))
+                    db.session.commit()
+                    stops_q = Customer.query.filter(Customer.truck_id == int(eff_truck_id), Customer.id > -1000).all()
+            total_stops = len(stops_q)
+            pending_stops = len([c for c in stops_q if _is_actionable_pending_stop(c)])
+            if total_stops > 0 and pending_stops == 0:
+                da.status = 'COMPLETED'
+                da.is_active_session = False
+                if not da.completed_at:
+                    da.completed_at = datetime.datetime.now(datetime.timezone.utc)
+                if drv.assigned_template_id == da.snapshot_template_id:
+                    drv.assigned_template_id = None
+                continue
+        elif snap and snap.customers_json:
+            try:
+                t_custs = [
+                    c for c in json.loads(snap.customers_json or '[]')
+                    if int(c.get('id') or 0) > -1000 and c.get('name') != 'End Location / Depot'
+                ]
+            except Exception:
+                t_custs = []
+            total_stops = len(t_custs)
+            pending_stops = len([
+                c for c in t_custs
+                if (c.get('status') or 'PENDING').upper() == 'PENDING'
+                and not ((c.get('confirmation') or '').upper() == 'CANCELLED' and not bool(c.get('deliver_bag', False)))
+            ])
+
+        res.append({
+            'id': snap.id if snap else da.id,
+            'assignment_id': da.id,
+            'name': da.route_name or (snap.name if snap else f"{da.day_label} Route"),
+            'day_label': da.day_label,
+            'status': da.status,
+            'is_active_session': bool(da.is_active_session),
+            'stops_count': total_stops,
+            'pending_stops_count': pending_stops,
+            'driver_id': drv.id,
+            'driver_name': drv.name or drv.username,
+            'truck_id': eff_truck_id,
+            'truck_ids': [eff_truck_id] if eff_truck_id is not None else []
+        })
+
+    # 2. Legacy fallback for drivers with User.assigned_template_id but no DriverRouteAssignment record
+    try:
+        legacy_drivers = User.query.filter(User.assigned_template_id != None, User.truck_id != None).all()
+    except Exception:
+        db.session.rollback()
+        legacy_drivers = User.query.filter(User.assigned_template_id != None, User.truck_id != None).all()
+
+    for d in legacy_drivers:
+        if (d.id, d.assigned_template_id) in seen_driver_snapshots:
+            continue
+        t = db.session.get(SavedTemplate, d.assigned_template_id)
         if not t:
             d.assigned_template_id = None
             continue
-
-        # Real stops for this truck
-        total_stops = Customer.query.filter(Customer.truck_id == d.truck_id, Customer.id > -1000).count()
-        pending_stops = Customer.query.filter(Customer.truck_id == d.truck_id, Customer.id > -1000, Customer.status == 'PENDING').count()
-        
-        # Self-heal / recover if stops were missing from Customer table
-        if total_stops == 0 and t and t.customers_json:
-            import json
-            try:
-                t_custs = json.loads(t.customers_json or '[]')
-            except:
-                t_custs = []
-            if len(t_custs) > 0:
-                db.session.flush()
-                existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
-                max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
-                if max_id < 0:
-                    max_id = 0
-                max_id_tracker = [max_id]
-                for c in t_custs:
-                    raw_id = int(c['id'])
-                    is_depot = (raw_id <= -1000 or c.get('name') == 'End Location / Depot')
-                    cid = allocate_customer_id(raw_id, is_depot, d.truck_id, existing_ids, max_id_tracker)
-                    new_cust = Customer(
-                        id=cid, name=c['name'], phone=c.get('phone'), address=c.get('address'),
-                        location_url=c.get('location_url'), lat=c['lat'], lng=c['lng'],
-                        status=c.get('status', 'PENDING'), truck_id=d.truck_id, stop_number=c.get('stop_number'),
-                        confirmation=c.get('confirmation', 'NOT_CONFIRMED'),
-                        deliver_bag=bool(c.get('deliver_bag', False)),
-                        customer_status=c.get('customer_status', 'ACTIVE')
-                    )
-                    db.session.add(new_cust)
-                db.session.commit()
-                total_stops = Customer.query.filter(Customer.truck_id == d.truck_id, Customer.id > -1000).count()
-                pending_stops = Customer.query.filter(Customer.truck_id == d.truck_id, Customer.id > -1000, Customer.status == 'PENDING').count()
-
-        # If all stops on the route are completed or skipped (0 pending left):
-        # The route is finished! Automatically clear the driver's assignment so it disappears from Assigned Routes!
+        stops_q = Customer.query.filter(Customer.truck_id == d.truck_id, Customer.id > -1000).all()
+        total_stops = len(stops_q)
+        pending_stops = len([c for c in stops_q if _is_actionable_pending_stop(c)])
         if total_stops > 0 and pending_stops == 0:
-            if d.assigned_template_id:
-                old_inst = db.session.get(SavedTemplate, d.assigned_template_id)
-                if old_inst and getattr(old_inst, 'is_assigned_instance', False):
-                    db.session.delete(old_inst)
+            if getattr(t, 'is_assigned_instance', False):
+                db.session.delete(t)
             d.assigned_template_id = None
             continue
-
         res.append({
             'id': t.id,
+            'assignment_id': None,
             'name': t.name,
+            'day_label': _extract_day_label(t.name),
+            'status': 'IN_PROGRESS',
+            'is_active_session': True,
             'stops_count': total_stops,
             'pending_stops_count': pending_stops,
+            'driver_id': d.id,
             'driver_name': d.name or d.username,
             'truck_id': d.truck_id,
             'truck_ids': [d.truck_id]
         })
-        
+
     db.session.commit()
     return jsonify({'success': True, 'assigned_routes': res})
 
@@ -9007,6 +9085,48 @@ def get_assigned_routes():
 def unassign_route():
     import json
     data = request.get_json(silent=True) or {}
+    template_id = data.get('template_id')
+    truck_id = data.get('truck_id')
+    route_key = data.get('route_key')
+    assignment_id = data.get('assignment_id')
+
+    if assignment_id is not None and str(assignment_id).strip() not in ('', 'null', 'None'):
+        try:
+            da = db.session.get(DriverRouteAssignment, int(assignment_id))
+        except (ValueError, TypeError):
+            da = None
+        if not da:
+            return jsonify({'success': False, 'error': 'Assignment not found'}), 404
+        drv = db.session.get(User, da.driver_id)
+        snap_id = da.snapshot_template_id
+        was_active = bool(da.is_active_session and da.status == 'IN_PROGRESS')
+        eff_tid = (drv.truck_id if drv and drv.truck_id is not None else da.truck_id)
+        db.session.delete(da)
+        db.session.flush()
+        if drv and drv.assigned_template_id == snap_id:
+            drv.assigned_template_id = None
+        if snap_id:
+            still_ref = DriverRouteAssignment.query.filter_by(snapshot_template_id=snap_id).first()
+            snap_obj = db.session.get(SavedTemplate, snap_id)
+            if not still_ref and snap_obj and getattr(snap_obj, 'is_assigned_instance', False):
+                db.session.delete(snap_obj)
+        if was_active and eff_tid is not None:
+            Customer.query.filter_by(truck_id=int(eff_tid)).delete(synchronize_session=False)
+            drv_live = db.session.get(DriverLiveState, drv.id) if drv else None
+            if drv_live:
+                drv_live.active_route_session_id = None
+        db.session.commit()
+        if was_active and eff_tid is not None:
+            try:
+                import requests
+                id_token = get_firebase_token()
+                if id_token:
+                    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                    requests.delete(f"{firebase_url}/routes/route_{int(eff_tid)}.json?{get_firebase_auth_param(id_token)}", timeout=4)
+            except Exception as fb_err:
+                app.logger.debug(f"Unassign assignment Firebase note: {fb_err}")
+        recompute_route_metrics()
+        return jsonify({'success': True})
     template_id = data.get('template_id')
     truck_id = data.get('truck_id')
     route_key = data.get('route_key')
@@ -9277,6 +9397,7 @@ def create_admin_driver_assignment():
         snapshot_template_id=snap.id,
         route_name=tpl.name,
         status='ASSIGNED',
+        route_date=(str(data.get('route_date') or '').strip()[:20] or datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')),
         is_active_session=False
     )
     db.session.add(da)
@@ -9313,7 +9434,11 @@ def api_driver_routes():
         except (ValueError, TypeError):
             pass
 
-    rows = DriverRouteAssignment.query.filter_by(driver_id=target_driver_id).order_by(DriverRouteAssignment.id.asc()).all()
+    q = DriverRouteAssignment.query.filter_by(driver_id=target_driver_id)
+    # Drivers only see currently actionable assignments (ASSIGNED / IN_PROGRESS), never COMPLETED history
+    if (caller.role or '').upper() != 'ADMIN' or not request.args.get('include_completed'):
+        q = q.filter(DriverRouteAssignment.status.in_(['ASSIGNED', 'IN_PROGRESS']))
+    rows = q.order_by(DriverRouteAssignment.id.asc()).all()
     assigned_list = [r.to_dict() for r in rows]
     active_row = next((r for r in rows if r.is_active_session and r.status == 'IN_PROGRESS'), None)
     return jsonify({
@@ -9340,6 +9465,8 @@ def api_driver_route_detail(assign_id):
         return jsonify({'success': False, 'error': 'This route has not been assigned to you yet. Please contact your administrator.'}), 404
     if (caller.role or '').upper() != 'ADMIN' and da.driver_id != caller.id:
         return jsonify({'success': False, 'error': 'Forbidden: You cannot access another driver\'s route assignment'}), 403
+    if (caller.role or '').upper() != 'ADMIN' and da.status == 'COMPLETED':
+        return jsonify({'success': False, 'error': 'This route has already been completed and is no longer active.'}), 404
 
     stops = []
     meta = {}
@@ -9369,6 +9496,175 @@ def api_driver_route_detail(assign_id):
     return jsonify({'success': True, 'assignment': da.to_dict(), 'customers': stops, 'metadata': meta})
 
 
+def _build_history_summary_item(da, driver_user=None):
+    """Build enriched read-only historical route summary from DriverRouteAssignment + SavedTemplate snapshot."""
+    d = da.to_dict()
+    if driver_user:
+        d['driver_name'] = driver_user.name or driver_user.username
+        d['driver_username'] = driver_user.username
+    completed_cnt = 0
+    skipped_cnt = 0
+    cancelled_cnt = 0
+    total_stops = 0
+    if da.snapshot_template_id:
+        snap = db.session.get(SavedTemplate, da.snapshot_template_id)
+        if snap and snap.customers_json:
+            try:
+                stops = json.loads(snap.customers_json)
+                for s in stops:
+                    if not isinstance(s, dict):
+                        continue
+                    sid = int(s.get('id') or 0)
+                    if sid <= -1000 or (s.get('name') or '').strip() == 'End Location / Depot':
+                        continue
+                    total_stops += 1
+                    st = (s.get('status') or 'PENDING').strip().upper()
+                    conf = (s.get('confirmation') or 'NOT_CONFIRMED').strip().upper()
+                    if st == 'COMPLETED':
+                        completed_cnt += 1
+                    elif st == 'SKIPPED':
+                        skipped_cnt += 1
+                    elif conf in ('CANCELLED', 'CANCELED'):
+                        cancelled_cnt += 1
+            except Exception:
+                pass
+    d['total_stops'] = total_stops
+    d['completed_stops'] = completed_cnt
+    d['skipped_stops'] = skipped_cnt
+    d['cancelled_stops'] = cancelled_cnt
+    return d
+
+
+@app.route('/api/admin/route_history', methods=['GET'])
+@permission_required('routes.view')
+def api_admin_list_route_history():
+    """List completed route histories across all drivers with search and date/truck filters."""
+    driver_q = (request.args.get('driver') or '').strip().lower()
+    route_q = (request.args.get('route_name') or '').strip().lower()
+    truck_arg = (request.args.get('truck_id') or '').strip()
+    route_date_arg = (request.args.get('route_date') or '').strip()
+    comp_date_arg = (request.args.get('completion_date') or '').strip()
+
+    rows = DriverRouteAssignment.query.filter(
+        DriverRouteAssignment.status == 'COMPLETED'
+    ).order_by(DriverRouteAssignment.completed_at.desc(), DriverRouteAssignment.id.desc()).all()
+
+    driver_ids = list({r.driver_id for r in rows if r.driver_id})
+    users_by_id = {u.id: u for u in User.query.filter(User.id.in_(driver_ids)).all()} if driver_ids else {}
+
+    filtered = []
+    for r in rows:
+        u = users_by_id.get(r.driver_id)
+        item = _build_history_summary_item(r, driver_user=u)
+        if driver_q:
+            hay = f"{item.get('driver_name', '')} {item.get('driver_username', '')}".lower()
+            if driver_q not in hay:
+                continue
+        if route_q and route_q not in (item.get('route_name') or '').lower():
+            continue
+        if truck_arg and str(item.get('truck_id') or '') != str(truck_arg):
+            continue
+        if route_date_arg and (item.get('route_date') or '') != route_date_arg:
+            continue
+        if comp_date_arg and (item.get('completion_date') or '') != comp_date_arg:
+            continue
+        filtered.append(item)
+
+    return jsonify({'success': True, 'history': filtered, 'total': len(filtered)})
+
+
+@app.route('/api/admin/route_history/<int:assign_id>', methods=['GET'])
+@permission_required('routes.view')
+def api_admin_route_history_detail(assign_id):
+    da = db.session.get(DriverRouteAssignment, assign_id)
+    if not da or da.status != 'COMPLETED':
+        return jsonify({'success': False, 'error': 'Completed route history record not found'}), 404
+    drv = db.session.get(User, da.driver_id) if da.driver_id else None
+    stops = []
+    if da.snapshot_template_id:
+        snap = db.session.get(SavedTemplate, da.snapshot_template_id)
+        if snap:
+            try:
+                stops = json.loads(snap.customers_json or '[]')
+            except Exception:
+                stops = []
+    return jsonify({
+        'success': True,
+        'history': _build_history_summary_item(da, driver_user=drv),
+        'customers': stops
+    })
+
+
+@app.route('/api/admin/route_history/<int:assign_id>', methods=['DELETE'])
+@any_permission_required('routes.delete', 'templates.delete')
+def api_admin_delete_route_history(assign_id):
+    """Permanently delete a single COMPLETED route history record & its unshared snapshot with audit logging."""
+    caller = get_authenticated_identity()
+    if not caller or (caller.role or '').upper() != 'ADMIN':
+        return jsonify({'success': False, 'error': 'Forbidden: Admin privileges required'}), 403
+
+    da = db.session.get(DriverRouteAssignment, assign_id)
+    if not da:
+        return jsonify({'success': False, 'error': 'Route history record not found'}), 404
+    if da.status != 'COMPLETED' or da.is_active_session:
+        return jsonify({'success': False, 'error': 'Only completed historical routes can be deleted. Active and upcoming routes are protected.'}), 409
+
+    snap_id = da.snapshot_template_id
+    deleted_info = {
+        'id': da.id,
+        'driver_id': da.driver_id,
+        'truck_id': da.truck_id,
+        'route_name': da.route_name,
+        'route_date': da.route_date,
+        'completed_at': da.completed_at.isoformat() if da.completed_at else None,
+    }
+
+    try:
+        db.session.delete(da)
+        db.session.flush()
+
+        # Delete route-specific assigned snapshot ONLY if it is an assigned instance not referenced elsewhere
+        if snap_id:
+            snap = db.session.get(SavedTemplate, snap_id)
+            if snap and getattr(snap, 'is_assigned_instance', False):
+                still_used_by_assign = DriverRouteAssignment.query.filter(
+                    DriverRouteAssignment.snapshot_template_id == snap_id
+                ).first()
+                if not still_used_by_assign:
+                    # Detach stale completed pointer on driver ONLY if no active pending stops remain on their truck
+                    drv = db.session.get(User, deleted_info['driver_id']) if deleted_info['driver_id'] else None
+                    if drv and drv.assigned_template_id == snap_id:
+                        has_pending_on_truck = False
+                        if drv.truck_id is not None:
+                            has_pending_on_truck = any(
+                                _is_actionable_pending_stop(c)
+                                for c in Customer.query.filter(Customer.truck_id == drv.truck_id, Customer.id > -1000).all()
+                            )
+                        if not has_pending_on_truck:
+                            drv.assigned_template_id = None
+                    still_used_by_user = User.query.filter(User.assigned_template_id == snap_id).first()
+                    if not still_used_by_user:
+                        db.session.delete(snap)
+
+        drv_user = db.session.get(User, deleted_info['driver_id']) if deleted_info['driver_id'] else None
+        log_admin_action(
+            acting_user=caller,
+            action='ROUTE_HISTORY_DELETED',
+            target_user=drv_user,
+            details=(
+                f"Deleted completed route history id={deleted_info['id']}, "
+                f"route='{deleted_info['route_name']}', driver_id={deleted_info['driver_id']}, "
+                f"truck_id={deleted_info['truck_id']}, completed_at={deleted_info['completed_at']}"
+            )
+        )
+        db.session.commit()
+    except Exception as del_err:
+        db.session.rollback()
+        return jsonify({'success': False, 'error': f'Failed to delete route history: {str(del_err)}'}), 500
+
+    return jsonify({'success': True, 'deleted': deleted_info})
+
+
 @app.route('/api/driver/routes/<int:assign_id>/start', methods=['POST'])
 def api_driver_start_route(assign_id):
     auth_header = request.headers.get('Authorization', '')
@@ -9378,105 +9674,120 @@ def api_driver_start_route(assign_id):
     if not caller or not getattr(caller, 'is_active', True):
         return jsonify({'error': 'Unauthorized: Valid active driver credentials required'}), 401
 
-    da = db.session.get(DriverRouteAssignment, assign_id)
-    if not da:
-        return jsonify({'success': False, 'error': 'This route has not been assigned to you yet. Please contact your administrator.'}), 404
-    if (caller.role or '').upper() != 'ADMIN' and da.driver_id != caller.id:
-        return jsonify({'success': False, 'error': 'Forbidden: You cannot start another driver\'s route assignment'}), 403
+    with assignment_coordination_guard():
+        da = db.session.get(DriverRouteAssignment, assign_id)
+        if not da:
+            return jsonify({'success': False, 'error': 'This route has not been assigned to you yet. Please contact your administrator.'}), 404
+        if (caller.role or '').upper() != 'ADMIN' and da.driver_id != caller.id:
+            return jsonify({'success': False, 'error': 'Forbidden: You cannot start another driver\'s route assignment'}), 403
 
-    driver = db.session.get(User, da.driver_id)
-    eff_truck_id = (driver.truck_id if driver and driver.truck_id is not None else da.truck_id)
-    if eff_truck_id is None:
-        return jsonify({'success': False, 'error': 'No truck assigned to this driver yet. Contact your administrator.'}), 400
-    eff_truck_id = int(eff_truck_id)
+        driver = db.session.get(User, da.driver_id)
+        eff_truck_id = (driver.truck_id if driver and driver.truck_id is not None else da.truck_id)
+        if eff_truck_id is None:
+            return jsonify({'success': False, 'error': 'No truck assigned to this driver yet. Contact your administrator.'}), 400
+        eff_truck_id = int(eff_truck_id)
 
-    if da.status == 'COMPLETED':
-        return jsonify({'success': False, 'error': 'This route is already completed and its history cannot be reset.'}), 400
+        if da.status == 'COMPLETED':
+            return jsonify({'success': False, 'error': 'This route is already completed and its history cannot be reset.'}), 400
 
-    other_active = DriverRouteAssignment.query.filter(
-        DriverRouteAssignment.driver_id == da.driver_id,
-        DriverRouteAssignment.id != da.id,
-        DriverRouteAssignment.is_active_session == True,
-        DriverRouteAssignment.status == 'IN_PROGRESS'
-    ).first()
-    if other_active:
-        pending_other = [
-            c for c in Customer.query.filter(Customer.truck_id == eff_truck_id, Customer.id > -1000).all()
-            if _is_actionable_pending_stop(c)
-        ]
-        if pending_other:
-            return jsonify({'success': False, 'error': f'Please finish your active route ({other_active.route_name}) before starting another route.'}), 409
-        other_active.status = 'COMPLETED'
-        other_active.is_active_session = False
-        if not other_active.completed_at:
-            other_active.completed_at = datetime.datetime.now(datetime.timezone.utc)
+        other_active = DriverRouteAssignment.query.filter(
+            DriverRouteAssignment.driver_id == da.driver_id,
+            DriverRouteAssignment.id != da.id,
+            DriverRouteAssignment.is_active_session == True,
+            DriverRouteAssignment.status == 'IN_PROGRESS'
+        ).first()
+        if other_active:
+            all_other_stops = Customer.query.filter(Customer.truck_id == eff_truck_id, Customer.id > -1000).all()
+            pending_other = [c for c in all_other_stops if _is_actionable_pending_stop(c)]
+            if pending_other or not all_other_stops:
+                return jsonify({
+                    'success': False,
+                    'code': 'ROUTE_ALREADY_IN_PROGRESS',
+                    'active_assignment_id': other_active.id,
+                    'active_route_name': other_active.route_name,
+                    'error': f'Route Already In Progress: Please complete your current route ({other_active.route_name}) before starting another route.'
+                }), 409
+            other_active.status = 'COMPLETED'
+            other_active.is_active_session = False
+            if not other_active.completed_at:
+                other_active.completed_at = datetime.datetime.now(datetime.timezone.utc)
 
-    if da.status == 'IN_PROGRESS' and da.is_active_session and da.route_session_id:
-        return jsonify({
-            'success': True,
-            'assignment': da.to_dict(),
-            'route_session_id': da.route_session_id,
-            'truck_id': eff_truck_id
-        })
+        if da.status == 'IN_PROGRESS' and da.is_active_session and da.route_session_id:
+            return jsonify({
+                'success': True,
+                'assignment': da.to_dict(),
+                'route_session_id': da.route_session_id,
+                'truck_id': eff_truck_id
+            })
 
-    snap = db.session.get(SavedTemplate, da.snapshot_template_id) if da.snapshot_template_id else None
-    if not snap:
-        return jsonify({'success': False, 'error': 'Assigned route snapshot is missing'}), 404
+        snap = db.session.get(SavedTemplate, da.snapshot_template_id) if da.snapshot_template_id else None
+        if not snap:
+            return jsonify({'success': False, 'error': 'Assigned route snapshot is missing'}), 404
 
-    snap_custs = json.loads(snap.customers_json or '[]')
-    Customer.query.filter_by(truck_id=eff_truck_id).delete(synchronize_session=False)
-    db.session.flush()
+        snap_custs = json.loads(snap.customers_json or '[]')
+        Customer.query.filter_by(truck_id=eff_truck_id).delete(synchronize_session=False)
+        db.session.flush()
 
-    existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
-    max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
-    if max_id < 0:
-        max_id = 0
-    max_id_tracker = [max_id]
+        existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
+        max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
+        if max_id < 0:
+            max_id = 0
+        max_id_tracker = [max_id]
 
-    created_stops = []
-    for idx, c in enumerate(snap_custs):
-        raw_id = int(c.get('id') or (idx + 1))
-        is_depot = (raw_id <= -1000 or c.get('name') == 'End Location / Depot')
-        cid = allocate_customer_id(raw_id, is_depot, eff_truck_id, existing_ids, max_id_tracker)
-        new_c = Customer(
-            id=cid,
-            name=c.get('name', 'Stop'),
-            phone=c.get('phone'),
-            address=c.get('address'),
-            location_url=c.get('location_url'),
-            lat=c.get('lat'),
-            lng=c.get('lng'),
-            status=c.get('status', 'PENDING'),
-            truck_id=eff_truck_id,
-            stop_number=c.get('stop_number') if c.get('stop_number') is not None else (idx + 1),
-            confirmation=c.get('confirmation', 'NOT_CONFIRMED'),
-            deliver_bag=bool(c.get('deliver_bag', False)),
-            customer_status=c.get('customer_status', 'ACTIVE'),
-            geocode_quality=c.get('geocode_quality', 'UNKNOWN'),
-            coord_source=c.get('coord_source', 'UNKNOWN'),
-            is_manually_corrected=bool(c.get('is_manually_corrected', False)),
-            master_customer_id=c.get('master_customer_id')
-        )
-        db.session.add(new_c)
-        created_stops.append(new_c)
+        created_stops = []
+        for idx, c in enumerate(snap_custs):
+            raw_id = int(c.get('id') or (idx + 1))
+            is_depot = (raw_id <= -1000 or c.get('name') == 'End Location / Depot')
+            cid = allocate_customer_id(raw_id, is_depot, eff_truck_id, existing_ids, max_id_tracker)
+            new_c = Customer(
+                id=cid,
+                name=c.get('name', 'Stop'),
+                phone=c.get('phone'),
+                address=c.get('address'),
+                location_url=c.get('location_url'),
+                lat=c.get('lat'),
+                lng=c.get('lng'),
+                status=c.get('status', 'PENDING'),
+                truck_id=eff_truck_id,
+                stop_number=c.get('stop_number') if c.get('stop_number') is not None else (idx + 1),
+                confirmation=c.get('confirmation', 'NOT_CONFIRMED'),
+                deliver_bag=bool(c.get('deliver_bag', False)),
+                customer_status=c.get('customer_status', 'ACTIVE'),
+                geocode_quality=c.get('geocode_quality', 'UNKNOWN'),
+                coord_source=c.get('coord_source', 'UNKNOWN'),
+                is_manually_corrected=bool(c.get('is_manually_corrected', False)),
+                master_customer_id=c.get('master_customer_id')
+            )
+            db.session.add(new_c)
+            created_stops.append(new_c)
 
-    new_sess_id = uuid.uuid4().hex
-    da.truck_id = eff_truck_id
-    da.status = 'IN_PROGRESS'
-    da.is_active_session = True
-    da.route_session_id = new_sess_id
-    da.started_at = datetime.datetime.now(datetime.timezone.utc)
-    if driver:
-        driver.assigned_template_id = snap.id
+        new_sess_id = uuid.uuid4().hex
+        da.truck_id = eff_truck_id
+        da.status = 'IN_PROGRESS'
+        da.is_active_session = True
+        da.route_session_id = new_sess_id
+        da.started_at = datetime.datetime.now(datetime.timezone.utc)
+        if not da.route_date:
+            da.route_date = da.started_at.strftime('%Y-%m-%d')
+        if driver:
+            driver.assigned_template_id = snap.id
 
-    drv_live = db.session.get(DriverLiveState, da.driver_id)
-    if drv_live:
-        drv_live.active_route_session_id = new_sess_id
-        drv_live.completed_route_session_id = None
-        drv_live.completed_token_jti = None
-        drv_live.route_completed_at = 0
+        drv_live = db.session.get(DriverLiveState, da.driver_id)
+        if drv_live:
+            drv_live.active_route_session_id = new_sess_id
+            drv_live.completed_route_session_id = None
+            drv_live.completed_token_jti = None
+            drv_live.route_completed_at = 0
 
-    db.session.commit()
+        try:
+            db.session.commit()
+        except Exception as commit_err:
+            db.session.rollback()
+            return jsonify({
+                'success': False,
+                'code': 'ROUTE_ALREADY_IN_PROGRESS',
+                'error': f'Route Already In Progress: Please complete your current route before starting another route. ({commit_err})'
+            }), 409
 
     if not (app.config.get('TESTING') and not app.config.get('ENABLE_RTDB_SYNC_IN_TESTS', False)):
         try:
@@ -9551,6 +9862,31 @@ def mark_stop_status():
     if caller.role != 'ADMIN':
         if truck_id and caller.truck_id and int(caller.truck_id) != int(truck_id):
             return jsonify({'error': 'Forbidden: Driver is not assigned to this truck'}), 403
+        req_assign_id = data.get('assignment_id')
+        req_sess_id = data.get('route_session_id')
+        if req_assign_id is not None or req_sess_id:
+            active_da = DriverRouteAssignment.query.filter_by(
+                driver_id=caller.id,
+                status='IN_PROGRESS',
+                is_active_session=True
+            ).first()
+            if active_da:
+                if req_assign_id is not None and str(req_assign_id) != str(active_da.id):
+                    return jsonify({
+                        'success': False,
+                        'code': 'ROUTE_ALREADY_IN_PROGRESS',
+                        'active_assignment_id': active_da.id,
+                        'active_route_name': active_da.route_name,
+                        'error': f'Route Already In Progress: Please complete your current route ({active_da.route_name}) before modifying another route.'
+                    }), 409
+                if req_sess_id and active_da.route_session_id and str(req_sess_id) != str(active_da.route_session_id):
+                    return jsonify({
+                        'success': False,
+                        'code': 'ROUTE_ALREADY_IN_PROGRESS',
+                        'active_assignment_id': active_da.id,
+                        'active_route_name': active_da.route_name,
+                        'error': f'Route Already In Progress: Stop updates are locked to your active route ({active_da.route_name}).'
+                    }), 409
     elif not getattr(caller, 'is_superadmin', False):
         if not (user_has_permission(caller, 'routes.edit') or user_has_permission(caller, 'routes.view')):
             return jsonify({'error': 'Forbidden: You do not have permission to update stop status'}), 403
@@ -10949,9 +11285,9 @@ def deploy_template(t_id):
         if not orig_slots:
             orig_slots = [1]
 
-        # Keep genuinely active driver trucks visible in /api/data during deploy mode,
-        # while newly deployed template stops stay unassigned (truck_id = NULL) until explicit driver assignment.
-        workspace_trucks = sorted(list(protected_trucks)) if mode == 'deploy' else []
+        # Isolate the Admin Route Dashboard workspace strictly to the newly deployed template;
+        # active driver trucks remain protected in SQLite/DriverRouteAssignment without leaking into /api/data.
+        workspace_trucks = []
 
         for k, v in meta_dict.items():
             if k not in ['is_from_template', 'current_template_id', 'current_template_name', 'workspace_truck_ids', 'unassigned_routes'] and k not in PROTECTED_METADATA_KEYS:

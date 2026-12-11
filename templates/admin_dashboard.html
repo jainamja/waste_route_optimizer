@@ -695,6 +695,9 @@
                 <button type="button" class="nav-tab-btn" id="tab-btn-drivers" onclick="switchAdminTab('drivers')" role="tab" aria-selected="false" aria-controls="pane-drivers">
                     <i class="fa-solid fa-id-card"></i> Driver Management
                 </button>
+                <button type="button" class="nav-tab-btn" id="tab-btn-history" onclick="switchAdminTab('history')" role="tab" aria-selected="false" aria-controls="pane-history">
+                    <i class="fa-solid fa-clock-rotate-left"></i> Route History
+                </button>
                 <button type="button" class="nav-tab-btn" id="tab-btn-users" onclick="switchAdminTab('users')" role="tab" aria-selected="false" aria-controls="pane-users">
                     <i class="fa-solid fa-user-shield"></i> User Management
                 </button>
@@ -967,6 +970,59 @@
             </div>
         </div>
     </div> <!-- Close #pane-users -->
+
+    <!-- Tab Pane 6: Route History Management -->
+    <div id="pane-history" class="admin-tab-pane" role="tabpanel" aria-labelledby="tab-btn-history" style="display:none; flex-direction:column; gap:16px;">
+        <div class="section-header">
+            <div>
+                <h2>Route History Management</h2>
+                <p style="margin:4px 0 0 0; color:var(--text-muted); font-size:13px;">Review completed route execution records and permanently delete individual historical records when authorized.</p>
+            </div>
+        </div>
+
+        <div style="background:white; border:1px solid var(--border); border-radius:12px; padding:14px; display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; box-shadow:var(--shadow-soft);">
+            <div style="flex:1; min-width:160px;">
+                <label style="display:block; font-size:11px; font-weight:700; color:var(--text-muted); margin-bottom:4px;">Driver Name</label>
+                <input type="text" id="hist-filter-driver" placeholder="Search driver..." style="width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:8px; font-size:13px;">
+            </div>
+            <div style="flex:1; min-width:160px;">
+                <label style="display:block; font-size:11px; font-weight:700; color:var(--text-muted); margin-bottom:4px;">Route Name</label>
+                <input type="text" id="hist-filter-route" placeholder="Filter route..." style="width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:8px; font-size:13px;">
+            </div>
+            <div style="width:110px;">
+                <label style="display:block; font-size:11px; font-weight:700; color:var(--text-muted); margin-bottom:4px;">Truck #</label>
+                <input type="number" id="hist-filter-truck" placeholder="e.g. 2" min="1" style="width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:8px; font-size:13px;">
+            </div>
+            <div style="width:145px;">
+                <label style="display:block; font-size:11px; font-weight:700; color:var(--text-muted); margin-bottom:4px;">Route Date</label>
+                <input type="date" id="hist-filter-rdate" style="width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:8px; font-size:13px;">
+            </div>
+            <div style="width:145px;">
+                <label style="display:block; font-size:11px; font-weight:700; color:var(--text-muted); margin-bottom:4px;">Completion Date</label>
+                <input type="date" id="hist-filter-cdate" style="width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:8px; font-size:13px;">
+            </div>
+            <div style="display:flex; gap:8px;">
+                <button type="button" onclick="loadAdminRouteHistory()" class="btn btn-primary" style="padding:8px 14px; font-size:13px;">Filter</button>
+                <button type="button" onclick="resetAdminHistoryFilters()" class="btn btn-outline" style="padding:8px 12px; font-size:13px; background:white;">Reset</button>
+            </div>
+        </div>
+
+        <div id="admin-history-list" style="background:white; border:1px solid var(--border); border-radius:14px; overflow:hidden; box-shadow:var(--shadow-soft);">
+            <div style="padding:24px; text-align:center; color:var(--text-muted);">Loading completed route history...</div>
+        </div>
+    </div>
+
+    <!-- Admin Route History Detail Modal -->
+    <div id="admin-history-detail-modal" class="modal-backdrop" role="dialog" aria-modal="true" style="display:none;">
+        <div class="modal-content" style="max-width:640px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+                <h3 id="hist-detail-title" style="margin:0; font-size:18px; font-weight:800;">Historical Route Details</h3>
+                <button type="button" onclick="document.getElementById('admin-history-detail-modal').style.display='none'" style="background:none; border:none; font-size:18px; cursor:pointer;">&times;</button>
+            </div>
+            <div id="hist-detail-meta" style="font-size:13px; color:#475569; margin-bottom:12px; background:#f8fafc; padding:10px 12px; border-radius:10px; border:1px solid var(--border);"></div>
+            <div id="hist-detail-stops" style="max-height:360px; overflow-y:auto; font-size:13px;"></div>
+        </div>
+    </div>
     </div> <!-- Close .container -->
 
     <!-- Create Driver Modal -->
@@ -1682,7 +1738,7 @@
             if (tabName === 'master-customers' || tabName === 'customer-list' || tabName === 'customers') tabName = 'customers';
             if (tabName === 'saved-templates' || tabName === 'template-library' || tabName === 'templates') tabName = 'templates';
 
-            const validTabs = ['overview', 'customers', 'templates', 'drivers', 'users'];
+            const validTabs = ['overview', 'customers', 'templates', 'drivers', 'history', 'users'];
             if (!validTabs.includes(tabName)) tabName = 'overview';
 
             // Security: Enforce permissions on client-side tab switching
@@ -1692,6 +1748,7 @@
                     'customers': 'customers.view',
                     'templates': 'templates.view',
                     'drivers': 'drivers.view',
+                    'history': 'routes.view',
                     'users': 'users.view'
                 };
                 const reqPerm = tabPermMap[tabName];
@@ -1738,6 +1795,8 @@
                 loadTemplates();
             } else if (tabName === 'drivers' && hasPerm('drivers.view')) {
                 loadDrivers();
+            } else if (tabName === 'history' && hasPerm('routes.view')) {
+                loadAdminRouteHistory();
             } else if (tabName === 'users' && (isSuper || hasPerm('users.view'))) {
                 loadAdminUsers();
             } else if (tabName === 'overview') {
@@ -1869,21 +1928,26 @@
                     } else {
                         data.assigned_routes.forEach(r => {
                             let actionBtns = '';
+                            const assignArg = (r.assignment_id != null) ? r.assignment_id : 'null';
+                            const truckArg = (r.truck_id != null) ? String(r.truck_id) : '';
+                            const stBadge = (r.status === 'IN_PROGRESS')
+                                ? '<span style="background:#dbeafe; color:#1d4ed8; padding:2px 8px; border-radius:10px; font-size:11px; font-weight:700; margin-left:8px;">IN PROGRESS</span>'
+                                : '<span style="background:#dcfce7; color:#15803d; padding:2px 8px; border-radius:10px; font-size:11px; font-weight:700; margin-left:8px;">ASSIGNED</span>';
                             if (canEditRoute) {
-                                actionBtns += `<button onclick="editAssignedRoute(${r.id}, '${r.truck_id}')" class="btn btn-outline" style="padding:8px 14px; font-size:13px; background:white;"><i class="fa-solid fa-pen"></i> Edit Route</button>`;
+                                actionBtns += `<button onclick="editAssignedRoute(${r.id}, '${truckArg}')" class="btn btn-outline" style="padding:8px 14px; font-size:13px; background:white;"><i class="fa-solid fa-pen"></i> Edit Route</button>`;
                             }
                             if (canUnassign) {
-                                actionBtns += `<button onclick="unassignRoute(${r.id}, '${r.truck_id}')" class="btn btn-outline" style="padding:8px 14px; font-size:13px; color:var(--red); border-color:#fca5a5; background:white;" title="Clear this assignment manually"><i class="fa-solid fa-xmark"></i> Unassign</button>`;
+                                actionBtns += `<button onclick="unassignRoute(${r.id}, '${truckArg}', ${assignArg})" class="btn btn-outline" style="padding:8px 14px; font-size:13px; color:var(--red); border-color:#fca5a5; background:white;" title="Clear this assignment manually"><i class="fa-solid fa-xmark"></i> Unassign</button>`;
                             }
                             html += `
-                                <div class="driver-item" style="border-left: 4px solid var(--primary);">
+                                <div class="driver-item" data-assignment-id="${assignArg}" style="border-left: 4px solid var(--primary);">
                                     <div class="driver-info">
                                         <div class="driver-details">
-                                            <h4>${r.name}</h4>
+                                            <h4>${escapeHtml(r.name || 'Assigned Route')}${stBadge}</h4>
                                             <p style="margin-top:4px; color:var(--text-muted);">
-                                                <b>${r.stops_count} Stops</b> ${r.pending_stops_count !== undefined ? `<span style="color:var(--primary); font-weight:600; font-size:12px; margin-left:6px;"><i class="fa-solid fa-spinner fa-spin-pulse" style="font-size:10px;"></i> ${r.pending_stops_count} Left</span>` : ''}<br>
-                                                Assigned to: ${r.driver_name}<br>
-                                                Truck: ${r.truck_id}
+                                                ${r.day_label ? `<span style="font-weight:600; color:#334155;">${escapeHtml(r.day_label)}</span> &bull; ` : ''}<b>${r.stops_count} Stops</b> ${r.pending_stops_count !== undefined ? `<span style="color:var(--primary); font-weight:600; font-size:12px; margin-left:6px;"><i class="fa-solid fa-spinner fa-spin-pulse" style="font-size:10px;"></i> ${r.pending_stops_count} Left</span>` : ''}<br>
+                                                Assigned to: ${escapeHtml(r.driver_name || '')}<br>
+                                                Truck: ${r.truck_id != null ? escapeHtml(String(r.truck_id)) : 'Unassigned'}
                                             </p>
                                         </div>
                                     </div>
@@ -1898,14 +1962,14 @@
                 }).catch(err => { console.error('Error loading assigned routes:', err); });
         }
 
-        window.unassignRoute = async function(templateId, truckIdStr) {
+        window.unassignRoute = async function(templateId, truckIdStr, assignmentId = null) {
             let truckId = truckIdStr ? truckIdStr.split(',')[0] : '';
             if (!confirm("Are you sure you want to clear this assignment? The driver will be unassigned.")) return;
             try {
                 let res = await fetch('/api/unassign_route', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ template_id: templateId, truck_id: truckId })
+                    body: JSON.stringify({ template_id: templateId, truck_id: truckId, assignment_id: assignmentId })
                 });
                 let data = await res.json();
                 if (data.success) {
@@ -3084,9 +3148,127 @@ Do you want to proceed and apply these changes permanently?`;
                     alert(data.error || 'Failed to assign route.');
                     return;
                 }
+                if (typeof loadAssignedRoutes === 'function') loadAssignedRoutes();
                 alert(`Assigned "${templateName}" (${data.assignment.day_label}) to driver successfully.`);
             } catch (e) {
                 alert('Error assigning route: ' + e.message);
+            }
+        }
+
+        function resetAdminHistoryFilters() {
+            ['hist-filter-driver', 'hist-filter-route', 'hist-filter-truck', 'hist-filter-rdate', 'hist-filter-cdate'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.value = '';
+            });
+            loadAdminRouteHistory();
+        }
+
+        function loadAdminRouteHistory() {
+            const params = new URLSearchParams();
+            const dVal = (document.getElementById('hist-filter-driver')?.value || '').trim();
+            const rVal = (document.getElementById('hist-filter-route')?.value || '').trim();
+            const tVal = (document.getElementById('hist-filter-truck')?.value || '').trim();
+            const rdVal = (document.getElementById('hist-filter-rdate')?.value || '').trim();
+            const cdVal = (document.getElementById('hist-filter-cdate')?.value || '').trim();
+            if (dVal) params.set('driver', dVal);
+            if (rVal) params.set('route_name', rVal);
+            if (tVal) params.set('truck_id', tVal);
+            if (rdVal) params.set('route_date', rdVal);
+            if (cdVal) params.set('completion_date', cdVal);
+
+            const listEl = document.getElementById('admin-history-list');
+            if (!listEl) return;
+            fetch('/api/admin/route_history?' + params.toString())
+                .then(r => r.json())
+                .then(data => {
+                    if (!data || !data.success) {
+                        listEl.innerHTML = `<div style="padding:24px; text-align:center; color:#ef4444;">Failed to load route history.</div>`;
+                        return;
+                    }
+                    const rows = data.history || [];
+                    if (rows.length === 0) {
+                        listEl.innerHTML = `<div style="padding:28px; text-align:center; color:var(--text-muted);">No completed route history records match your filters.</div>`;
+                        return;
+                    }
+                    const isSuper = currentUser && currentUser.is_superadmin;
+                    const perms = (currentUser && currentUser.permissions) || [];
+                    const canDeleteHist = isSuper || perms.includes('routes.delete') || perms.includes('templates.delete');
+
+                    let html = `<table style="width:100%; border-collapse:collapse; font-size:13px;">
+                        <thead>
+                            <tr style="background:#f8fafc; text-align:left; border-bottom:1px solid var(--border);">
+                                <th style="padding:12px;">Route</th>
+                                <th style="padding:12px;">Driver</th>
+                                <th style="padding:12px;">Truck</th>
+                                <th style="padding:12px;">Route Date</th>
+                                <th style="padding:12px;">Completed On</th>
+                                <th style="padding:12px;">Status</th>
+                                <th style="padding:12px; text-align:right;">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody>`;
+                    rows.forEach(item => {
+                        const compStr = (item.completion_date || 'N/A') + (item.completion_time ? (' ' + item.completion_time) : '');
+                        html += `
+                            <tr style="border-bottom:1px solid #f1f5f9;">
+                                <td style="padding:12px; font-weight:700;">${escapeHtml(item.route_name || item.day_label || 'Route')}</td>
+                                <td style="padding:12px;">${escapeHtml(item.driver_name || ('Driver #' + item.driver_id))}</td>
+                                <td style="padding:12px;">${item.truck_id ? ('Truck ' + item.truck_id) : 'N/A'}</td>
+                                <td style="padding:12px;">${escapeHtml(item.route_date || 'N/A')}</td>
+                                <td style="padding:12px;">${escapeHtml(compStr)}</td>
+                                <td style="padding:12px;"><span style="background:#dcfce7; color:#15803d; padding:3px 8px; border-radius:12px; font-size:11px; font-weight:800;">COMPLETED</span></td>
+                                <td style="padding:12px; text-align:right; white-space:nowrap;">
+                                    <button type="button" onclick="viewAdminRouteHistoryDetail(${item.id})" class="btn btn-outline" style="padding:5px 10px; font-size:12px; background:white; margin-right:6px;">View Details</button>
+                                    ${canDeleteHist ? `<button type="button" onclick="deleteAdminRouteHistory(${item.id})" class="btn" style="padding:5px 10px; font-size:12px; background:#fee2e2; color:#b91c1c; border:1px solid #fecaca;">Delete History</button>` : ''}
+                                </td>
+                            </tr>`;
+                    });
+                    html += `</tbody></table>`;
+                    listEl.innerHTML = html;
+                })
+                .catch(e => {
+                    listEl.innerHTML = `<div style="padding:24px; text-align:center; color:#ef4444;">Error loading route history.</div>`;
+                });
+        }
+
+        function viewAdminRouteHistoryDetail(assignId) {
+            fetch(`/api/admin/route_history/${assignId}`)
+                .then(r => r.json())
+                .then(data => {
+                    if (!data || !data.success) {
+                        alert((data && data.error) || 'Failed to load details.');
+                        return;
+                    }
+                    const h = data.history || {};
+                    const custs = (data.customers || []).filter(c => Number(c.id) >= 0 && c.name !== 'End Location / Depot');
+                    document.getElementById('hist-detail-title').innerText = `${h.route_name || h.day_label || 'Route'} — History`;
+                    document.getElementById('hist-detail-meta').innerHTML = `
+                        <b>Driver:</b> ${escapeHtml(h.driver_name || ('Driver #' + h.driver_id))} ·
+                        <b>Truck:</b> ${h.truck_id ? ('Truck ' + h.truck_id) : 'N/A'} ·
+                        <b>Route Date:</b> ${escapeHtml(h.route_date || 'N/A')} ·
+                        <b>Completed:</b> ${escapeHtml((h.completion_date || 'N/A') + (h.completion_time ? (' ' + h.completion_time) : ''))}<br>
+                        <b>Stops:</b> ${h.total_stops || 0} total · ${h.completed_stops || 0} completed · ${h.skipped_stops || 0} skipped · ${h.cancelled_stops || 0} cancelled`;
+                    document.getElementById('hist-detail-stops').innerHTML = custs.map((c, idx) => {
+                        const conf = (c.confirmation || '').toUpperCase();
+                        const stLbl = (c.status === 'COMPLETED') ? 'COMPLETED' : (c.status === 'SKIPPED' ? 'SKIPPED' : (conf === 'CANCELLED' ? 'CANCELLED' : (c.status || 'PENDING')));
+                        return `<div style="padding:8px 4px; border-bottom:1px solid #f1f5f9;"><b>#${c.stop_number || (idx + 1)} ${escapeHtml(c.name)}</b> — ${escapeHtml(c.address || '')} <span style="font-size:11px; font-weight:700; color:#475569;">[${stLbl}]</span></div>`;
+                    }).join('') || '<div style="padding:12px; color:#64748b;">No stop details recorded.</div>';
+                    document.getElementById('admin-history-detail-modal').style.display = 'flex';
+                });
+        }
+
+        async function deleteAdminRouteHistory(assignId) {
+            if (!confirm("Are you sure you want to permanently delete this route history? This action cannot be undone.")) return;
+            try {
+                const res = await fetch(`/api/admin/route_history/${assignId}`, { method: 'DELETE' });
+                const data = await res.json();
+                if (!res.ok || !data.success) {
+                    alert((data && data.error) || 'Failed to delete route history.');
+                    return;
+                }
+                loadAdminRouteHistory();
+            } catch (e) {
+                alert('Network error deleting route history.');
             }
         }
 
@@ -3773,6 +3955,9 @@ Do you want to proceed and apply these changes permanently?`;
 
             const tabDrivers = document.getElementById('tab-btn-drivers');
             if (tabDrivers && !hasPerm('drivers.view')) tabDrivers.style.display = 'none';
+
+            const tabHistory = document.getElementById('tab-btn-history');
+            if (tabHistory && !hasPerm('routes.view')) tabHistory.style.display = 'none';
 
             const tabUsers = document.getElementById('tab-btn-users');
             if (tabUsers && !hasPerm('users.view')) tabUsers.style.display = 'none';

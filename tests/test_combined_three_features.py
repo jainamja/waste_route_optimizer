@@ -198,6 +198,20 @@ def test_feature1_and_feature2_multiday_and_final_stop_gps_shutdown(feature_clie
     assert fleet['2']['status'] == 'online'
     assert fleet['2']['isOnline'] is True
 
+    # Completed Tuesday route disappears from driver's /api/driver/routes, cannot be viewed/restarted,
+    # while Wednesday (ASSIGNED) stays visible and Admin still sees Tuesday COMPLETED in history!
+    r_list_after_tue = client.get('/api/driver/routes', headers={'Authorization': f'Bearer {tok1}'})
+    assert r_list_after_tue.status_code == 200
+    assert [a['day_label'] for a in r_list_after_tue.get_json()['assignments']] == ['Wednesday']
+    assert client.get(f'/api/driver/routes/{tue_assign_id}', headers={'Authorization': f'Bearer {tok1}'}).status_code == 404
+    assert client.post(f'/api/driver/routes/{tue_assign_id}/start', headers={'Authorization': f'Bearer {tok1}'}).status_code == 400
+
+    adm_hist = client.get(f'/api/admin/driver_assignments?driver_id={d1_id}').get_json()['assignments']
+    adm_by_day = {a['day_label']: a for a in adm_hist}
+    assert adm_by_day['Tuesday']['status'] == 'COMPLETED'
+    assert adm_by_day['Tuesday']['completed_at'] is not None
+    assert adm_by_day['Wednesday']['status'] == 'ASSIGNED'
+
     # Stale heartbeat for completed Tuesday session does NOT restore ONLINE
     stale_hb = client.post('/api/driver/heartbeat', headers={'Authorization': f'Bearer {tok1}'}, json={
         'truck_id': 1, 'status': 'online', 'route_session_id': tue_sess_id,

@@ -190,13 +190,16 @@ def test_active_driver_route_is_preserved_and_does_not_block_new_deployment(depl
         assert res3.get_json()['success'] is True
 
         d_after = deploy_client.get('/api/data').get_json()
-        assert d_after['assigned_count'] == 1
+        assert d_after['assigned_count'] == 0
         assert d_after['unassigned_count'] == 1
         assert d_after['current_template_name'] == 'Thursday Route'
         assert d_after['active_deployment']['template_id'] == t3_id
-        # Driver still has Stop A on Truck 2; Stop C is unassigned (truck_id=None); Day Two (Stop B) is gone
+        # Admin Route Dashboard shows ONLY Thursday (Stop C); Driver's Stop A on Truck 2 does not leak into Admin /api/data
         names_by_truck = {c['name']: c['truck'] for c in d_after['customers']}
-        assert names_by_truck == {'Stop A': 2, 'Stop C': None}
+        assert names_by_truck == {'Stop C': None}
+        # Driver's own /api/data?truck_id=2 still retains Stop A on Truck 2
+        drv_data = deploy_client.get('/api/data?truck_id=2').get_json()
+        assert {c['name']: c['truck'] for c in drv_data['customers']} == {'Stop A': 2}
 
         # Driver's assigned_template_id & stop completion still work uninterrupted
         with app.app_context():

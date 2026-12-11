@@ -460,7 +460,7 @@
                 <span>Admin</span>
                 <span id="driver-unread-badge" class="pulse-badge" style="display:none; position:absolute; top:-6px; right:-6px; background:#ef4444; color:white; border-radius:10px; min-width:18px; height:18px; padding:0 4px; font-size:10px; font-weight:800; border:2px solid white; align-items:center; justify-content:center;">0</span>
             </button>
-            <button onclick="showDriverRouteSelection()" style="background:#0f766e; color:white; border:none; border-radius:8px; padding:6px 10px; font-size:12px; font-weight:700; cursor:pointer; display:flex; align-items:center; gap:5px;" title="My Routes">
+            <button id="driver-routes-nav-btn" onclick="onDriverRoutesButtonClick()" style="background:#0f766e; color:white; border:none; border-radius:8px; padding:6px 10px; font-size:12px; font-weight:700; cursor:pointer; display:flex; align-items:center; gap:5px;" title="My Routes">
                 <i class="fa-solid fa-calendar-days"></i>
                 <span>Routes</span>
             </button>
@@ -702,6 +702,16 @@
                             window.handleDriverLogin();
                         }
                     });
+                } else if (window.activeInProgressAssignment) {
+                    const chatModal = document.getElementById('driver-chat-modal');
+                    if (chatModal && chatModal.style.display === 'flex') {
+                        closeDriverChat();
+                        return;
+                    }
+                    showDriverMapRouteContainers();
+                    pushActiveRouteLockState();
+                    alert(`Route Already In Progress\n\nPlease complete your current route before starting another route.\n\nActive Route: ${window.activeInProgressAssignment.route_name || window.activeInProgressAssignment.day_label || 'Active Route'}`);
+                    return;
                 }
             });
         }
@@ -881,6 +891,49 @@
             if (fabEl) fabEl.style.display = '';
         }
 
+        window.activeInProgressAssignment = null;
+
+        window.showRouteAlreadyInProgressNotice = function(activeRoute) {
+            const rName = (activeRoute && (activeRoute.route_name || activeRoute.day_label)) || 'Active Route';
+            const title = 'Route Already In Progress';
+            const body = 'Please complete your current route before starting another route.';
+            const noticeEl = document.getElementById('driver-active-lock-notice');
+            if (noticeEl) {
+                noticeEl.style.display = 'block';
+                noticeEl.innerHTML = `<div style="font-weight:800; color:#9a3412; margin-bottom:2px;">${title}</div><div style="font-size:13px; color:#7c2d12;">${body}</div><div style="font-size:12px; font-weight:700; color:#1e293b; margin-top:4px;">Active Route: ${rName}</div>`;
+            } else {
+                alert(`${title}\n\n${body}\n\nActive Route: ${rName}`);
+            }
+        };
+
+        window.pushActiveRouteLockState = function() {
+            try {
+                if (window.history && window.history.pushState) {
+                    const st = window.history.state || {};
+                    if (!st.activeRouteLocked) {
+                        window.history.pushState({ activeRouteLocked: true }, '');
+                    }
+                }
+            } catch(_) {}
+        };
+
+        window.onDriverRoutesButtonClick = function() {
+            if (window.activeInProgressAssignment) {
+                openActiveDriverRouteMap();
+                alert(`Route Already In Progress\n\nPlease complete your current route before starting another route.\n\nActive Route: ${window.activeInProgressAssignment.route_name || window.activeInProgressAssignment.day_label || 'Active Route'}`);
+                return;
+            }
+            showDriverRouteSelection();
+        };
+
+        window.addEventListener('popstate', function() {
+            if (window.activeInProgressAssignment && !window.isAdminViewActive) {
+                try { window.history.pushState({ activeRouteLocked: true }, ''); } catch(_) {}
+                showDriverMapRouteContainers();
+                alert(`Route Already In Progress\n\nPlease complete your current route before starting another route.\n\nActive Route: ${window.activeInProgressAssignment.route_name || window.activeInProgressAssignment.day_label || 'Active Route'}`);
+            }
+        });
+
         window.showDriverRouteSelection = async function() {
             hideDriverMapAndSheetForSelection();
             const container = document.getElementById('driver-route-selection-screen');
@@ -888,7 +941,7 @@
             const drvToken = (window.currentDriverToken || localStorage.getItem('driver_token') || '').toString();
             if (!drvToken) {
                 container.innerHTML = `
-                    <div style="max-width:520px; margin:40px auto; text-align:center; background:#fff; border:1px solid #e2e8f0; border-radius:16px; padding:28px 20px;">
+                    <div style="max-width:520px; margin:24px auto; text-align:center; background:#fff; border:1px solid #e2e8f0; border-radius:16px; padding:28px 20px;">
                         <h2 style="margin:0 0 8px 0; font-size:20px; font-weight:800; color:#0f172a;">No Routes Assigned</h2>
                         <p style="margin:0; font-size:14px; color:#64748b;">Your administrator has not assigned any routes to you yet.</p>
                     </div>`;
@@ -902,24 +955,34 @@
                 });
                 if (!res.ok) {
                     container.innerHTML = `
-                        <div style="max-width:520px; margin:40px auto; text-align:center; background:#fff; border:1px solid #e2e8f0; border-radius:16px; padding:28px 20px;">
+                        <div style="max-width:520px; margin:24px auto; text-align:center; background:#fff; border:1px solid #e2e8f0; border-radius:16px; padding:28px 20px;">
                             <h2 style="margin:0 0 8px 0; font-size:20px; font-weight:800; color:#0f172a;">No Routes Assigned</h2>
                             <p style="margin:0; font-size:14px; color:#64748b;">Your administrator has not assigned any routes to you yet.</p>
                         </div>`;
                     return;
                 }
                 const data = await res.json();
-                const assignments = Array.isArray(data.assignments) ? data.assignments : [];
+                // Show only currently ASSIGNED and IN_PROGRESS routes; completed routes are administrative-only
+                const assignments = (Array.isArray(data.assignments) ? data.assignments : []).filter(
+                    item => item && (item.status === 'ASSIGNED' || item.status === 'IN_PROGRESS')
+                );
+                const activeAssign = assignments.find(a => a.status === 'IN_PROGRESS' && a.is_active_session)
+                    || assignments.find(a => a.status === 'IN_PROGRESS')
+                    || null;
+                window.activeInProgressAssignment = activeAssign;
+                if (activeAssign && activeAssign.route_session_id) {
+                    window.currentRouteSessionId = activeAssign.route_session_id;
+                }
+
                 const statusBadge = (st) => {
                     if (st === 'IN_PROGRESS') return '<span style="background:#dbeafe; color:#1d4ed8; padding:4px 10px; border-radius:12px; font-size:11px; font-weight:800;">IN PROGRESS</span>';
                     if (st === 'ASSIGNED') return '<span style="background:#dcfce7; color:#15803d; padding:4px 10px; border-radius:12px; font-size:11px; font-weight:800;">ASSIGNED</span>';
-                    if (st === 'COMPLETED') return '<span style="background:#f1f5f9; color:#475569; padding:4px 10px; border-radius:12px; font-size:11px; font-weight:800;">COMPLETED</span>';
                     return '';
                 };
 
                 if (assignments.length === 0) {
                     container.innerHTML = `
-                        <div style="max-width:520px; margin:24px auto;">
+                        <div style="max-width:520px; margin:8px auto 24px auto;">
                             <h2 style="margin:0 0 14px 0; font-size:21px; font-weight:800; color:#0f172a;">My Assigned Routes</h2>
                             <div style="text-align:center; background:#fff; border:1px solid #e2e8f0; border-radius:16px; padding:32px 20px; box-shadow:0 2px 10px rgba(15,23,42,0.04);">
                                 <div style="width:56px; height:56px; border-radius:50%; background:#f1f5f9; display:inline-flex; align-items:center; justify-content:center; margin-bottom:12px;">
@@ -932,11 +995,23 @@
                     return;
                 }
 
+                const lockBannerHtml = activeAssign ? `
+                    <div id="driver-active-lock-notice" style="background:#fff7ed; border:1px solid #fdba74; border-radius:14px; padding:14px 16px; margin-bottom:14px;">
+                        <div style="font-weight:800; font-size:15px; color:#9a3412;"><i class="fa-solid fa-lock"></i> Route Already In Progress</div>
+                        <div style="font-size:13px; color:#7c2d12; margin-top:4px;">Please complete your current route before starting another route.</div>
+                        <div style="font-size:12px; font-weight:700; color:#0f172a; margin-top:6px;">Active Route: ${activeAssign.route_name || activeAssign.day_label || 'Active Route'}</div>
+                        <button onclick="openActiveDriverRouteMap()" class="btn btn-primary" style="width:100%; margin-top:10px; padding:10px 12px; border-radius:10px; font-weight:700; border:none;">Resume Active Route</button>
+                    </div>` : '';
+
                 let cardsHtml = assignments.map(item => {
                     const st = item.status || 'ASSIGNED';
                     const isActive = (st === 'IN_PROGRESS');
+                    const isLockedOut = Boolean(activeAssign && !isActive);
+                    const clickHandler = isLockedOut
+                        ? `showRouteAlreadyInProgressNotice(window.activeInProgressAssignment)`
+                        : (isActive ? `openActiveDriverRouteMap()` : `previewDriverAssignment(${item.id})`);
                     return `
-                        <div onclick="previewDriverAssignment(${item.id})" style="display:flex; align-items:center; justify-content:space-between; padding:14px 16px; border:1px solid ${isActive ? '#3b82f6' : '#e2e8f0'}; background:${isActive ? '#eff6ff' : '#ffffff'}; border-radius:14px; cursor:pointer; margin-bottom:10px; box-shadow:0 1px 4px rgba(15,23,42,0.04);">
+                        <div onclick="${clickHandler}" data-assignment-id="${item.id}" data-locked="${isLockedOut ? '1' : '0'}" style="display:flex; align-items:center; justify-content:space-between; padding:14px 16px; border:1px solid ${isActive ? '#3b82f6' : '#e2e8f0'}; background:${isActive ? '#eff6ff' : (isLockedOut ? '#f8fafc' : '#ffffff')}; opacity:${isLockedOut ? '0.6' : '1'}; border-radius:14px; cursor:${isLockedOut ? 'not-allowed' : 'pointer'}; margin-bottom:10px; box-shadow:0 1px 4px rgba(15,23,42,0.04);">
                             <div>
                                 <div style="font-weight:800; font-size:16px; color:#0f172a;">${item.day_label || 'Assigned Day'}</div>
                                 <div style="font-size:13px; color:#475569; margin-top:3px;">${item.route_name || ''}</div>
@@ -944,7 +1019,7 @@
                             </div>
                             <div style="display:flex; align-items:center; gap:8px;">
                                 ${statusBadge(st)}
-                                <i class="fa-solid fa-chevron-right" style="color:#94a3b8; font-size:13px;"></i>
+                                <i class="fa-solid ${isLockedOut ? 'fa-lock' : 'fa-chevron-right'}" style="color:#94a3b8; font-size:13px;"></i>
                             </div>
                         </div>`;
                 }).join('');
@@ -954,6 +1029,7 @@
                             <h2 style="margin:0; font-size:21px; font-weight:800; color:#0f172a;">My Assigned Routes</h2>
                             <span style="font-size:12px; font-weight:700; color:#64748b;">${assignments.length} route${assignments.length === 1 ? '' : 's'}</span>
                         </div>
+                        ${lockBannerHtml}
                         <div id="driver-route-preview-box"></div>
                         <div id="driver-assigned-cards-list">${cardsHtml}</div>
                     </div>`;
@@ -968,6 +1044,10 @@
         };
 
         window.previewDriverAssignment = async function(assignId) {
+            if (window.activeInProgressAssignment && Number(window.activeInProgressAssignment.id) !== Number(assignId)) {
+                showRouteAlreadyInProgressNotice(window.activeInProgressAssignment);
+                return;
+            }
             const drvToken = (window.currentDriverToken || localStorage.getItem('driver_token') || '').toString();
             const box = document.getElementById('driver-route-preview-box');
             if (!drvToken || !box) return;
@@ -983,7 +1063,9 @@
                 const a = data.assignment || {};
                 const custs = (data.customers || []).filter(c => Number(c.id) >= 0 && c.name !== 'End Location / Depot');
                 const actionBtn = a.status === 'ASSIGNED'
-                    ? `<button onclick="startDriverAssignedRoute(${a.id})" class="btn btn-primary" style="width:100%; margin-top:10px; padding:12px; border-radius:10px; font-weight:700;">Start Route (${a.day_label})</button>`
+                    ? (window.activeInProgressAssignment && Number(window.activeInProgressAssignment.id) !== Number(a.id)
+                        ? `<div style="margin-top:10px; font-size:12px; color:#9a3412; font-weight:700; text-align:center; padding:10px; background:#fff7ed; border:1px solid #fdba74; border-radius:8px;">Route Already In Progress — Please complete your current route before starting another route.</div>`
+                        : `<button onclick="startDriverAssignedRoute(${a.id})" class="btn btn-primary" style="width:100%; margin-top:10px; padding:12px; border-radius:10px; font-weight:700;">Start Route (${a.day_label})</button>`)
                     : (a.status === 'IN_PROGRESS'
                         ? `<button onclick="openActiveDriverRouteMap()" class="btn btn-primary" style="width:100%; margin-top:10px; padding:12px; border-radius:10px; font-weight:700;">Open Active Route</button>`
                         : `<div style="margin-top:10px; font-size:12px; color:#475569; font-weight:700; text-align:center; padding:8px; background:#f1f5f9; border-radius:8px;">Route Completed & History Preserved</div>`);
@@ -1005,6 +1087,7 @@
         };
 
         window.openActiveDriverRouteMap = function() {
+            pushActiveRouteLockState();
             showDriverMapRouteContainers();
             try { initMap(); } catch(e) { console.warn("initMap error:", e); }
             try { init(); } catch(e) { console.warn("init error:", e); }
@@ -1012,6 +1095,10 @@
         };
 
         window.startDriverAssignedRoute = async function(assignId) {
+            if (window.activeInProgressAssignment && Number(window.activeInProgressAssignment.id) !== Number(assignId)) {
+                showRouteAlreadyInProgressNotice(window.activeInProgressAssignment);
+                return;
+            }
             const drvToken = (window.currentDriverToken || localStorage.getItem('driver_token') || '').toString();
             if (!drvToken) return;
             try {
@@ -1021,9 +1108,20 @@
                 });
                 const data = await res.json();
                 if (!res.ok || !data.success) {
-                    alert(data.error || "Unable to start route.");
+                    if (res.status === 409 && data.active_assignment_id) {
+                        window.activeInProgressAssignment = {
+                            id: data.active_assignment_id,
+                            route_name: data.active_route_name || 'Active Route',
+                            status: 'IN_PROGRESS',
+                            is_active_session: true
+                        };
+                        showRouteAlreadyInProgressNotice(window.activeInProgressAssignment);
+                    } else {
+                        alert(data.error || "Unable to start route.");
+                    }
                     return;
                 }
+                window.activeInProgressAssignment = data.assignment || { id: assignId, status: 'IN_PROGRESS', is_active_session: true };
                 window.currentRouteSessionId = data.route_session_id || null;
                 window.isAlreadyAutoOffline = false;
                 window.hasAssignedRoute = true;
@@ -1031,6 +1129,7 @@
                     truckId = String(data.truck_id);
                     window.currentTruckId = truckId;
                 }
+                pushActiveRouteLockState();
                 showDriverMapRouteContainers();
                 try { initMap(); } catch(e) { console.warn("initMap error:", e); }
                 init();
@@ -1442,6 +1541,16 @@
                     let isCanc = s.subStops ? s.subStops.every(ss => isStopSkippedByCancel(ss)) : isStopSkippedByCancel(s);
                     // Preserve complete planned route (completed AND skipped stops remain part of the planned line)
                     if (!isCanc) latlngs.push([latNum, lngNum]);
+                } else if (window.activeInProgressAssignment) {
+                    const chatModal = document.getElementById('driver-chat-modal');
+                    if (chatModal && chatModal.style.display === 'flex') {
+                        closeDriverChat();
+                        return;
+                    }
+                    showDriverMapRouteContainers();
+                    pushActiveRouteLockState();
+                    alert(`Route Already In Progress\n\nPlease complete your current route before starting another route.\n\nActive Route: ${window.activeInProgressAssignment.route_name || window.activeInProgressAssignment.day_label || 'Active Route'}`);
+                    return;
                 }
             });
 
@@ -1728,6 +1837,9 @@
                             Great job! You completed <b>${totalCompleted}</b> stops today.<br>
                             Your truck has <b>automatically gone offline</b>.
                         </p>
+                        <button onclick="showDriverRouteSelection()" class="btn btn-primary" style="width:100%; padding:13px; font-size:15px; border-radius:12px; margin-bottom:10px; border:none;">
+                            <i class="fa-solid fa-calendar-days"></i> My Assigned Routes
+                        </button>
                         <button onclick="window.driverLogout()" class="btn btn-primary" style="width:100%; padding:14px; font-size:15px; border-radius:12px; background:#334155; border:none; box-shadow:0 4px 12px rgba(0, 0, 0, 0.15);">
                             <i class="fa-solid fa-arrow-right-from-bracket"></i> Logout & Close App
                         </button>
@@ -2046,14 +2158,19 @@
                         driver_id: driverId,
                         stop_id: primaryStopId,
                         status: status,
-                        updates: updates
+                        updates: updates,
+                        route_session_id: window.currentRouteSessionId || undefined,
+                        assignment_id: window.activeInProgressAssignment ? window.activeInProgressAssignment.id : undefined
                     })
                 }).then(async r => {
                     if (r && r.ok) {
                         try {
                             const rData = await r.json();
                             if (rData && rData.route_completed) {
+                                window.activeInProgressAssignment = null;
+                                window.currentRouteSessionId = null;
                                 triggerImmediateAutoOffline();
+                                await showDriverRouteSelection();
                             }
                         } catch(_) {}
                         if (!fbOk) {
@@ -2193,6 +2310,16 @@
             stop.subStops.forEach(ss => {
                 if (ss.status === 'PENDING' && !isStopSkippedByCancel(ss)) {
                     updates[ss.id + "/status"] = 'SKIPPED';
+                } else if (window.activeInProgressAssignment) {
+                    const chatModal = document.getElementById('driver-chat-modal');
+                    if (chatModal && chatModal.style.display === 'flex') {
+                        closeDriverChat();
+                        return;
+                    }
+                    showDriverMapRouteContainers();
+                    pushActiveRouteLockState();
+                    alert(`Route Already In Progress\n\nPlease complete your current route before starting another route.\n\nActive Route: ${window.activeInProgressAssignment.route_name || window.activeInProgressAssignment.day_label || 'Active Route'}`);
+                    return;
                 }
             });
             
@@ -3074,10 +3201,28 @@
                 document.getElementById('login-overlay').style.display = 'none';
                 document.getElementById('truck-title').innerText = truckId ? ("Truck " + truckId) : "Driver Dashboard";
 
-                // Always land on full-screen My Assigned Routes after login/cold launch (no map behind it, no GPS started yet);
-                // only open direct map view when explicitly deep-linked with ?token= AND an active route already exists.
+                // Check if driver already has an IN_PROGRESS route; if so, lock & restore it immediately
+                // across login, refresh, logout/login, and app restart.
+                let activeAssign = null;
+                try {
+                    const rRes = await fetch(getBackendUrl() + '/api/driver/routes', {
+                        headers: { 'Authorization': 'Bearer ' + token, 'X-Driver-Token': token }
+                    });
+                    if (rRes.ok) {
+                        const rJson = await rRes.json();
+                        const rList = Array.isArray(rJson.assignments) ? rJson.assignments : [];
+                        activeAssign = rList.find(a => a && a.status === 'IN_PROGRESS' && a.is_active_session)
+                            || rList.find(a => a && a.status === 'IN_PROGRESS')
+                            || null;
+                    }
+                } catch(_) {}
+                window.activeInProgressAssignment = activeAssign;
+                if (activeAssign && activeAssign.route_session_id) {
+                    window.currentRouteSessionId = activeAssign.route_session_id;
+                }
+
                 const hasDeepLinkToken = Boolean(urlParams.get('token')) && !options.fromLogin;
-                const openDirectMapView = Boolean(hasDeepLinkToken && truckId && data.has_assigned_route);
+                const openDirectMapView = Boolean(activeAssign || (hasDeepLinkToken && truckId && data.has_assigned_route));
 
                 if (openDirectMapView) {
                     showDriverMapRouteContainers();
@@ -3101,7 +3246,11 @@
                     }
                 }
                 
-                if (openDirectMapView) {
+                if (activeAssign) {
+                    pushActiveRouteLockState();
+                    try { init(); } catch(e) { console.warn("init error:", e); }
+                    loadDriverRouteFromBackendFallback();
+                } else if (openDirectMapView) {
                     showDriverLoadingCard("Loading stops for Truck " + truckId + "...");
                 } else {
                     await showDriverRouteSelection();
@@ -3823,6 +3972,16 @@
                         btn.style.background = '#f1f5f9';
                         btn.style.color = '#475569';
                     }
+                } else if (window.activeInProgressAssignment) {
+                    const chatModal = document.getElementById('driver-chat-modal');
+                    if (chatModal && chatModal.style.display === 'flex') {
+                        closeDriverChat();
+                        return;
+                    }
+                    showDriverMapRouteContainers();
+                    pushActiveRouteLockState();
+                    alert(`Route Already In Progress\n\nPlease complete your current route before starting another route.\n\nActive Route: ${window.activeInProgressAssignment.route_name || window.activeInProgressAssignment.day_label || 'Active Route'}`);
+                    return;
                 }
             });
         };
@@ -3992,6 +4151,16 @@
                             return;
                         }
                     } catch(e) {}
+                } else if (window.activeInProgressAssignment) {
+                    const chatModal = document.getElementById('driver-chat-modal');
+                    if (chatModal && chatModal.style.display === 'flex') {
+                        closeDriverChat();
+                        return;
+                    }
+                    showDriverMapRouteContainers();
+                    pushActiveRouteLockState();
+                    alert(`Route Already In Progress\n\nPlease complete your current route before starting another route.\n\nActive Route: ${window.activeInProgressAssignment.route_name || window.activeInProgressAssignment.day_label || 'Active Route'}`);
+                    return;
                 }
             });
         }

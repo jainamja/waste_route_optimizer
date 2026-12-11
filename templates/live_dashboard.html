@@ -907,15 +907,23 @@
         let map;
         let data;
         let currentRenderId = 0;
+        let _loadDataSeq = 0;
+        let routeOverlayLayer = null;
         const colors = ['#2F5FFF', '#e11d48', '#059669', '#d97706', '#7c3aed', '#0284c7', '#be123c', '#0f766e', '#a16207', '#6d28d9'];
         
         function initMap() {
+            if (routeOverlayLayer) {
+                try { routeOverlayLayer.clearLayers(); } catch(e){}
+                routeOverlayLayer = null;
+            }
+            liveTruckMarkers = {};
             if(map) {
                 try { map.remove(); } catch(e){}
                 map = null;
             }
             if (typeof L === 'undefined' || !L.map) return;
             map = L.map("map", { zoomControl: false }).setView([23.0225, 72.5714], 11);
+            routeOverlayLayer = L.layerGroup().addTo(map);
             L.control.zoom({ position: 'bottomright' }).addTo(map);
             // Light basemap
             L.tileLayer("https://{s}.google.com/vt/lyrs=m&hl=en&x={x}&y={y}&z={z}", { maxZoom: 20, subdomains:["mt0","mt1","mt2","mt3"] }).addTo(map);
@@ -983,9 +991,11 @@
                     dataUrl += '&truck_id=' + window.editingAssignedTruckId;
                 }
             }
+            const reqSeq = ++_loadDataSeq;
             fetch(dataUrl, { cache: 'no-store' })
                 .then(res => res.json())
                 .then(resData => {
+                    if (reqSeq !== _loadDataSeq) return;
                     window.currentTemplateId = resData.current_template_id;
                     window.currentTemplateName = resData.current_template_name;
                     window.isEditingTemplate = (window.currentTemplateId != null && (!resData.is_from_template || window.isEditAssigned));
@@ -993,7 +1003,7 @@
                     let nameInput = document.getElementById('template-name');
                     if (nameInput) {
                         if (window.currentTemplateName) {
-                            if (!nameInput.value) nameInput.value = window.currentTemplateName;
+                            nameInput.value = window.currentTemplateName;
                         } else {
                             nameInput.value = '';
                         }
@@ -1001,6 +1011,11 @@
 
                     setDisplay('loading-state', 'none');
                     if (resData.error || !resData.routes || resData.routes.length === 0) {
+                        data = resData;
+                        currentRenderId++;
+                        if (routeOverlayLayer) {
+                            try { routeOverlayLayer.clearLayers(); } catch(e){}
+                        }
                         setDisplay('empty-state', 'block');
                         setDisplay('error-state', 'none');
                         setDisplay('dashboard-content', 'none');
@@ -1048,6 +1063,7 @@
                     }
                 })
                 .catch(err => {
+                    if (reqSeq !== _loadDataSeq) return;
                     console.error("Failed to load routes:", err);
                     setDisplay('loading-state', 'none');
                     setDisplay('empty-state', 'none');
@@ -1186,7 +1202,14 @@
         function renderMap() {
             currentRenderId++;
             let thisRenderId = currentRenderId;
-            initMap();
+            if (!map) {
+                initMap();
+            } else if (routeOverlayLayer) {
+                routeOverlayLayer.clearLayers();
+            } else {
+                routeOverlayLayer = L.layerGroup().addTo(map);
+            }
+            const overlayTarget = routeOverlayLayer || map;
             
             let allLats = [];
             let allLngs = [];
@@ -1243,8 +1266,8 @@
                 let startIcon = L.divIcon({className: 'custom-div-icon', html: `<div style='background-color:var(--green); width:16px; height:16px; border-radius:50%; border:3px solid white; box-shadow:0 2px 4px rgba(0,0,0,0.3);'></div>`});
                 let endIcon = L.divIcon({className: 'custom-div-icon', html: `<div style='background-color:var(--amber); width:16px; height:16px; border-radius:50%; border:3px solid white; box-shadow:0 2px 4px rgba(0,0,0,0.3);'></div>`});
 
-                L.marker(startCoord, {icon: startIcon}).bindPopup(`<b>Start - ${escapeHtml(routeLabel)}</b>`).addTo(map);
-                L.marker(endCoord, {icon: endIcon}).bindPopup(`<b>End - ${escapeHtml(routeLabel)}</b>`).addTo(map);
+                L.marker(startCoord, {icon: startIcon}).bindPopup(`<b>Start - ${escapeHtml(routeLabel)}</b>`).addTo(overlayTarget);
+                L.marker(endCoord, {icon: endIcon}).bindPopup(`<b>End - ${escapeHtml(routeLabel)}</b>`).addTo(overlayTarget);
 
                 let stopsMap = {};
                 truckRoute.forEach(customerId => {
@@ -1304,7 +1327,7 @@
                         </div>
                     `;
                     let customIcon = L.divIcon({ html: iconHtml, className: 'custom-div-icon', iconSize: null, iconAnchor: [12, 12] });
-                    L.marker(coord, { icon: customIcon }).bindPopup(popupHtml, {maxHeight: 350}).addTo(map);
+                    L.marker(coord, { icon: customIcon }).bindPopup(popupHtml, {maxHeight: 350}).addTo(overlayTarget);
                 });
                 
                 latlngs.push(endCoord);
@@ -1366,15 +1389,15 @@
                             }
                         });
                         if (allOk && mergedCoords.length > 0) {
-                            L.geoJSON({ type: 'LineString', coordinates: mergedCoords }, { style: { color: color, weight: 5, opacity: 0.85 } }).addTo(map);
+                            L.geoJSON({ type: 'LineString', coordinates: mergedCoords }, { style: { color: color, weight: 5, opacity: 0.85 } }).addTo(overlayTarget);
                         } else {
                             // Fallback polyline
-                            L.polyline(routingWaypoints, { color: color, weight: 4, opacity: 0.7, dashArray: '6, 6' }).addTo(map);
+                            L.polyline(routingWaypoints, { color: color, weight: 4, opacity: 0.7, dashArray: '6, 6' }).addTo(overlayTarget);
                         }
                     }).catch(e => {
                         if (thisRenderId !== currentRenderId) return;
                         console.error('OSRM fetch error:', e);
-                        L.polyline(routingWaypoints, { color: color, weight: 4, opacity: 0.7, dashArray: '6, 6' }).addTo(map);
+                        L.polyline(routingWaypoints, { color: color, weight: 4, opacity: 0.7, dashArray: '6, 6' }).addTo(overlayTarget);
                     });
                 }
             });
