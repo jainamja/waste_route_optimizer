@@ -189,3 +189,10 @@ def test_admin_dashboard_assigned_routes_ui_contracts():
     assert 'data-assignment-id="${assignArg}"' in html
     assert 'unassignRoute(${r.id},' in html
     assert 'assignment_id: assignmentId' in html
+    tpl_block = html.split('data.templates.forEach(t => {')[1].split("document.getElementById('template-list').innerHTML")[0]
+    assert 'assignTemplateToDriverPrompt' not in tpl_block
+    assert 'Assign Driver' not in tpl_block
+    assert 'viewTemplate(' in tpl_block
+    assert 'deployTemplate(' in tpl_block
+    assert 'editTemplate(' in tpl_block
+    assert 'deleteTemplate(' in tpl_block

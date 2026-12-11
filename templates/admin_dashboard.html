@@ -1831,7 +1831,6 @@
                         data.templates.forEach(t => {
                             let actionBtns = `<button onclick="viewTemplate(${t.id})" class="btn btn-outline" style="padding:8px 14px; font-size:13px; background:white;"><i class="fa-solid fa-map-location-dot"></i> View Stops & Map</button>`;
                             if (canDeploy) actionBtns += `<button onclick="deployTemplate(${t.id})" class="btn btn-primary" style="padding:8px 16px; font-size:14px;"><i class="fa-solid fa-paper-plane"></i> Deploy</button>`;
-                            if (canDeploy) actionBtns += `<button onclick="assignTemplateToDriverPrompt(${t.id}, '${String(t.name).replace(/'/g, '')}')" class="btn btn-outline" style="padding:8px 14px; font-size:13px; background:white;"><i class="fa-solid fa-user-check"></i> Assign Driver</button>`;
                             if (canEdit) actionBtns += `<button onclick="editTemplate(${t.id})" class="btn btn-outline" style="padding:8px 16px; font-size:14px; background:white;"><i class="fa-solid fa-pen"></i> Edit</button>`;
                             if (canDelete) actionBtns += `<button onclick="deleteTemplate(${t.id})" style="background:none; border:none; color:var(--red, #ef4444); cursor:pointer; font-size:16px; padding:4px;" title="Delete Template"><i class="fa-solid fa-trash-can"></i></button>`;
 
@@ -1844,7 +1843,7 @@
                                             <p>Saved on ${t.created_at}</p>
                                         </div>
                                     </div>
-                                    <div style="display:flex; align-items:center; gap:12px;">
+                                    <div style="display:flex; align-items:center; justify-content:flex-end; flex-wrap:wrap; gap:10px;">
                                         ${actionBtns}
                                     </div>
                                 </div>
