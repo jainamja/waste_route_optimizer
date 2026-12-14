@@ -6951,6 +6951,7 @@ def sync_firebase_to_sql(template_id=None, force=False):
                         
                     stops = route_info.get('stops')
                     if stops:
+                        fb_monotonic_push = {}
                         for stop_id_str, stop_data in stops.items():
                             try:
                                 stop_id = int(stop_id_str)
@@ -6976,8 +6977,13 @@ def sync_firebase_to_sql(template_id=None, force=False):
                                 fb_lng = stop_data.get('lng')
                                 fb_addr = stop_data.get('address')
                                 
-                                if fb_status in ('PENDING', 'COMPLETED', 'SKIPPED') and c.status != fb_status:
-                                    c.status = fb_status
+                                sql_st = (c.status or 'PENDING').upper()
+                                if fb_status in ('PENDING', 'COMPLETED', 'SKIPPED') and sql_st != fb_status:
+                                    # Monotonic progression: never allow stale Firebase PENDING to revert COMPLETED/SKIPPED in SQLite
+                                    if sql_st in ('COMPLETED', 'SKIPPED') and fb_status == 'PENDING':
+                                        fb_monotonic_push[f"{c.id}/status"] = sql_st
+                                    else:
+                                        c.status = fb_status
                                 if fb_conf and c.confirmation != fb_conf:
                                     c.confirmation = fb_conf
                                 if fb_bag is not None and bool(getattr(c, 'deliver_bag', False)) != bool(fb_bag):
@@ -7004,6 +7010,15 @@ def sync_firebase_to_sql(template_id=None, force=False):
                                         pass
                                 if fb_addr and str(fb_addr).strip() and c.address != fb_addr:
                                     c.address = fb_addr
+                        if fb_monotonic_push:
+                            try:
+                                _fb_http_patch(
+                                    f"{firebase_url}/routes/route_{truck_id_int}/stops.json?{get_firebase_auth_param(id_token)}",
+                                    fb_monotonic_push,
+                                    timeout=3
+                                )
+                            except Exception:
+                                pass
 
                 # Keep driver-assigned instance SavedTemplates in sync with updated stop coordinates
                 try:
@@ -10486,20 +10501,65 @@ def mark_stop_status():
                 
     eff_truck_id = truck_id or getattr(caller, 'truck_id', None)
     updated_ids = []
+    already_completed = False
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    active_assign_id = None
     if per_stop_statuses:
-        q = Customer.query.filter(Customer.id.in_(list(per_stop_statuses.keys())))
-        if caller.role != 'ADMIN' and eff_truck_id:
-            q = q.filter(Customer.truck_id == int(eff_truck_id))
-        matching_rows = q.all()
-        for row in matching_rows:
-            target_status = per_stop_statuses.get(row.id, status)
-            # Only mutate status; preserve truck_id, stop_number, coords, confirmation, metadata
-            row.status = target_status
-            updated_ids.append(row.id)
-            if not eff_truck_id and row.truck_id is not None:
-                eff_truck_id = row.truck_id
-        if matching_rows:
-            db.session.commit()
+        with assignment_coordination_guard():
+            q = Customer.query.filter(Customer.id.in_(list(per_stop_statuses.keys())))
+            if caller.role != 'ADMIN' and eff_truck_id:
+                q = q.filter(Customer.truck_id == int(eff_truck_id))
+            matching_rows = q.all()
+            changed_any = False
+            for row in matching_rows:
+                target_status = per_stop_statuses.get(row.id, status)
+                cur_status = (row.status or 'PENDING').upper()
+                # Idempotent & monotonic: do not regress an already-COMPLETED stop back to PENDING via duplicate/stale calls
+                if cur_status == target_status:
+                    updated_ids.append(row.id)
+                elif cur_status == 'COMPLETED' and target_status == 'PENDING':
+                    updated_ids.append(row.id)
+                else:
+                    # Only mutate status; preserve truck_id, stop_number, coords, confirmation, metadata
+                    row.status = target_status
+                    changed_any = True
+                    updated_ids.append(row.id)
+                if not eff_truck_id and row.truck_id is not None:
+                    eff_truck_id = row.truck_id
+            already_completed = bool(matching_rows) and not changed_any and status in ('COMPLETED', 'SKIPPED')
+
+            # Keep the active DriverRouteAssignment's snapshot synchronized with completed/skipped stop statuses
+            if eff_truck_id is not None and matching_rows:
+                active_da = DriverRouteAssignment.query.filter_by(
+                    truck_id=int(eff_truck_id),
+                    status='IN_PROGRESS',
+                    is_active_session=True
+                ).first()
+                if active_da:
+                    active_assign_id = active_da.id
+                    if active_da.snapshot_template_id:
+                        snap = db.session.get(SavedTemplate, active_da.snapshot_template_id)
+                        if snap and snap.customers_json:
+                            try:
+                                snap_custs = json.loads(snap.customers_json or '[]')
+                                row_status_by_id = {str(r.id): r.status for r in matching_rows}
+                                row_seq_by_id = {(r.name, r.stop_number): r.status for r in matching_rows}
+                                snap_dirty = False
+                                for sc in snap_custs:
+                                    sc_id = str(sc.get('id'))
+                                    new_st = row_status_by_id.get(sc_id) or row_seq_by_id.get((sc.get('name'), sc.get('stop_number')))
+                                    if new_st and sc.get('status') != new_st:
+                                        sc['status'] = new_st
+                                        if new_st in ('COMPLETED', 'SKIPPED'):
+                                            sc['completed_at'] = now_iso
+                                        snap_dirty = True
+                                if snap_dirty:
+                                    snap.customers_json = json.dumps(snap_custs)
+                            except Exception:
+                                pass
+
+            if matching_rows:
+                db.session.commit()
         
     now_ms = int(time.time() * 1000)
     try:
@@ -10565,6 +10625,8 @@ def mark_stop_status():
         'success': True,
         'updated': updated_ids or list(per_stop_statuses.keys()),
         'status': status,
+        'already_completed': already_completed,
+        'assignment_id': active_assign_id,
         'route_completed': route_completed,
         'remaining_pending': remaining_pending,
         'auto_offline': auto_offline

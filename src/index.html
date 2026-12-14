@@ -1222,14 +1222,83 @@
             }
         };
 
+        function _getLocalTerminalStoreKey() {
+            const sess = (window.currentRouteSessionId || (window.activeInProgressAssignment && window.activeInProgressAssignment.route_session_id) || truckId || 'default');
+            return `driver_terminal_stops_${sess}`;
+        }
+
+        function _getLocalTerminalStops() {
+            try {
+                const raw = localStorage.getItem(_getLocalTerminalStoreKey());
+                const parsed = raw ? JSON.parse(raw) : {};
+                return (parsed && typeof parsed === 'object') ? parsed : {};
+            } catch (_) {
+                return {};
+            }
+        }
+
+        function _saveLocalTerminalStops(mapObj) {
+            try {
+                localStorage.setItem(_getLocalTerminalStoreKey(), JSON.stringify(mapObj || {}));
+            } catch (_) {}
+        }
+
+        function _recordLocalTerminalStops(updates, pendingSync) {
+            const cur = _getLocalTerminalStops();
+            const nowTs = Date.now();
+            Object.keys(updates || {}).forEach(k => {
+                const sid = String(k).split('/')[0];
+                const st = String(updates[k] || '').toUpperCase();
+                if (st === 'COMPLETED' || st === 'SKIPPED') {
+                    cur[sid] = { status: st, pendingSync: Boolean(pendingSync), ts: nowTs };
+                }
+            });
+            _saveLocalTerminalStops(cur);
+        }
+
+        function _markLocalStopsSynced(stopIds) {
+            const cur = _getLocalTerminalStops();
+            let changed = false;
+            (stopIds || []).forEach(sid => {
+                const k = String(sid);
+                if (cur[k] && cur[k].pendingSync) {
+                    cur[k].pendingSync = false;
+                    changed = true;
+                }
+            });
+            if (changed) _saveLocalTerminalStops(cur);
+        }
+
+        function _rollbackLocalTerminalStops(updates) {
+            const cur = _getLocalTerminalStops();
+            Object.keys(updates || {}).forEach(k => {
+                delete cur[String(k).split('/')[0]];
+            });
+            _saveLocalTerminalStops(cur);
+        }
+
         function applyRouteStopsObject(data) {
             if (data && Object.keys(data).length > 0 && window.hasAssignedRoute !== false) {
+                const localTerm = _getLocalTerminalStops();
+                let localDirty = false;
                 let allStops = [];
                 for (let key in data) {
                     if (data[key] && typeof data[key] === 'object' && data[key].name) {
-                        allStops.push({ id: key, ...data[key] });
+                        const rowCopy = { id: key, ...data[key] };
+                        const loc = localTerm[String(key)];
+                        if (loc && (loc.status === 'COMPLETED' || loc.status === 'SKIPPED')) {
+                            if ((rowCopy.status || 'PENDING').toUpperCase() === 'PENDING') {
+                                rowCopy.status = loc.status;
+                                rowCopy.pendingSync = Boolean(loc.pendingSync);
+                            } else if (rowCopy.status === loc.status && loc.pendingSync) {
+                                loc.pendingSync = false;
+                                localDirty = true;
+                            }
+                        }
+                        allStops.push(rowCopy);
                     }
                 }
+                if (localDirty) _saveLocalTerminalStops(localTerm);
                 allStops.sort((a, b) => (a.sequence || 999) - (b.sequence || 999));
 
                 // Assign original route Sr. No. BEFORE hiding cancelled-only stops so Sr. No. always matches Admin
@@ -2082,6 +2151,7 @@
         }
 
         window.submitStopStatusUpdate = function(updates, primaryStopId, status, onFinished) {
+            _recordLocalTerminalStops(updates, true);
             // 0. Optimistic local status update (mutates only status; never clears routeLine or stops)
             try {
                 let localChanged = false;
@@ -2166,7 +2236,10 @@
                     if (r && r.ok) {
                         try {
                             const rData = await r.json();
+                            const confirmedIds = (rData && Array.isArray(rData.updated)) ? rData.updated : Object.keys(updates || {}).map(k => k.split('/')[0]);
+                            _markLocalStopsSynced(confirmedIds);
                             if (rData && rData.route_completed) {
+                                try { localStorage.removeItem(_getLocalTerminalStoreKey()); } catch(_) {}
                                 window.activeInProgressAssignment = null;
                                 window.currentRouteSessionId = null;
                                 triggerImmediateAutoOffline();
@@ -2176,9 +2249,16 @@
                         if (!fbOk) {
                             loadDriverRouteFromBackendFallback();
                         }
+                    } else if (r && (r.status === 400 || r.status === 403 || r.status === 409)) {
+                        _rollbackLocalTerminalStops(updates);
+                        try {
+                            const errBody = await r.json();
+                            alert((errBody && errBody.error) || "Unable to update stop status.");
+                        } catch(_) {}
+                        loadDriverRouteFromBackendFallback();
                     }
                 }).catch(err => {
-                    console.warn("[REST SYNC] Mark stop status fallback failed:", err);
+                    console.warn("[REST SYNC] Mark stop status offline/pending sync:", err);
                 });
             } catch(e) {}
         };
