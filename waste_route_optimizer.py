@@ -6115,9 +6115,7 @@ def admin_set_driver_truck():
                 if not other_on_old:
                     Customer.query.filter_by(truck_id=old_truck).delete()
                 if driver.assigned_template_id:
-                    old_inst = db.session.get(SavedTemplate, driver.assigned_template_id)
-                    if old_inst and getattr(old_inst, 'is_assigned_instance', False):
-                        db.session.delete(old_inst)
+                    _safe_delete_unused_snapshot(driver.assigned_template_id)
                     driver.assigned_template_id = None
 
             update_assignment_intent_status(op_id, 'COMMITTED', commit=False)
@@ -6291,9 +6289,7 @@ def admin_delete_driver(driver_id):
         update_assignment_intent_status(op_id, 'REVOKED', driver_id=driver.id, commit=False)
 
         if driver.assigned_template_id:
-            old_inst = db.session.get(SavedTemplate, driver.assigned_template_id)
-            if old_inst and getattr(old_inst, 'is_assigned_instance', False):
-                db.session.delete(old_inst)
+            _safe_delete_unused_snapshot(driver.assigned_template_id)
 
         try:
             id_token = get_firebase_token()
@@ -9074,9 +9070,7 @@ def assign_route():
     
     if not template_id:
         if driver.assigned_template_id:
-            old_inst = db.session.get(SavedTemplate, driver.assigned_template_id)
-            if old_inst and getattr(old_inst, 'is_assigned_instance', False):
-                db.session.delete(old_inst)
+            _safe_delete_unused_snapshot(driver.assigned_template_id)
         driver.assigned_template_id = None
         Customer.query.filter_by(truck_id=driver.truck_id).delete()
         db.session.commit()
@@ -9555,8 +9549,7 @@ def get_assigned_routes():
         total_stops = len(stops_q)
         pending_stops = len([c for c in stops_q if _is_actionable_pending_stop(c)])
         if total_stops > 0 and pending_stops == 0:
-            if getattr(t, 'is_assigned_instance', False):
-                db.session.delete(t)
+            _safe_delete_unused_snapshot(t.id)
             d.assigned_template_id = None
             continue
         res.append({
@@ -9651,9 +9644,7 @@ def unassign_route():
         
     for d in drivers:
         if d.assigned_template_id:
-            old_inst = db.session.get(SavedTemplate, d.assigned_template_id)
-            if old_inst and getattr(old_inst, 'is_assigned_instance', False):
-                db.session.delete(old_inst)
+            _safe_delete_unused_snapshot(d.assigned_template_id)
         d.assigned_template_id = None
         if d.truck_id:
             Customer.query.filter_by(truck_id=d.truck_id).delete()
@@ -9801,6 +9792,21 @@ def _extract_day_label(route_name, explicit_day=None):
     return (rn[:40] if rn else 'Route')
 
 
+def _safe_delete_unused_snapshot(snap_id):
+    """Delete an assigned SavedTemplate snapshot ONLY if no DriverRouteAssignment references it."""
+    if not snap_id:
+        return
+    try:
+        snap_obj = db.session.get(SavedTemplate, int(snap_id))
+    except Exception:
+        return
+    if not snap_obj or not getattr(snap_obj, 'is_assigned_instance', False):
+        return
+    still_referenced = DriverRouteAssignment.query.filter_by(snapshot_template_id=snap_obj.id).first()
+    if not still_referenced:
+        db.session.delete(snap_obj)
+
+
 def _finalize_completed_driver_route(driver_obj, eff_truck_id, now_ms=None, req_jti=None, clear_active_pointer=False):
     """
     Idempotently finalize an active driver route when no actionable pending stops remain:
@@ -9827,17 +9833,36 @@ def _finalize_completed_driver_route(driver_obj, eff_truck_id, now_ms=None, req_
         if active_da.snapshot_template_id and eff_truck_id is not None:
             snap = db.session.get(SavedTemplate, active_da.snapshot_template_id)
             if snap:
+                existing_meta_by_id = {}
+                try:
+                    for old_sc in json.loads(snap.customers_json or '[]'):
+                        if isinstance(old_sc, dict) and old_sc.get('id') is not None:
+                            existing_meta_by_id[str(old_sc.get('id'))] = old_sc
+                except Exception:
+                    existing_meta_by_id = {}
                 latest_stops = Customer.query.filter_by(truck_id=int(eff_truck_id)).order_by(Customer.stop_number.asc()).all()
                 if latest_stops:
-                    snap.customers_json = json.dumps([{
-                        'id': c.id, 'name': c.name, 'phone': c.phone, 'address': c.address,
-                        'location_url': c.location_url, 'lat': c.lat, 'lng': c.lng,
-                        'status': c.status, 'truck_id': int(eff_truck_id), 'stop_number': c.stop_number,
-                        'confirmation': c.confirmation if c.confirmation else 'NOT_CONFIRMED',
-                        'deliver_bag': bool(getattr(c, 'deliver_bag', False)),
-                        'customer_status': getattr(c, 'customer_status', 'ACTIVE') or 'ACTIVE',
-                        'master_customer_id': getattr(c, 'master_customer_id', None)
-                    } for c in latest_stops])
+                    now_iso = now_utc.isoformat()
+                    merged_stops = []
+                    for c in latest_stops:
+                        prev_sc = existing_meta_by_id.get(str(c.id), {})
+                        c_status = (c.status or 'PENDING').upper()
+                        c_conf = c.confirmation if c.confirmation else 'NOT_CONFIRMED'
+                        comp_ts = prev_sc.get('completed_at')
+                        if not comp_ts and (c_status in ('COMPLETED', 'SKIPPED') or (c_conf or '').upper() in ('CANCELLED', 'CANCELED')):
+                            comp_ts = now_iso
+                        merged_stops.append({
+                            'id': c.id, 'name': c.name, 'phone': c.phone, 'address': c.address,
+                            'location_url': c.location_url, 'lat': c.lat, 'lng': c.lng,
+                            'status': c_status, 'truck_id': int(eff_truck_id), 'stop_number': c.stop_number,
+                            'confirmation': c_conf,
+                            'deliver_bag': bool(getattr(c, 'deliver_bag', False)),
+                            'customer_status': getattr(c, 'customer_status', 'ACTIVE') or 'ACTIVE',
+                            'master_customer_id': getattr(c, 'master_customer_id', None),
+                            'completed_at': comp_ts,
+                            'remarks': prev_sc.get('remarks') or prev_sc.get('reason') or None,
+                        })
+                    snap.customers_json = json.dumps(merged_stops)
 
     # Keep User.assigned_template_id intact on mark_stop_status so /driver reload still shows Shift Complete & history,
     # unless explicitly cleared (e.g. driver_finish_route or starting the next day's route).
@@ -10177,10 +10202,54 @@ def api_admin_route_history_detail(assign_id):
                 stops = json.loads(snap.customers_json or '[]')
             except Exception:
                 stops = []
+
+    completed_customers = []
+    skipped_customers = []
+    cancelled_customers = []
+    clean_stops = []
+    seen_stop_ids = set()
+    for idx, s in enumerate(stops):
+        if not isinstance(s, dict):
+            continue
+        try:
+            sid = int(s.get('id') or 0)
+        except (ValueError, TypeError):
+            sid = 0
+        if sid <= -1000 or (s.get('name') or '').strip() == 'End Location / Depot':
+            continue
+        uniq_key = (sid if sid != 0 else None, idx if sid == 0 else None)
+        if uniq_key in seen_stop_ids:
+            continue
+        seen_stop_ids.add(uniq_key)
+        st = (s.get('status') or 'PENDING').strip().upper()
+        conf = (s.get('confirmation') or 'NOT_CONFIRMED').strip().upper()
+        entry = {
+            'id': s.get('id'),
+            'stop_number': s.get('stop_number') or (len(clean_stops) + 1),
+            'name': s.get('name') or 'Customer',
+            'address': s.get('address') or '',
+            'phone': s.get('phone') or '',
+            'status': 'CANCELLED' if (st == 'PENDING' and conf in ('CANCELLED', 'CANCELED')) else st,
+            'confirmation': conf,
+            'completed_at': s.get('completed_at'),
+            'remarks': s.get('remarks') or s.get('reason') or '',
+        }
+        clean_stops.append(entry)
+        if st == 'COMPLETED':
+            completed_customers.append(entry)
+        elif st == 'SKIPPED':
+            skipped_customers.append(entry)
+        elif conf in ('CANCELLED', 'CANCELED'):
+            cancelled_customers.append(entry)
+
+    hist_summary = _build_history_summary_item(da, driver_user=drv)
     return jsonify({
         'success': True,
-        'history': _build_history_summary_item(da, driver_user=drv),
-        'customers': stops
+        'history': hist_summary,
+        'customers': clean_stops,
+        'completed_customers': completed_customers,
+        'skipped_customers': skipped_customers,
+        'cancelled_customers': cancelled_customers,
     })
 
 

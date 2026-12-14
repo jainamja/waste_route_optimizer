@@ -378,6 +378,16 @@
         }
 
         /* Admin Messenger and Notification Styles */
+        .admin-quick-dispatch-bar {
+            background: white;
+            border-top: 1px solid #e2e8f0;
+            padding: 8px 12px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            width: 100%;
+            box-sizing: border-box;
+        }
         .admin-quick-chip {
             padding: 5px 11px;
             font-size: 11px;
@@ -392,6 +402,9 @@
             font-family: inherit;
             display: inline-flex;
             align-items: center;
+            flex: 0 1 auto;
+            max-width: 100%;
+            line-height: 1.25;
         }
         .admin-quick-chip:hover {
             background: #e2e8f0;
@@ -4306,7 +4319,7 @@
         </div>
         
         <!-- Quick Dispatch Chips -->
-        <div style="background:white; border-top:1px solid #e2e8f0; padding:8px 12px; display:flex; gap:6px; overflow-x:auto; white-space:nowrap; scrollbar-width:none;">
+        <div id="admin-quick-dispatch-bar" class="admin-quick-dispatch-bar">
             <button onclick="sendAdminCanned('📞 Please call dispatch when safe.')" class="admin-quick-chip">📞 Call Dispatch</button>
             <button onclick="sendAdminCanned('📍 What is your current status/ETA?')" class="admin-quick-chip">📍 Status / ETA?</button>
             <button onclick="sendAdminCanned('⚠️ Road delay reported. Proceed carefully.')" class="admin-quick-chip">⚠️ Road Delay</button>
@@ -4940,5 +4953,3 @@
     </script>
 </body>
 </html>
-
-

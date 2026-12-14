@@ -483,31 +483,108 @@
             gap: 32px;
             width: 100%;
         }
+        .admin-mobile-nav {
+            display: none;
+            position: relative;
+            width: 100%;
+        }
+        .admin-mobile-nav-trigger {
+            width: 100%;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            padding: 10px 14px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+            background: var(--bg-subtle, #f8fafc);
+            color: var(--text-main);
+            font-family: 'Inter', sans-serif;
+            font-size: 14px;
+            font-weight: 700;
+            cursor: pointer;
+            min-height: 44px;
+            box-sizing: border-box;
+        }
+        .admin-mobile-nav-trigger:focus-visible {
+            outline: 2px solid var(--primary);
+            outline-offset: 2px;
+        }
+        .admin-mobile-nav-current {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .admin-mobile-nav-current i {
+            color: var(--primary);
+        }
+        .admin-mobile-nav-chevron {
+            color: var(--text-muted);
+            font-size: 12px;
+            transition: transform 0.18s ease;
+            flex-shrink: 0;
+        }
+        .admin-mobile-nav.open .admin-mobile-nav-chevron {
+            transform: rotate(180deg);
+        }
+        .admin-mobile-nav-menu {
+            display: none;
+            position: absolute;
+            top: calc(100% + 6px);
+            left: 0;
+            right: 0;
+            z-index: 1200;
+            background: #ffffff;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+            padding: 6px;
+            max-height: 70vh;
+            overflow-y: auto;
+        }
+        .admin-mobile-nav.open .admin-mobile-nav-menu {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+        .admin-mobile-nav-item {
+            width: 100%;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 10px 12px;
+            border: none;
+            border-radius: 8px;
+            background: transparent;
+            color: var(--text-main);
+            font-family: 'Inter', sans-serif;
+            font-size: 13.5px;
+            font-weight: 600;
+            text-align: left;
+            cursor: pointer;
+            min-height: 40px;
+        }
+        .admin-mobile-nav-item:hover {
+            background: var(--bg-subtle, #f8fafc);
+        }
+        .admin-mobile-nav-item.active {
+            background: var(--primary-subtle, #eff6ff);
+            color: var(--primary);
+            font-weight: 700;
+        }
         @media (max-width: 960px) {
             .admin-nav-container {
-                padding: 6px 12px;
+                padding: 8px 12px;
             }
             .admin-nav-tabs {
-                flex-wrap: wrap;
-                overflow-x: visible;
-                gap: 6px;
-                padding: 2px 0 6px 0;
+                display: none;
             }
-            .nav-tab-btn {
-                padding: 8px 11px;
-                font-size: 12.5px;
-                gap: 5px;
-                border-radius: 10px;
-                border: 1px solid var(--border);
-                border-bottom: 2px solid transparent;
-                background: var(--bg-subtle, #f8fafc);
-                flex: 1 1 auto;
-                justify-content: center;
-            }
-            .nav-tab-btn.active {
-                background: var(--primary-subtle, #eff6ff);
-                border-color: var(--primary);
-                border-bottom-color: var(--primary);
+            .admin-mobile-nav {
+                display: block;
             }
         }
 </style>
@@ -682,6 +759,35 @@
     <!-- Admin Navigation Bar with Dedicated Tabs -->
     <div class="admin-nav-bar">
         <div class="admin-nav-container">
+            <div class="admin-mobile-nav" id="admin-mobile-nav">
+                <button type="button" class="admin-mobile-nav-trigger" id="admin-mobile-nav-trigger" onclick="toggleMobileAdminNav()" aria-expanded="false" aria-haspopup="true" aria-controls="admin-mobile-nav-menu">
+                    <span class="admin-mobile-nav-current" id="admin-mobile-nav-current">
+                        <i class="fa-solid fa-gauge-high"></i>
+                        <span>Overview</span>
+                    </span>
+                    <i class="fa-solid fa-chevron-down admin-mobile-nav-chevron"></i>
+                </button>
+                <div class="admin-mobile-nav-menu" id="admin-mobile-nav-menu" role="menu">
+                    <button type="button" class="admin-mobile-nav-item active" id="mobile-nav-item-overview" onclick="selectMobileAdminTab('overview')" role="menuitem">
+                        <i class="fa-solid fa-gauge-high"></i> Overview
+                    </button>
+                    <button type="button" class="admin-mobile-nav-item" id="mobile-nav-item-customers" onclick="selectMobileAdminTab('customers')" role="menuitem">
+                        <i class="fa-solid fa-users"></i> Master Customer List
+                    </button>
+                    <button type="button" class="admin-mobile-nav-item" id="mobile-nav-item-templates" onclick="selectMobileAdminTab('templates')" role="menuitem">
+                        <i class="fa-solid fa-layer-group"></i> Saved Templates
+                    </button>
+                    <button type="button" class="admin-mobile-nav-item" id="mobile-nav-item-drivers" onclick="selectMobileAdminTab('drivers')" role="menuitem">
+                        <i class="fa-solid fa-id-card"></i> Driver Management
+                    </button>
+                    <button type="button" class="admin-mobile-nav-item" id="mobile-nav-item-history" onclick="selectMobileAdminTab('history')" role="menuitem">
+                        <i class="fa-solid fa-clock-rotate-left"></i> Route History
+                    </button>
+                    <button type="button" class="admin-mobile-nav-item" id="mobile-nav-item-users" onclick="selectMobileAdminTab('users')" role="menuitem">
+                        <i class="fa-solid fa-user-shield"></i> User Management
+                    </button>
+                </div>
+            </div>
             <nav class="admin-nav-tabs" role="tablist" aria-label="Admin Navigation Tabs">
                 <button type="button" class="nav-tab-btn active" id="tab-btn-overview" onclick="switchAdminTab('overview')" role="tab" aria-selected="true" aria-controls="pane-overview">
                     <i class="fa-solid fa-gauge-high"></i> Overview
@@ -1733,6 +1839,30 @@
         const SERVER_INITIAL_TAB = '{{ initial_tab|default("overview") }}';
         let currentActiveTab = 'overview';
 
+        function toggleMobileAdminNav(forceState) {
+            const nav = document.getElementById('admin-mobile-nav');
+            const trigger = document.getElementById('admin-mobile-nav-trigger');
+            if (!nav || !trigger) return;
+            const nextOpen = (typeof forceState === 'boolean') ? forceState : !nav.classList.contains('open');
+            nav.classList.toggle('open', nextOpen);
+            trigger.setAttribute('aria-expanded', nextOpen ? 'true' : 'false');
+        }
+
+        function selectMobileAdminTab(tabName) {
+            toggleMobileAdminNav(false);
+            switchAdminTab(tabName);
+        }
+
+        document.addEventListener('click', function(ev) {
+            const nav = document.getElementById('admin-mobile-nav');
+            if (nav && nav.classList.contains('open') && !nav.contains(ev.target)) {
+                toggleMobileAdminNav(false);
+            }
+        });
+        document.addEventListener('keydown', function(ev) {
+            if (ev.key === 'Escape') toggleMobileAdminNav(false);
+        });
+
         function switchAdminTab(tabName) {
             if (!tabName) tabName = 'overview';
             if (tabName === 'master-customers' || tabName === 'customer-list' || tabName === 'customers') tabName = 'customers';
@@ -1759,8 +1889,18 @@
 
             currentActiveTab = tabName;
 
+            const tabMetaMap = {
+                overview: { label: 'Overview', icon: 'fa-gauge-high' },
+                customers: { label: 'Master Customer List', icon: 'fa-users' },
+                templates: { label: 'Saved Templates', icon: 'fa-layer-group' },
+                drivers: { label: 'Driver Management', icon: 'fa-id-card' },
+                history: { label: 'Route History', icon: 'fa-clock-rotate-left' },
+                users: { label: 'User Management', icon: 'fa-user-shield' }
+            };
+
             validTabs.forEach(t => {
                 const btn = document.getElementById('tab-btn-' + t);
+                const mobBtn = document.getElementById('mobile-nav-item-' + t);
                 const pane = document.getElementById('pane-' + t);
                 if (btn) {
                     if (t === tabName) {
@@ -1771,10 +1911,20 @@
                         btn.setAttribute('aria-selected', 'false');
                     }
                 }
+                if (mobBtn) {
+                    mobBtn.classList.toggle('active', t === tabName);
+                }
                 if (pane) {
                     pane.style.display = (t === tabName) ? 'flex' : 'none';
                 }
             });
+
+            const curMeta = tabMetaMap[tabName] || tabMetaMap.overview;
+            const curEl = document.getElementById('admin-mobile-nav-current');
+            if (curEl) {
+                curEl.innerHTML = `<i class="fa-solid ${curMeta.icon}"></i> <span>${curMeta.label}</span>`;
+            }
+            toggleMobileAdminNav(false);
 
             try {
                 const url = new URL(window.location);
@@ -3243,18 +3393,59 @@ Do you want to proceed and apply these changes permanently?`;
                     }
                     const h = data.history || {};
                     const custs = (data.customers || []).filter(c => Number(c.id) >= 0 && c.name !== 'End Location / Depot');
+                    const compCusts = Array.isArray(data.completed_customers)
+                        ? data.completed_customers
+                        : custs.filter(c => (c.status || '').toUpperCase() === 'COMPLETED');
+                    const skipCusts = Array.isArray(data.skipped_customers)
+                        ? data.skipped_customers
+                        : custs.filter(c => (c.status || '').toUpperCase() === 'SKIPPED');
+                    const cancelCusts = Array.isArray(data.cancelled_customers)
+                        ? data.cancelled_customers
+                        : custs.filter(c => {
+                            const st = (c.status || '').toUpperCase();
+                            const cf = (c.confirmation || '').toUpperCase();
+                            return st !== 'COMPLETED' && st !== 'SKIPPED' && (cf === 'CANCELLED' || cf === 'CANCELED' || st === 'CANCELLED');
+                        });
+
                     document.getElementById('hist-detail-title').innerText = `${h.route_name || h.day_label || 'Route'} — History`;
                     document.getElementById('hist-detail-meta').innerHTML = `
                         <b>Driver:</b> ${escapeHtml(h.driver_name || ('Driver #' + h.driver_id))} ·
                         <b>Truck:</b> ${h.truck_id ? ('Truck ' + h.truck_id) : 'N/A'} ·
                         <b>Route Date:</b> ${escapeHtml(h.route_date || 'N/A')} ·
                         <b>Completed:</b> ${escapeHtml((h.completion_date || 'N/A') + (h.completion_time ? (' ' + h.completion_time) : ''))}<br>
-                        <b>Stops:</b> ${h.total_stops || 0} total · ${h.completed_stops || 0} completed · ${h.skipped_stops || 0} skipped · ${h.cancelled_stops || 0} cancelled`;
-                    document.getElementById('hist-detail-stops').innerHTML = custs.map((c, idx) => {
-                        const conf = (c.confirmation || '').toUpperCase();
-                        const stLbl = (c.status === 'COMPLETED') ? 'COMPLETED' : (c.status === 'SKIPPED' ? 'SKIPPED' : (conf === 'CANCELLED' ? 'CANCELLED' : (c.status || 'PENDING')));
-                        return `<div style="padding:8px 4px; border-bottom:1px solid #f1f5f9;"><b>#${c.stop_number || (idx + 1)} ${escapeHtml(c.name)}</b> — ${escapeHtml(c.address || '')} <span style="font-size:11px; font-weight:700; color:#475569;">[${stLbl}]</span></div>`;
-                    }).join('') || '<div style="padding:12px; color:#64748b;">No stop details recorded.</div>';
+                        <b>Stops:</b> ${h.total_stops || custs.length || 0} total · ${compCusts.length} completed · ${skipCusts.length} skipped · ${cancelCusts.length} cancelled`;
+
+                    const renderSection = (title, items, badgeColor, badgeBg) => {
+                        const rowsHtml = items.length > 0 ? items.map((c, idx) => {
+                            const stLbl = (c.status || 'COMPLETED').toUpperCase();
+                            const tsText = c.completed_at ? escapeHtml(String(c.completed_at).replace('T', ' ').slice(0, 19)) : 'Not recorded';
+                            const phoneText = c.phone ? escapeHtml(c.phone) : 'N/A';
+                            const addrText = c.address ? escapeHtml(c.address) : 'Address not recorded';
+                            const remText = (c.remarks || c.reason) ? `<div style="font-size:11.5px; color:#64748b; margin-top:2px;"><b>Remarks:</b> ${escapeHtml(c.remarks || c.reason)}</div>` : '';
+                            return `<div style="padding:8px 10px; border:1px solid #e2e8f0; border-radius:8px; margin-bottom:6px; background:#ffffff;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                                    <b style="font-size:13px; color:#0f172a;">#${c.stop_number || (idx + 1)} ${escapeHtml(c.name || 'Customer')}</b>
+                                    <span style="font-size:10.5px; font-weight:700; color:${badgeColor}; background:${badgeBg}; padding:2px 8px; border-radius:999px;">${escapeHtml(stLbl)}</span>
+                                </div>
+                                <div style="font-size:12px; color:#475569; margin-top:3px;">${addrText}</div>
+                                <div style="font-size:11.5px; color:#64748b; margin-top:3px;"><b>Phone:</b> ${phoneText} &middot; <b>Timestamp:</b> ${tsText}</div>
+                                ${remText}
+                            </div>`;
+                        }).join('') : `<div style="font-size:12px; color:#94a3b8; padding:6px 2px;">None</div>`;
+                        return `<div style="margin-bottom:14px;">
+                            <div style="font-size:12px; font-weight:800; color:${badgeColor}; text-transform:uppercase; letter-spacing:0.4px; margin-bottom:6px;">${title} (${items.length})</div>
+                            ${rowsHtml}
+                        </div>`;
+                    };
+
+                    if (custs.length === 0) {
+                        document.getElementById('hist-detail-stops').innerHTML = '<div style="padding:12px; color:#64748b;">No customer stops recorded for this historical route.</div>';
+                    } else {
+                        document.getElementById('hist-detail-stops').innerHTML =
+                            renderSection('Completed Customers', compCusts, '#15803d', '#dcfce7') +
+                            renderSection('Skipped Customers', skipCusts, '#b45309', '#fef3c7') +
+                            renderSection('Cancelled Customers', cancelCusts, '#b91c1c', '#fee2e2');
+                    }
                     document.getElementById('admin-history-detail-modal').style.display = 'flex';
                 });
         }
@@ -3948,21 +4139,26 @@ Do you want to proceed and apply these changes permanently?`;
                 noPermBanner.style.display = (!isSuper && perms.length === 0) ? 'block' : 'none';
             }
 
-            // Navigation tabs
+            // Navigation tabs (desktop & mobile dropdown)
             const tabCust = document.getElementById('tab-btn-customers');
-            if (tabCust && !hasPerm('customers.view')) tabCust.style.display = 'none';
+            const mobCust = document.getElementById('mobile-nav-item-customers');
+            if (!hasPerm('customers.view')) { if (tabCust) tabCust.style.display = 'none'; if (mobCust) mobCust.style.display = 'none'; }
 
             const tabTemplates = document.getElementById('tab-btn-templates');
-            if (tabTemplates && !hasPerm('templates.view')) tabTemplates.style.display = 'none';
+            const mobTemplates = document.getElementById('mobile-nav-item-templates');
+            if (!hasPerm('templates.view')) { if (tabTemplates) tabTemplates.style.display = 'none'; if (mobTemplates) mobTemplates.style.display = 'none'; }
 
             const tabDrivers = document.getElementById('tab-btn-drivers');
-            if (tabDrivers && !hasPerm('drivers.view')) tabDrivers.style.display = 'none';
+            const mobDrivers = document.getElementById('mobile-nav-item-drivers');
+            if (!hasPerm('drivers.view')) { if (tabDrivers) tabDrivers.style.display = 'none'; if (mobDrivers) mobDrivers.style.display = 'none'; }
 
             const tabHistory = document.getElementById('tab-btn-history');
-            if (tabHistory && !hasPerm('routes.view')) tabHistory.style.display = 'none';
+            const mobHistory = document.getElementById('mobile-nav-item-history');
+            if (!hasPerm('routes.view')) { if (tabHistory) tabHistory.style.display = 'none'; if (mobHistory) mobHistory.style.display = 'none'; }
 
             const tabUsers = document.getElementById('tab-btn-users');
-            if (tabUsers && !hasPerm('users.view')) tabUsers.style.display = 'none';
+            const mobUsers = document.getElementById('mobile-nav-item-users');
+            if (!hasPerm('users.view')) { if (tabUsers) tabUsers.style.display = 'none'; if (mobUsers) mobUsers.style.display = 'none'; }
 
             // Master customer action buttons
             const btnAddCust = document.getElementById('btn-add-customer');
