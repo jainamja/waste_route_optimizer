@@ -1933,7 +1933,7 @@
                                 ? '<span style="background:#dbeafe; color:#1d4ed8; padding:2px 8px; border-radius:10px; font-size:11px; font-weight:700; margin-left:8px;">IN PROGRESS</span>'
                                 : '<span style="background:#dcfce7; color:#15803d; padding:2px 8px; border-radius:10px; font-size:11px; font-weight:700; margin-left:8px;">ASSIGNED</span>';
                             if (canEditRoute) {
-                                actionBtns += `<button onclick="editAssignedRoute(${r.id}, '${truckArg}')" class="btn btn-outline" style="padding:8px 14px; font-size:13px; background:white;"><i class="fa-solid fa-pen"></i> Edit Route</button>`;
+                                actionBtns += `<button onclick="editAssignedRoute(${r.id}, '${truckArg}', ${assignArg})" class="btn btn-outline" style="padding:8px 14px; font-size:13px; background:white;"><i class="fa-solid fa-pen"></i> Edit Route</button>`;
                             }
                             if (canUnassign) {
                                 actionBtns += `<button onclick="unassignRoute(${r.id}, '${truckArg}', ${assignArg})" class="btn btn-outline" style="padding:8px 14px; font-size:13px; color:var(--red); border-color:#fca5a5; background:white;" title="Clear this assignment manually"><i class="fa-solid fa-xmark"></i> Unassign</button>`;
@@ -1982,9 +1982,12 @@
             }
         };
 
-        window.editAssignedRoute = function(id, truckIdStr) {
+        window.editAssignedRoute = function(id, truckIdStr, assignmentId = null) {
             let truckId = truckIdStr ? truckIdStr.split(',')[0] : '';
             let url = `/routes?mode=edit_assigned&template_id=${id}`;
+            if (assignmentId !== null && assignmentId !== undefined && assignmentId !== 'null') {
+                url += `&assignment_id=${assignmentId}`;
+            }
             if (truckId) url += `&truck_id=${truckId}`;
             window.location.href = url;
         };

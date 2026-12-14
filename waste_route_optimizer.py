@@ -7040,6 +7040,197 @@ def sync_firebase_to_sql(template_id=None, force=False):
             pass
         print("Error syncing Firebase to SQL inside get_data:", e)
 
+def _resolve_isolated_assignment_target(assignment_id=None, template_id=None):
+    """Resolve an explicit assignment_id or template_id without falling back to unrelated routes."""
+    da = None
+    snap = None
+    if assignment_id is not None and str(assignment_id).strip() not in ('', 'null', 'None'):
+        try:
+            aid = int(assignment_id)
+        except (ValueError, TypeError):
+            return None, None, ({'error': 'Invalid assignment_id'}, 400)
+        da = db.session.get(DriverRouteAssignment, aid)
+        if not da:
+            return None, None, ({'error': 'Route assignment not found'}, 404)
+        if template_id is not None and str(template_id).strip() not in ('', 'null', 'None'):
+            try:
+                tid = int(template_id)
+            except (ValueError, TypeError):
+                return None, None, ({'error': 'Invalid template_id'}, 400)
+            if da.snapshot_template_id and int(da.snapshot_template_id) != tid:
+                return None, None, ({'error': 'Ambiguous route identity: assignment_id does not match template_id'}, 400)
+        snap = db.session.get(SavedTemplate, da.snapshot_template_id) if da.snapshot_template_id else None
+        return da, snap, None
+
+    if template_id is not None and str(template_id).strip() not in ('', 'null', 'None'):
+        try:
+            tid = int(template_id)
+        except (ValueError, TypeError):
+            return None, None, ({'error': 'Invalid template_id'}, 400)
+        snap = db.session.get(SavedTemplate, tid)
+        if not snap:
+            return None, None, ({'error': 'Saved template not found'}, 404)
+        if getattr(snap, 'is_assigned_instance', False):
+            da = DriverRouteAssignment.query.filter_by(snapshot_template_id=snap.id).first()
+        return da, snap, None
+
+    return None, None, None
+
+
+def _build_snapshot_data_response(da, snap, metadata, start_coords, end_coords):
+    """Build /api/data JSON payload strictly from an isolated SavedTemplate snapshot (never mixing live Customer rows)."""
+    snap_meta = {}
+    if snap and snap.metadata_json:
+        try:
+            snap_meta = json.loads(snap.metadata_json or '{}')
+        except Exception:
+            snap_meta = {}
+
+    s_coords = start_coords
+    e_coords = end_coords
+    try:
+        if snap_meta.get('start_coords'):
+            s_coords = json.loads(snap_meta['start_coords']) or s_coords
+        elif snap_meta.get('start_coord'):
+            s_coords = [snap_meta['start_coord']]
+    except Exception:
+        pass
+    try:
+        if snap_meta.get('end_coords'):
+            e_coords = json.loads(snap_meta['end_coords']) or e_coords
+        elif snap_meta.get('end_coord'):
+            e_coords = [snap_meta['end_coord']]
+    except Exception:
+        pass
+
+    raw_stops = []
+    if snap and snap.customers_json:
+        try:
+            raw_stops = json.loads(snap.customers_json or '[]')
+        except Exception:
+            raw_stops = []
+
+    drv = db.session.get(User, da.driver_id) if da else None
+    eff_truck = (drv.truck_id if (drv and drv.truck_id is not None) else (da.truck_id if da else None))
+    route_key = f"assignment_{da.id}" if da else f"template_{snap.id if snap else 0}"
+
+    customers = []
+    route_ids = []
+    class _StopObj:
+        pass
+    stop_objs = []
+    sorted_stops = sorted(
+        [s for s in raw_stops if isinstance(s, dict)],
+        key=lambda x: (x.get('stop_number') is None, x.get('stop_number') or 0)
+    )
+    for idx, s in enumerate(sorted_stops):
+        sid = s.get('id')
+        try:
+            sid_int = int(sid) if sid is not None else (idx + 1)
+        except Exception:
+            sid_int = idx + 1
+        seq = s.get('stop_number') if s.get('stop_number') is not None else (idx + 1)
+        item = {
+            'id': sid_int,
+            'name': s.get('name', 'Stop'),
+            'phone': s.get('phone') or '',
+            'address': s.get('address') or '',
+            'location_url': s.get('location_url') or '',
+            'lat': s.get('lat'),
+            'lng': s.get('lng'),
+            'status': s.get('status') or 'PENDING',
+            'truck': eff_truck,
+            'stop_number': seq,
+            'route_key': route_key,
+            'assignment_id': da.id if da else None,
+            'confirmation': s.get('confirmation') or 'NOT_CONFIRMED',
+            'deliver_bag': bool(s.get('deliver_bag', False)),
+            'customer_status': s.get('customer_status') or 'ACTIVE',
+            'geocode_quality': s.get('geocode_quality') or 'UNKNOWN',
+            'coord_source': s.get('coord_source') or 'UNKNOWN',
+            'is_manually_corrected': bool(s.get('is_manually_corrected', False)),
+        }
+        customers.append(item)
+        route_ids.append(sid_int)
+        obj = _StopObj()
+        obj.id = sid_int
+        obj.name = item['name']
+        obj.stop_number = seq
+        obj.lat = item['lat']
+        obj.lng = item['lng']
+        obj.status = item['status']
+        obj.confirmation = item['confirmation']
+        obj.deliver_bag = item['deliver_bag']
+        obj.customer_status = item['customer_status']
+        stop_objs.append(obj)
+
+    s_coord = s_coords[0] if s_coords else '23.0225, 72.5714'
+    e_coord = e_coords[0] if e_coords else '23.0225, 72.5714'
+    det = _compute_metrics_for_stops_detailed(stop_objs, s_coord, end_coord_str=e_coord, route_key=route_key)
+    m_status = det.get('status', 'UNAVAILABLE')
+    t_dist = det.get('distance_m') if m_status == 'OK' else None
+    t_time = det.get('duration_s') if m_status == 'OK' else None
+
+    route_name = (da.route_name if da and da.route_name else (snap.name if snap else 'Assigned Route'))
+    route_groups = [{
+        'route_key': route_key,
+        'assignment_id': da.id if da else None,
+        'is_assigned': bool(da),
+        'status': da.status if da else 'TEMPLATE',
+        'truck_id': eff_truck,
+        'driver_id': drv.id if drv else (da.driver_id if da else None),
+        'driver_name': (drv.name or drv.username) if drv else None,
+        'template_id': snap.id if snap else None,
+        'template_name': route_name,
+        'distance_m': int(t_dist) if t_dist is not None else None,
+        'duration_s': int(t_time) if t_time is not None else None,
+        'drive_duration_s': det.get('drive_duration_s'),
+        'service_duration_s': det.get('service_duration_s'),
+        'metrics_provider': det.get('provider'),
+        'metrics_status': m_status,
+        'metrics_error': det.get('error'),
+        'start_coord': s_coord,
+        'end_coord': e_coord,
+    }] if customers else []
+
+    metrics_summary = {
+        'status': m_status if route_groups else 'EMPTY',
+        'total_distance_m': int(t_dist) if t_dist is not None else None,
+        'avg_duration_s': int(t_time) if t_time is not None else None,
+        'total_drive_duration_s': det.get('drive_duration_s') if m_status == 'OK' else None,
+        'total_service_duration_s': det.get('service_duration_s') if m_status == 'OK' else None,
+        'route_count': len(route_groups),
+        'calculated_count': 1 if (route_groups and m_status == 'OK') else 0,
+        'unavailable_count': 1 if (route_groups and m_status == 'UNAVAILABLE') else 0,
+        'providers': [det.get('provider')] if (route_groups and det.get('provider') and det.get('provider') != 'none') else [],
+        'error': det.get('error') if m_status == 'UNAVAILABLE' else None,
+    }
+
+    return jsonify({
+        'customers': customers,
+        'identical_coord_warnings': [],
+        'routes': [route_ids] if route_ids else [],
+        'route_groups': route_groups,
+        'route_times': [int(t_time) if t_time is not None else 0] if route_groups else [],
+        'route_distances': [int(t_dist) if t_dist is not None else 0] if route_groups else [],
+        'metrics_summary': metrics_summary,
+        'start_coords': s_coords,
+        'end_coords': e_coords,
+        'driver_tokens': {},
+        'drivers': build_live_drivers_summary(),
+        'assigned_count': 1 if (da and route_groups) else 0,
+        'unassigned_count': 0 if da else (1 if route_groups else 0),
+        'is_from_template': False,
+        'current_template_id': str(snap.id) if snap else None,
+        'current_template_name': route_name,
+        'editing_assignment_id': da.id if da else None,
+        'editing_assignment_status': da.status if da else None,
+        'isolated_snapshot': True,
+        'active_deployment': None,
+        'outlier_warnings': [],
+    })
+
+
 @app.route('/api/data')
 @login_required
 def get_data():
@@ -7047,6 +7238,7 @@ def get_data():
     if not caller or not getattr(caller, 'is_active', True):
         return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
 
+    assignment_id = request.args.get('assignment_id')
     template_id = request.args.get('template_id')
     req_truck_id = request.args.get('truck_id')
 
@@ -7061,6 +7253,7 @@ def get_data():
                 return jsonify({'error': 'Forbidden: Access limited to assigned truck'}), 403
         req_truck_id = caller.truck_id
         template_id = None
+        assignment_id = None
     elif caller.role == 'ADMIN' and not getattr(caller, 'is_superadmin', False):
         if not (user_has_permission(caller, 'routes.view') or 
                 user_has_permission(caller, 'routes.view_details') or 
@@ -7096,6 +7289,28 @@ def get_data():
 
     if not end_coords:
         end_coords = ['23.0225, 72.5714']
+
+    # Route-identity isolation: when assignment_id or template_id is requested by Admin,
+    # NEVER let truck_id hijack the query to return another route (such as an ongoing IN_PROGRESS route).
+    if caller.role != 'DRIVER' and (assignment_id or template_id):
+        da_target, snap_target, err_resp = _resolve_isolated_assignment_target(assignment_id, template_id)
+        if err_resp:
+            return jsonify(err_resp[0]), err_resp[1]
+        if da_target:
+            if da_target.status == 'IN_PROGRESS' and da_target.is_active_session:
+                drv_t = db.session.get(User, da_target.driver_id)
+                eff_tid = drv_t.truck_id if (drv_t and drv_t.truck_id is not None) else da_target.truck_id
+                if eff_tid is None:
+                    return _build_snapshot_data_response(da_target, snap_target, metadata, start_coords, end_coords)
+                req_truck_id = eff_tid
+                template_id = None
+            else:
+                return _build_snapshot_data_response(da_target, snap_target, metadata, start_coords, end_coords)
+        elif snap_target:
+            legacy_drivers = User.query.filter_by(assigned_template_id=snap_target.id).all()
+            if not legacy_drivers:
+                return _build_snapshot_data_response(None, snap_target, metadata, start_coords, end_coords)
+            req_truck_id = None
         
     unassigned_meta_list = []
     if 'unassigned_routes' in metadata and metadata['unassigned_routes']:
@@ -7600,25 +7815,58 @@ def resolve_token():
 @app.route('/download_excel')
 @any_permission_required('routes.generate_view', 'routes.view', 'customers.export')
 def download_excel():
-    customers = Customer.query.order_by(Customer.truck_id.asc(), Customer.stop_number.asc()).all()
-    if not customers: return "No data", 400
-    
+    assignment_id = request.args.get('assignment_id')
+    template_id = request.args.get('template_id')
+
     def sanitize_formula_injection(val):
         if isinstance(val, str) and len(val) > 0 and val[0] in ('=', '+', '-', '@', '\t', '\r'):
             return f"'{val}"
         return val
 
-    data = [{
-        'truck': c.truck_id,
-        'stop_number': c.stop_number,
-        'name': sanitize_formula_injection(c.name),
-        'phone': sanitize_formula_injection(c.phone),
-        'address': sanitize_formula_injection(c.address),
-        'location_url': sanitize_formula_injection(c.location_url),
-        'lat': c.lat,
-        'lng': c.lng,
-        'status': c.status
-    } for c in customers]
+    data = []
+    if assignment_id or template_id:
+        da_target, snap_target, err_resp = _resolve_isolated_assignment_target(assignment_id, template_id)
+        if err_resp:
+            return err_resp[0].get('error', 'Route not found'), err_resp[1]
+        if da_target and da_target.status == 'IN_PROGRESS' and da_target.is_active_session and da_target.truck_id is not None:
+            customers = Customer.query.filter_by(truck_id=int(da_target.truck_id)).order_by(Customer.stop_number.asc()).all()
+            data = [{
+                'truck': c.truck_id, 'stop_number': c.stop_number,
+                'name': sanitize_formula_injection(c.name), 'phone': sanitize_formula_injection(c.phone),
+                'address': sanitize_formula_injection(c.address), 'location_url': sanitize_formula_injection(c.location_url),
+                'lat': c.lat, 'lng': c.lng, 'status': c.status
+            } for c in customers]
+        elif snap_target and snap_target.customers_json:
+            raw_stops = sorted(
+                [s for s in json.loads(snap_target.customers_json or '[]') if isinstance(s, dict)],
+                key=lambda x: (x.get('stop_number') is None, x.get('stop_number') or 0)
+            )
+            eff_truck = da_target.truck_id if da_target else None
+            data = [{
+                'truck': eff_truck if eff_truck is not None else s.get('truck_id'),
+                'stop_number': s.get('stop_number'),
+                'name': sanitize_formula_injection(s.get('name')),
+                'phone': sanitize_formula_injection(s.get('phone')),
+                'address': sanitize_formula_injection(s.get('address')),
+                'location_url': sanitize_formula_injection(s.get('location_url')),
+                'lat': s.get('lat'), 'lng': s.get('lng'), 'status': s.get('status', 'PENDING')
+            } for s in raw_stops]
+        if not data:
+            return "No data", 400
+    else:
+        customers = Customer.query.order_by(Customer.truck_id.asc(), Customer.stop_number.asc()).all()
+        if not customers: return "No data", 400
+        data = [{
+            'truck': c.truck_id,
+            'stop_number': c.stop_number,
+            'name': sanitize_formula_injection(c.name),
+            'phone': sanitize_formula_injection(c.phone),
+            'address': sanitize_formula_injection(c.address),
+            'location_url': sanitize_formula_injection(c.location_url),
+            'lat': c.lat,
+            'lng': c.lng,
+            'status': c.status
+        } for c in customers]
     
     df = pd.DataFrame(data)
     export_path = os.path.join(app.config['UPLOAD_FOLDER'], 'optimized_routes.xlsx')
@@ -7634,8 +7882,33 @@ def remove_stop():
     raw_truck_id = data.get('truck_id')
     route_key_arg = data.get('route_key')
 
+    assignment_id = data.get('assignment_id') or request.args.get('assignment_id')
     if cust_id is None:
         return jsonify({'error': 'Missing customer_id or truck_id'}), 400
+
+    if assignment_id is not None and str(assignment_id).strip() not in ('', 'null', 'None'):
+        with assignment_coordination_guard():
+            da_target, snap_target, err_resp = _resolve_isolated_assignment_target(assignment_id, None)
+            if err_resp:
+                return jsonify(err_resp[0]), err_resp[1]
+            if da_target.status == 'COMPLETED':
+                return jsonify({'success': False, 'error': 'Historical completed routes are immutable and cannot be modified.'}), 409
+            if not (da_target.status == 'IN_PROGRESS' and da_target.is_active_session):
+                if not snap_target:
+                    return jsonify({'error': 'Assignment snapshot not found'}), 404
+                try:
+                    cid_int = int(cust_id)
+                except (ValueError, TypeError):
+                    return jsonify({'error': 'Invalid customer_id'}), 400
+                stops_list = json.loads(snap_target.customers_json or '[]')
+                kept = [s for s in stops_list if str(s.get('id')) != str(cid_int)]
+                if len(kept) == len(stops_list):
+                    return jsonify({'error': 'Stop not found in assigned route snapshot'}), 404
+                for idx_k, s_obj in enumerate(sorted(kept, key=lambda x: (x.get('stop_number') is None, x.get('stop_number') or 0))):
+                    s_obj['stop_number'] = idx_k + 1
+                snap_target.customers_json = json.dumps(kept)
+                db.session.commit()
+                return jsonify({'success': True, 'isolated_snapshot': True})
 
     truck_id = None
     is_unassigned_req = (raw_truck_id is None or str(raw_truck_id).strip() in ('', 'None', 'null', 'unassigned'))
@@ -7780,6 +8053,47 @@ def add_stop():
         return jsonify({'error': 'Could not resolve coordinates from the provided URL or Address.'}), 400
         
     try:
+        assignment_id = data.get('assignment_id') or request.args.get('assignment_id')
+        if assignment_id is not None and str(assignment_id).strip() not in ('', 'null', 'None'):
+            with assignment_coordination_guard():
+                da_target, snap_target, err_resp = _resolve_isolated_assignment_target(assignment_id, None)
+                if err_resp:
+                    return jsonify(err_resp[0]), err_resp[1]
+                if da_target.status == 'COMPLETED':
+                    return jsonify({'success': False, 'error': 'Historical completed routes are immutable and cannot be modified.'}), 409
+                if not (da_target.status == 'IN_PROGRESS' and da_target.is_active_session):
+                    if not snap_target:
+                        return jsonify({'error': 'Assignment snapshot not found'}), 404
+                    stops_list = json.loads(snap_target.customers_json or '[]')
+                    max_sid = max([int(s.get('id') or 0) for s in stops_list if str(s.get('id', '')).lstrip('-').isdigit()] + [0])
+                    new_sid = max(max_sid + 1, 1)
+                    target_seq = int(data.get('target_sequence') or len(stops_list))
+                    for s in stops_list:
+                        if (s.get('stop_number') or 0) > target_seq:
+                            s['stop_number'] = int(s.get('stop_number') or 0) + 1
+                    new_stop = {
+                        'id': new_sid,
+                        'name': name,
+                        'phone': phone,
+                        'address': address,
+                        'location_url': location_url,
+                        'lat': lat,
+                        'lng': lng,
+                        'status': 'PENDING',
+                        'truck_id': da_target.truck_id,
+                        'stop_number': target_seq + 1,
+                        'confirmation': 'NOT_CONFIRMED',
+                        'deliver_bag': False,
+                        'customer_status': 'ACTIVE',
+                        'geocode_quality': geocode_quality,
+                        'coord_source': coord_source,
+                        'is_manually_corrected': True,
+                    }
+                    stops_list.append(new_stop)
+                    snap_target.customers_json = json.dumps(stops_list)
+                    db.session.commit()
+                    return jsonify({'success': True, 'customer_id': new_sid, 'customer': new_stop, 'isolated_snapshot': True})
+
         max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
         new_id = max_id + 1
         
@@ -8191,7 +8505,38 @@ def ai_rebalance():
 @permission_required('routes.edit')
 def update_route_manual():
     try:
-        data = (request.get_json(silent=True) or {}).get('routes', {})
+        req_json = request.get_json(silent=True) or {}
+        assignment_id = req_json.get('assignment_id') or request.args.get('assignment_id')
+        data = req_json.get('routes', {})
+
+        if assignment_id is not None and str(assignment_id).strip() not in ('', 'null', 'None'):
+            with assignment_coordination_guard():
+                da_target, snap_target, err_resp = _resolve_isolated_assignment_target(assignment_id, None)
+                if err_resp:
+                    return jsonify(err_resp[0]), err_resp[1]
+                if da_target.status == 'COMPLETED':
+                    return jsonify({'success': False, 'error': 'Historical completed routes are immutable and cannot be modified.'}), 409
+                if not (da_target.status == 'IN_PROGRESS' and da_target.is_active_session):
+                    if not snap_target:
+                        return jsonify({'error': 'Assignment snapshot not found'}), 404
+                    stops_list = json.loads(snap_target.customers_json or '[]')
+                    stop_map = {str(s.get('id')): s for s in stops_list if isinstance(s, dict)}
+                    new_order = []
+                    seen_ids = set()
+                    for _gk, stop_ids in data.items():
+                        for cid in (stop_ids or []):
+                            s_obj = stop_map.get(str(cid))
+                            if s_obj and str(cid) not in seen_ids:
+                                seen_ids.add(str(cid))
+                                s_obj['stop_number'] = len(new_order) + 1
+                                new_order.append(s_obj)
+                    for s_obj in stops_list:
+                        if str(s_obj.get('id')) not in seen_ids:
+                            s_obj['stop_number'] = len(new_order) + 1
+                            new_order.append(s_obj)
+                    snap_target.customers_json = json.dumps(new_order)
+                    db.session.commit()
+                    return jsonify({'success': True, 'isolated_snapshot': True})
         
         customers = Customer.query.all()
         cust_map = {c.id: c for c in customers}
@@ -8349,6 +8694,7 @@ def update_customer_status():
 def update_customer_details():
     data = request.get_json(silent=True) or {}
     cust_id = data.get('id')
+    assignment_id = data.get('assignment_id') or request.args.get('assignment_id')
     if not cust_id:
         return jsonify({'error': 'Customer ID is required'}), 400
         
@@ -8356,6 +8702,52 @@ def update_customer_details():
         cust_id = int(cust_id)
     except:
         return jsonify({'error': 'Invalid customer id'}), 400
+
+    if assignment_id is not None and str(assignment_id).strip() not in ('', 'null', 'None'):
+        with assignment_coordination_guard():
+            da_target, snap_target, err_resp = _resolve_isolated_assignment_target(assignment_id, None)
+            if err_resp:
+                return jsonify(err_resp[0]), err_resp[1]
+            if da_target.status == 'COMPLETED':
+                return jsonify({'success': False, 'error': 'Historical completed routes are immutable and cannot be modified.'}), 409
+            if not (da_target.status == 'IN_PROGRESS' and da_target.is_active_session):
+                if not snap_target:
+                    return jsonify({'error': 'Assignment snapshot not found'}), 404
+                stops_list = json.loads(snap_target.customers_json or '[]')
+                tc = next((s for s in stops_list if str(s.get('id')) == str(cust_id)), None)
+                if not tc:
+                    return jsonify({'error': 'Customer stop not found in assigned route snapshot'}), 404
+                if data.get('name'):
+                    tc['name'] = str(data.get('name')).strip()
+                if 'phone' in data:
+                    tc['phone'] = str(data.get('phone') or '').strip()
+                if 'address' in data:
+                    tc['address'] = str(data.get('address') or '').strip()
+                if data.get('customer_status'):
+                    tc['customer_status'] = data.get('customer_status')
+                if data.get('confirmation'):
+                    tc['confirmation'] = data.get('confirmation')
+                if 'deliver_bag' in data:
+                    tc['deliver_bag'] = bool(data.get('deliver_bag'))
+                if 'stop_number' in data and data.get('stop_number') is not None:
+                    try:
+                        tc['stop_number'] = int(data.get('stop_number'))
+                    except Exception:
+                        pass
+                if data.get('location_url') is not None:
+                    tc['location_url'] = str(data.get('location_url') or '').strip()
+                if 'lat' in data and 'lng' in data and data.get('lat') is not None and data.get('lng') is not None:
+                    try:
+                        tc['lat'] = float(data.get('lat'))
+                        tc['lng'] = float(data.get('lng'))
+                        tc['is_manually_corrected'] = True
+                        tc['coord_source'] = 'MANUAL'
+                        tc['geocode_quality'] = 'EXACT'
+                    except Exception:
+                        pass
+                snap_target.customers_json = json.dumps(stops_list)
+                db.session.commit()
+                return jsonify({'success': True, 'isolated_snapshot': True})
         
     c = db.session.get(Customer, cust_id)
     if not c:
@@ -8811,10 +9203,33 @@ def save_template():
     data = request.get_json(silent=True) or {}
     name = data.get('name')
     t_id = data.get('id')
+    assignment_id = data.get('assignment_id') or request.args.get('assignment_id')
     is_edit_assigned = data.get('is_edit_assigned', False)
     if not name: return jsonify({'error': 'Name is required'}), 400
     
     import json
+
+    # Route-identity isolation: when saving an upcoming/completed DriverRouteAssignment,
+    # NEVER read from the shared workspace Customer table or overwrite an active driver's Firebase route.
+    if assignment_id is not None or (is_edit_assigned and t_id):
+        with assignment_coordination_guard():
+            da_target, snap_target, err_resp = _resolve_isolated_assignment_target(assignment_id, t_id)
+            if err_resp and assignment_id is not None:
+                return jsonify(err_resp[0]), err_resp[1]
+            if da_target:
+                if da_target.status == 'COMPLETED':
+                    return jsonify({'success': False, 'error': 'Historical completed routes are immutable and cannot be modified.'}), 409
+                if not (da_target.status == 'IN_PROGRESS' and da_target.is_active_session):
+                    if not snap_target:
+                        return jsonify({'error': 'Assigned route snapshot not found'}), 404
+                    incoming_custs = data.get('customers')
+                    if isinstance(incoming_custs, list):
+                        snap_target.customers_json = json.dumps(incoming_custs)
+                    snap_target.name = name
+                    snap_target.created_at = db.func.now()
+                    da_target.route_name = name
+                    db.session.commit()
+                    return jsonify({'success': True, 'id': snap_target.id, 'assignment_id': da_target.id, 'isolated_snapshot': True})
     
     # Dump Metadata
     meta_rows = Metadata.query.all()

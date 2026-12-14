@@ -822,6 +822,7 @@
     <script>
         const urlParams = new URLSearchParams(window.location.search);
         window.isEditAssigned = urlParams.get('mode') === 'edit_assigned';
+        window.editingAssignmentId = urlParams.get('assignment_id') || null;
         window.editingAssignedRouteId = urlParams.get('template_id') || null;
         window.editingAssignedTruckId = urlParams.get('truck_id') || null;
 
@@ -985,10 +986,22 @@
             if (statTimeEl && (!data || statTimeEl.innerText === '-')) statTimeEl.innerText = 'Calculating...';
 
             let dataUrl = '/api/data?_t=' + Date.now();
-            if (window.isEditAssigned && window.editingAssignedRouteId) {
-                dataUrl += '&template_id=' + window.editingAssignedRouteId;
-                if (window.editingAssignedTruckId) {
-                    dataUrl += '&truck_id=' + window.editingAssignedTruckId;
+            if (window.isEditAssigned && (window.editingAssignmentId || window.editingAssignedRouteId)) {
+                if (window.editingAssignmentId) {
+                    dataUrl += '&assignment_id=' + encodeURIComponent(window.editingAssignmentId);
+                }
+                if (window.editingAssignedRouteId) {
+                    dataUrl += '&template_id=' + encodeURIComponent(window.editingAssignedRouteId);
+                }
+            }
+            const exportBtnEl = document.getElementById('export-btn');
+            if (exportBtnEl) {
+                if (window.isEditAssigned && window.editingAssignmentId) {
+                    exportBtnEl.href = '/download_excel?assignment_id=' + encodeURIComponent(window.editingAssignmentId);
+                } else if (window.isEditAssigned && window.editingAssignedRouteId) {
+                    exportBtnEl.href = '/download_excel?template_id=' + encodeURIComponent(window.editingAssignedRouteId);
+                } else {
+                    exportBtnEl.href = '/download_excel';
                 }
             }
             const reqSeq = ++_loadDataSeq;
@@ -1538,8 +1551,10 @@
                                             headers: {'Content-Type': 'application/json'},
                                             body: JSON.stringify({
                                                 id: window.editingAssignedRouteId,
+                                                assignment_id: window.editingAssignmentId || undefined,
                                                 name: window.currentTemplateName || 'Assigned Route',
-                                                is_edit_assigned: true
+                                                is_edit_assigned: true,
+                                                customers: (data && Array.isArray(data.customers)) ? data.customers : undefined
                                             })
                                         }).then(r => r.json()).then(res => {
                                             if(res.success) window.location.href = '/dashboard';
@@ -1696,7 +1711,7 @@
             fetch('/api/update_route_manual', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ routes: newOrder })
+                body: JSON.stringify({ routes: newOrder, assignment_id: window.editingAssignmentId || undefined })
             }).then(res => res.json()).then(resData => {
                 if(resData.success) {
                     loadData();
@@ -2121,6 +2136,10 @@
                     }
                 }
             
+                if (window.editingAssignmentId) {
+                    reqData.assignment_id = window.editingAssignmentId;
+                    reqData.insert_mode = 'manual';
+                }
                 let res = await fetch('/api/add_stop', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
@@ -2165,7 +2184,7 @@
                 let res = await fetch('/api/remove_stop', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ customer_id: customerId, truck_id: truckId, route_key: routeKey || null })
+                    body: JSON.stringify({ customer_id: customerId, truck_id: truckId, route_key: routeKey || null, assignment_id: window.editingAssignmentId || undefined })
                 });
                 let resData = await res.json();
                 if (resData.success) {
@@ -2293,7 +2312,8 @@
                         confirmation: confirmation,
                         deliver_bag: deliver_bag,
                         truck_id: newTruck,
-                        stop_number: newStopNum
+                        stop_number: newStopNum,
+                        assignment_id: window.editingAssignmentId || undefined
                     })
                 });
                 let result = await res.json();
@@ -2324,7 +2344,7 @@
                     let reorderRes = await fetch('/api/update_route_manual', {
                         method: 'POST',
                         headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({ routes: newOrder })
+                        body: JSON.stringify({ routes: newOrder, assignment_id: window.editingAssignmentId || undefined })
                     });
                     let reorderData = await reorderRes.json();
                     if (!reorderData.success) {
@@ -2369,9 +2389,13 @@
             btn.disabled = true;
             btn.innerText = "Saving...";
             
-            let payload = {name: name, is_edit_assigned: false};
+            let payload = {name: name, is_edit_assigned: Boolean(window.isEditAssigned)};
             if (window.currentTemplateId) {
                 payload.id = window.currentTemplateId;
+            }
+            if (window.editingAssignmentId) {
+                payload.assignment_id = window.editingAssignmentId;
+                if (data && Array.isArray(data.customers)) payload.customers = data.customers;
             }
             
             fetch('/api/save_template', {
