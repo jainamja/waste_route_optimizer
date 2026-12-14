@@ -12153,7 +12153,6 @@ def deploy_template(t_id):
         if max_id < 0:
             max_id = 0
         max_id_tracker = [max_id]
-        seen_master_in_slot = set()
 
         for idx, c in enumerate(cust_list):
             orig_slot = c.get('truck_id') if c.get('truck_id') is not None else 1
@@ -12172,16 +12171,9 @@ def deploy_template(t_id):
             master_cid = c.get('master_customer_id')
             if not is_depot and master_cid is not None:
                 try:
-                    mc_int = int(master_cid)
-                    mc_key = (orig_slot_int, mc_int)
+                    master_cid = int(master_cid)
                 except (ValueError, TypeError):
-                    mc_int = None
-                    mc_key = None
-                if mc_key is not None:
-                    if mc_key in seen_master_in_slot:
-                        continue
-                    seen_master_in_slot.add(mc_key)
-                master_cid = mc_int
+                    master_cid = None
             elif is_depot:
                 master_cid = None
 

@@ -1090,13 +1090,27 @@
                 });
         }
 
+        function isDepotStop(c) {
+            if (!c) return true;
+            const cid = c.id != null ? Number(c.id) : null;
+            return (cid !== null && !isNaN(cid) && cid <= -1000) || c.name === 'End Location / Depot';
+        }
+
+        function hasValidStopCoords(c) {
+            if (!c || c.lat == null || c.lng == null || c.lat === '' || c.lng === '') return false;
+            const cLat = Number(c.lat);
+            const cLng = Number(c.lng);
+            if (isNaN(cLat) || isNaN(cLng)) return false;
+            return !(Math.abs(cLat) < 0.0001 && Math.abs(cLng) < 0.0001);
+        }
+
         function updateHeaderStats() {
             let hasGroups = Array.isArray(data.route_groups) && data.route_groups.length > 0;
             let numRoutes = data.routes.length;
             let numAssignedTrucks = (data.assigned_count != null)
                 ? data.assigned_count
                 : (hasGroups ? data.route_groups.filter(g => g.is_assigned && g.truck_id != null).length : numRoutes);
-            let numStops = data.customers.filter(c => c.id > 0 || !String(c.id).startsWith('-')).length;
+            let numStops = (data.customers || []).filter(c => !isDepotStop(c)).length;
 
             let summary = data.metrics_summary || null;
             let totalDistM = null;
@@ -1283,16 +1297,17 @@
                 L.marker(endCoord, {icon: endIcon}).bindPopup(`<b>End - ${escapeHtml(routeLabel)}</b>`).addTo(overlayTarget);
 
                 let stopsMap = {};
+                let mapDynSr = 1;
                 truckRoute.forEach(customerId => {
-                    if (customerId <= 0 || String(customerId).startsWith('-')) return;
-                    let c = data.customers.find(c => c.id === customerId);
-                    if (c && c.lat != null && c.lng != null && c.lat !== '' && c.lng !== '' && !isNaN(Number(c.lat)) && !isNaN(Number(c.lng))) {
+                    let c = data.customers.find(x => x.id === customerId);
+                    if (!c || isDepotStop(c)) return;
+                    let displaySeq = mapDynSr++;
+                    if (hasValidStopCoords(c)) {
                         let cLat = Number(c.lat);
                         let cLng = Number(c.lng);
-                        if (Math.abs(cLat) < 0.0001 && Math.abs(cLng) < 0.0001) return;
                         let coordStr = cLat + "," + cLng;
                         if (!stopsMap[coordStr]) stopsMap[coordStr] = [];
-                        stopsMap[coordStr].push(c);
+                        stopsMap[coordStr].push(Object.assign({}, c, { _displaySeq: displaySeq }));
                         latlngs.push([cLat, cLng]);
                         allLats.push(cLat);
                         allLngs.push(cLng);
@@ -1303,7 +1318,7 @@
                     let customersHere = stopsMap[coordStr];
                     let coord = coordStr.split(',').map(Number);
                     
-                    let stopNumbers = customersHere.map(c => c.stop_number).join(', ');
+                    let stopNumbers = customersHere.map(c => c._displaySeq != null ? c._displaySeq : c.stop_number).join(', ');
                     
                     let popupHtml = `<div class="map-popup-card">`;
                     customersHere.forEach(c => {
@@ -1514,9 +1529,12 @@
                     truckRoute.forEach(customerId => {
                         let customer = data.customers.find(c => c.id === customerId);
                         if (customer) {
-                            waypoints.push(`${customer.lat},${customer.lng}`);
+                            let isDepot = isDepotStop(customer);
+                            let coordsOk = hasValidStopCoords(customer);
+                            if (coordsOk) {
+                                waypoints.push(`${Number(customer.lat)},${Number(customer.lng)}`);
+                            }
                             let isDone = customer.status === 'COMPLETED';
-                            let isDepot = customer.id < 0 || customer.name === 'End Location / Depot';
                             let currentSr = isDepot ? "-" : dynSr++;
                             let displayName = isDepot ? escapeHtml(customer.name) : `Stop ${currentSr}: ${escapeHtml(customer.name)}`;
 
@@ -1534,7 +1552,8 @@
 
                             let hasBag = !!customer.deliver_bag;
                             let bagHtml = (!isDepot && hasBag) ? `<span style="font-size:10px; font-weight:700; padding:2px 6px; border-radius:8px; margin-left:6px; background:#fff7ed; color:#ea580c; border:1px solid #f97316;"><i class="fa-solid fa-bag-shopping"></i> BAG</span>` : '';
-                            let confHtml = isDepot ? '' : `<span style="font-size:10px; font-weight:700; padding:2px 6px; border-radius:8px; margin-left:8px; ${badgeStyle}">${badgeText}</span>${bagHtml}`;
+                            let noGpsHtml = (!isDepot && !coordsOk) ? `<span style="font-size:10px; font-weight:700; padding:2px 6px; border-radius:8px; margin-left:6px; background:#fef3c7; color:#b45309; border:1px solid #f59e0b;">NO GPS COORDS</span>` : '';
+                            let confHtml = isDepot ? '' : `<span style="font-size:10px; font-weight:700; padding:2px 6px; border-radius:8px; margin-left:8px; ${badgeStyle}">${badgeText}</span>${bagHtml}${noGpsHtml}`;
 
                             let isInactive = customer.customer_status === 'INACTIVE';
                             let itemStyle = isDepot ? '' : 'cursor: grab;';
