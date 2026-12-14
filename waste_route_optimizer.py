@@ -1288,6 +1288,60 @@ def _clear_firebase_driver_stale_gps(driver_id, id_token=None):
         app.logger.warning(f"Failed clearing stale GPS for driver {driver_id}: {fb_err}")
 
 
+def ensure_sqlite_customers_integer_pk():
+    """
+    Safely migrate SQLite `customers` table if `id` is not an exact `INTEGER` primary key
+    (e.g., legacy `BIGINT` schema where omitting `id` raises NOT NULL constraint failed).
+    Preserves all existing rows, IDs, foreign references, and indexes.
+    """
+    try:
+        if db.engine.dialect.name != 'sqlite':
+            return False
+        from sqlalchemy import text
+        info = db.session.execute(text("PRAGMA table_info(customers)")).fetchall()
+        if not info:
+            return False
+        id_col = next((row for row in info if str(row[1]).lower() == 'id'), None)
+        if id_col and str(id_col[2] or '').strip().upper() == 'INTEGER' and int(id_col[5] or 0) == 1:
+            return False
+
+        col_defs = []
+        col_names = []
+        for row in info:
+            c_name = str(row[1])
+            c_type = str(row[2] or 'TEXT').strip() or 'TEXT'
+            c_notnull = bool(row[3])
+            c_dflt = row[4]
+            col_names.append(f'"{c_name}"')
+            if c_name.lower() == 'id':
+                col_defs.append('"id" INTEGER NOT NULL')
+            else:
+                parts = [f'"{c_name}"', c_type]
+                if c_notnull:
+                    parts.append('NOT NULL')
+                if c_dflt is not None:
+                    parts.append(f'DEFAULT {c_dflt}')
+                col_defs.append(' '.join(parts))
+
+        col_defs.append('PRIMARY KEY ("id")')
+        cols_csv = ', '.join(col_names)
+        schema_sql = f'CREATE TABLE customers_pk_migrated ({", ".join(col_defs)})'
+
+        db.session.execute(text("DROP TABLE IF EXISTS customers_pk_migrated"))
+        db.session.execute(text(schema_sql))
+        db.session.execute(text(f'INSERT INTO customers_pk_migrated ({cols_csv}) SELECT {cols_csv} FROM customers'))
+        db.session.execute(text("DROP TABLE customers"))
+        db.session.execute(text("ALTER TABLE customers_pk_migrated RENAME TO customers"))
+        db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_customers_status ON customers (status)"))
+        db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_customers_truck_id ON customers (truck_id)"))
+        db.session.execute(text("CREATE INDEX IF NOT EXISTS ix_customers_deployed_route_key ON customers (deployed_route_key)"))
+        db.session.commit()
+        return True
+    except Exception as e:
+        db.session.rollback()
+        app.logger.warning(f"SQLite customers INTEGER PK migration skipped/failed: {e}")
+        return False
+
 
 with app.app_context():
     db.create_all()
@@ -1570,6 +1624,8 @@ with app.app_context():
         db.session.commit()
     except:
         db.session.rollback()
+
+    ensure_sqlite_customers_integer_pk()
 
     # User management & granular permissions migrations
     try:
@@ -12070,6 +12126,10 @@ def deploy_template(t_id):
             db.session.add(Metadata(key='unassigned_routes', value=json.dumps(combined_ua)))
 
         existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
+        max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
+        if max_id < 0:
+            max_id = 0
+        max_id_tracker = [max_id]
         seen_master_in_slot = set()
 
         for idx, c in enumerate(cust_list):
@@ -12126,9 +12186,17 @@ def deploy_template(t_id):
                     cand -= 1
                 existing_ids.add(cand)
                 cust_kwargs['id'] = cand
-            elif raw_id > 0 and raw_id not in existing_ids:
-                existing_ids.add(raw_id)
-                cust_kwargs['id'] = raw_id
+            else:
+                is_master_id_clone = (
+                    master_cid is not None
+                    and raw_id == master_cid
+                    and db.session.get(MasterCustomer, master_cid) is not None
+                )
+                if raw_id > 0 and raw_id not in existing_ids and not is_master_id_clone:
+                    existing_ids.add(raw_id)
+                    cust_kwargs['id'] = raw_id
+                # Otherwise omit 'id' so SQLite INTEGER PRIMARY KEY / DB sequence allocates
+                # a unique PK atomically across concurrent application workers.
 
             new_cust = Customer(**cust_kwargs)
             db.session.add(new_cust)

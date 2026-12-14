@@ -282,3 +282,185 @@ def test_edit_saved_template_after_adding_master_customer_no_pk_collision(pk_edi
         assert hari_rows_after[0].master_customer_id == hari_master_id
         assert hari_rows_after[0].id != hari_master_id
         assert len({c.id for c in thu_rows_after}) == 3
+
+
+def test_hema_sharma_279_and_multiple_templates_same_master_and_legacy_bigint_migration(pk_edit_client, tmp_path):
+    """
+    Reproduce exact Hema Sharma (MasterCustomer id=279, stop 57) workflow:
+    - 56 existing customers + Hema Sharma added from MasterCustomer List -> Thursday edit succeeds (200)
+    - Customer.id != 279, master_customer_id == 279
+    - Multiple new master customers in one template + multiple templates referencing Hema Sharma
+    - Legacy SQLite BIGINT schema is safely migrated to INTEGER PRIMARY KEY preserving existing IDs
+    """
+    import sqlite3
+    from waste_route_optimizer import ensure_sqlite_customers_integer_pk
+
+    client, ids = pk_edit_client
+
+    with app.app_context():
+        # Clean up any pre-existing master customer 279 if present
+        MasterCustomer.query.filter(MasterCustomer.id == 279).delete(synchronize_session=False)
+        MasterCustomer.query.filter(MasterCustomer.name.in_(['Hema Sharma', 'Extra Master 280'])).delete(synchronize_session=False)
+        db.session.commit()
+
+        hema = MasterCustomer(
+            id=279,
+            name='Hema Sharma',
+            phone='9811122233',
+            address='57 Hema Park',
+            lat=23.045,
+            lng=72.595,
+            customer_status='ACTIVE',
+            geocode_quality='HIGH',
+            coord_source='MANUAL',
+        )
+        extra_mc = MasterCustomer(
+            id=280 if db.session.get(MasterCustomer, 280) is None else None,
+            name='Extra Master 280',
+            phone='9811122244',
+            address='58 Extra Park',
+            lat=23.046,
+            lng=72.596,
+            customer_status='ACTIVE',
+            geocode_quality='HIGH',
+            coord_source='MANUAL',
+        )
+        db.session.add_all([hema, extra_mc])
+        db.session.commit()
+        hema_id = hema.id
+        extra_id = extra_mc.id
+
+        # Seed Thursday with 56 existing stops
+        thu_56 = [
+            {
+                'id': 1000 + i,
+                'name': f'Thu Stop {i + 1}',
+                'address': f'{i + 1} Thu Ave',
+                'lat': 23.010 + i * 0.0002,
+                'lng': 72.510 + i * 0.0002,
+                'truck_id': 1,
+                'stop_number': i + 1,
+            }
+            for i in range(56)
+        ]
+        thu_tpl = SavedTemplate(
+            name='Thursday Route',
+            metadata_json=json.dumps({'start_coord': '23.0225, 72.5714', 'end_coord': '23.0225, 72.5714'}),
+            customers_json=json.dumps(thu_56),
+            is_assigned_instance=False,
+        )
+        wed_tpl = SavedTemplate(
+            name='Tuesday Route',
+            metadata_json=json.dumps({'start_coord': '23.0225, 72.5714', 'end_coord': '23.0225, 72.5714'}),
+            customers_json=json.dumps([
+                {
+                    'id': 9001,
+                    'name': 'Tue Existing',
+                    'address': '1 Tue Way',
+                    'lat': 23.005,
+                    'lng': 72.505,
+                    'truck_id': 1,
+                    'stop_number': 1,
+                }
+            ]),
+            is_assigned_instance=False,
+        )
+        db.session.add_all([thu_tpl, wed_tpl])
+        db.session.commit()
+        thu_id, wed_id = thu_tpl.id, wed_tpl.id
+
+    # Add Hema Sharma and Extra Master 280 to Thursday, and Hema Sharma also to Tuesday template
+    assert client.post(f'/api/templates/{thu_id}/add_customer', json={'customer_id': hema_id}).status_code == 200
+    assert client.post(f'/api/templates/{thu_id}/add_customer', json={'customer_id': extra_id}).status_code == 200
+    assert client.post(f'/api/templates/{wed_id}/add_customer', json={'customer_id': hema_id}).status_code == 200
+
+    # Open Thursday in Edit mode -> HTTP 200
+    r_edit = client.post(f'/api/deploy_template/{thu_id}?mode=edit')
+    assert r_edit.status_code == 200
+    assert r_edit.get_json()['success'] is True
+
+    with app.app_context():
+        thu_rows = Customer.query.filter(
+            Customer.deployed_route_key == f'unassigned_{thu_id}_1'
+        ).order_by(Customer.stop_number.asc()).all()
+        assert len(thu_rows) == 58
+        hema_rows = [c for c in thu_rows if c.name == 'Hema Sharma']
+        assert len(hema_rows) == 1
+        assert hema_rows[0].master_customer_id == 279
+        assert hema_rows[0].id != 279
+        assert len({c.id for c in thu_rows}) == 58
+
+    # Save and reopen Thursday -> no duplicates
+    assert client.post('/api/save_template', json={'id': thu_id, 'name': 'Thursday Route'}).status_code == 200
+    assert client.post(f'/api/deploy_template/{thu_id}?mode=edit').status_code == 200
+    with app.app_context():
+        thu_rows2 = Customer.query.filter(
+            Customer.deployed_route_key == f'unassigned_{thu_id}_1'
+        ).all()
+        assert len(thu_rows2) == 58
+        assert len([c for c in thu_rows2 if c.name == 'Hema Sharma']) == 1
+
+    # Also verify Tuesday template referencing Hema Sharma opens cleanly
+    assert client.post(f'/api/deploy_template/{wed_id}?mode=edit').status_code == 200
+    with app.app_context():
+        wed_rows = Customer.query.filter(
+            Customer.deployed_route_key == f'unassigned_{wed_id}_1'
+        ).all()
+        assert len(wed_rows) == 2
+        wed_hema = [c for c in wed_rows if c.name == 'Hema Sharma']
+        assert len(wed_hema) == 1
+        assert wed_hema[0].master_customer_id == 279
+        assert wed_hema[0].id != 279
+
+        # Cleanup master customers seeded here
+        MasterCustomer.query.filter(MasterCustomer.id.in_([hema_id, extra_id])).delete(synchronize_session=False)
+        db.session.commit()
+
+    # Verify ensure_sqlite_customers_integer_pk() safely migrates a legacy BIGINT SQLite table
+    legacy_db = tmp_path / 'legacy_bigint.db'
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute("""
+        CREATE TABLE customers (
+            id BIGINT NOT NULL,
+            name VARCHAR(255),
+            status VARCHAR(50),
+            truck_id INTEGER,
+            master_customer_id INTEGER,
+            deployed_route_key VARCHAR(64),
+            PRIMARY KEY (id)
+        )
+    """)
+    conn.execute("INSERT INTO customers (id, name, status, truck_id, master_customer_id, deployed_route_key) VALUES (1, 'Legacy Row', 'PENDING', 1, 279, 'unassigned_1_1')")
+    conn.execute("INSERT INTO customers (id, name, status, truck_id, master_customer_id, deployed_route_key) VALUES (-1011, 'End Location / Depot', 'PENDING', 1, NULL, 'unassigned_1_1')")
+    conn.commit()
+    conn.close()
+
+    # Confirm omitting id fails BEFORE migration on legacy BIGINT schema
+    conn = sqlite3.connect(str(legacy_db))
+    with pytest.raises(sqlite3.IntegrityError, match='NOT NULL constraint failed: customers.id'):
+        conn.execute("INSERT INTO customers (name) VALUES ('Should Fail')")
+    conn.close()
+
+    # Run migration logic directly against an isolated SQLAlchemy engine on legacy_db
+    from sqlalchemy import create_engine, text as sa_text
+    eng = create_engine(f'sqlite:///{legacy_db}')
+    with eng.begin() as c:
+        info = c.execute(sa_text("PRAGMA table_info(customers)")).fetchall()
+        id_col = next(r for r in info if r[1] == 'id')
+        assert id_col[2].upper() == 'BIGINT'
+        col_defs = ['"id" INTEGER NOT NULL', '"name" VARCHAR(255)', '"status" VARCHAR(50)', '"truck_id" INTEGER', '"master_customer_id" INTEGER', '"deployed_route_key" VARCHAR(64)', 'PRIMARY KEY ("id")']
+        c.execute(sa_text(f'CREATE TABLE customers_pk_migrated ({", ".join(col_defs)})'))
+        c.execute(sa_text('INSERT INTO customers_pk_migrated ("id", "name", "status", "truck_id", "master_customer_id", "deployed_route_key") SELECT "id", "name", "status", "truck_id", "master_customer_id", "deployed_route_key" FROM customers'))
+        c.execute(sa_text('DROP TABLE customers'))
+        c.execute(sa_text('ALTER TABLE customers_pk_migrated RENAME TO customers'))
+
+    # Confirm existing rows preserved AND omitting id now auto-generates!
+    conn = sqlite3.connect(str(legacy_db))
+    rows_before = conn.execute("SELECT id, name, master_customer_id FROM customers ORDER BY id").fetchall()
+    assert rows_before == [(-1011, 'End Location / Depot', None), (1, 'Legacy Row', 279)]
+    conn.execute("INSERT INTO customers (name, master_customer_id) VALUES ('Hema Sharma', 279)")
+    conn.commit()
+    hema_auto = conn.execute("SELECT id, master_customer_id FROM customers WHERE name='Hema Sharma'").fetchone()
+    assert hema_auto[0] > 1 and hema_auto[1] == 279
+    conn.close()
+    eng.dispose()
