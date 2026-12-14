@@ -6453,6 +6453,52 @@ def assign_driver():
                 if not unassigned_to_bind:
                     return jsonify({'error': 'Unassigned route stops not found'}), 404
 
+            # CRITICAL: If driver already has an IN_PROGRESS route, NEVER overwrite their active stops,
+            # assigned_template_id, or Firebase live route; queue the new route as an upcoming ASSIGNED assignment.
+            active_da = _get_active_in_progress_assignment(driver)
+            if is_unassigned_route_op and unassigned_to_bind and active_da:
+                ua_meta_row = Metadata.query.filter_by(key='unassigned_routes').first()
+                if ua_meta_row and ua_meta_row.value:
+                    try:
+                        ua_list = json.loads(ua_meta_row.value)
+                        matched_meta = next((u for u in ua_list if u.get('route_key') == route_key), None)
+                        if matched_meta and matched_meta.get('template_name'):
+                            unassigned_template_name = matched_meta.get('template_name')
+                        remaining_ua = [u for u in ua_list if u.get('route_key') != route_key] if route_key else []
+                        ua_meta_row.value = json.dumps(remaining_ua)
+                    except Exception:
+                        pass
+                curr = Metadata.query.filter_by(key='current_template_id').first()
+                src_tpl_id = int(curr.value) if (curr and curr.value and str(curr.value).isdigit()) else None
+                t_name = unassigned_template_name
+                if not t_name and src_tpl_id:
+                    mt = db.session.get(SavedTemplate, src_tpl_id)
+                    if mt:
+                        t_name = mt.name
+                if not t_name:
+                    cn = Metadata.query.filter_by(key='current_template_name').first()
+                    t_name = cn.value if (cn and cn.value) else f"Upcoming Route ({route_key})"
+                _apply_confirmations_and_bags(unassigned_to_bind)
+                up_custs = [{
+                    'id': c.id, 'name': c.name, 'phone': c.phone, 'address': c.address,
+                    'location_url': c.location_url, 'lat': c.lat, 'lng': c.lng,
+                    'status': 'PENDING', 'truck_id': truck_id, 'stop_number': c.stop_number,
+                    'confirmation': c.confirmation if c.confirmation else 'NOT_CONFIRMED',
+                    'deliver_bag': bool(getattr(c, 'deliver_bag', False)),
+                    'customer_status': getattr(c, 'customer_status', 'ACTIVE') or 'ACTIVE',
+                    'master_customer_id': getattr(c, 'master_customer_id', None)
+                } for c in unassigned_to_bind]
+                up_meta = {m.key: m.value for m in Metadata.query.all()}
+                resp_payload, resp_code = _queue_upcoming_driver_assignment(
+                    driver, truck_id, t_name, up_meta, up_custs, active_da, source_template_id=src_tpl_id
+                )
+                if resp_code == 200:
+                    for c in unassigned_to_bind:
+                        db.session.delete(c)
+                    db.session.commit()
+                    recompute_route_metrics()
+                return jsonify(resp_payload), resp_code
+
             old_truck_id = driver.truck_id
             conflicts = _find_conflicting_active_drivers(truck_id, exclude_driver_id=driver.id)
             if conflicts:
@@ -7477,14 +7523,16 @@ def resolve_token():
                 'firebase_custom_token': fb_custom_token
             })
         if driver.role == 'DRIVER':
-            # Check if this driver currently has an assigned template/route in SQL
+            # Check if this driver currently has an active IN_PROGRESS assignment or assigned template
+            active_da = _get_active_in_progress_assignment(driver)
             has_assigned_route = False
             assigned_tmpl_name = None
-            if driver.assigned_template_id:
-                tmpl = db.session.get(SavedTemplate, driver.assigned_template_id)
+            eff_tpl_id = (active_da.snapshot_template_id if active_da and active_da.snapshot_template_id else driver.assigned_template_id)
+            if eff_tpl_id:
+                tmpl = db.session.get(SavedTemplate, eff_tpl_id)
                 if tmpl:
                     has_assigned_route = True
-                    assigned_tmpl_name = tmpl.name
+                    assigned_tmpl_name = (active_da.route_name if active_da and active_da.route_name else tmpl.name)
             
             # Verify if customers actually exist in DB for this truck
             cust_count = 0
@@ -8489,7 +8537,8 @@ def assign_route():
         except (ValueError, TypeError):
             return jsonify({'error': 'Invalid truck_id'}), 400
 
-        if driver.truck_id != truck_id_int:
+        active_da_truck_guard = _get_active_in_progress_assignment(driver)
+        if driver.truck_id != truck_id_int and not (active_da_truck_guard and template_id):
             with assignment_coordination_guard():
                 old_truck_id = driver.truck_id
                 conflicts = _find_conflicting_active_drivers(truck_id_int, exclude_driver_id=driver.id)
@@ -8634,6 +8683,24 @@ def assign_route():
     except:
         t = None
     if not t: return jsonify({'error': 'Template not found'}), 404
+
+    # CRITICAL: If driver already has an IN_PROGRESS route, queue this template as an upcoming
+    # ASSIGNED route instead of overwriting their active route, stops, or Firebase state.
+    active_da = _get_active_in_progress_assignment(driver)
+    if active_da:
+        import json
+        t_custs = json.loads(t.customers_json or '[]')
+        for idx, sc in enumerate(t_custs):
+            sc['status'] = 'PENDING'
+            if sc.get('stop_number') is None:
+                sc['stop_number'] = idx + 1
+        t_meta = json.loads(t.metadata_json or '{}')
+        resp_payload, resp_code = _queue_upcoming_driver_assignment(
+            driver, driver.truck_id, t.name, t_meta, t_custs, active_da, source_template_id=t.id
+        )
+        if resp_code == 200:
+            db.session.commit()
+        return jsonify(resp_payload), resp_code
     
     # Create or update dedicated assigned instance for this driver
     if driver.assigned_template_id:
@@ -9195,6 +9262,98 @@ def unassign_route():
         
     recompute_route_metrics()
     return jsonify({'success': True})
+
+def _get_active_in_progress_assignment(driver):
+    """Return driver's genuinely active IN_PROGRESS DriverRouteAssignment, or None if orphaned."""
+    if not driver:
+        return None
+    active_da = DriverRouteAssignment.query.filter_by(
+        driver_id=driver.id,
+        status='IN_PROGRESS',
+        is_active_session=True
+    ).first()
+    if not active_da:
+        return None
+    eff_tid = driver.truck_id if driver.truck_id is not None else active_da.truck_id
+    if eff_tid is not None:
+        has_live_stops = Customer.query.filter(Customer.truck_id == int(eff_tid), Customer.id > -1000).count() > 0
+        if has_live_stops:
+            return active_da
+    if driver.assigned_template_id and driver.assigned_template_id == active_da.snapshot_template_id:
+        return active_da
+    return None
+
+
+def _queue_upcoming_driver_assignment(driver, truck_id, route_name, meta_dict, cust_list, active_da, source_template_id=None):
+    """Store a newly assigned route as an independent ASSIGNED upcoming route without touching an IN_PROGRESS route."""
+    day_lbl = _extract_day_label(route_name)
+    if active_da and (active_da.day_label or '').strip().lower() == day_lbl.strip().lower():
+        return {
+            'success': False,
+            'code': 'ROUTE_ALREADY_IN_PROGRESS',
+            'error': f'{driver.name or driver.username} already has {day_lbl} IN PROGRESS'
+        }, 409
+
+    existing_upcoming = DriverRouteAssignment.query.filter(
+        DriverRouteAssignment.driver_id == driver.id,
+        db.func.lower(DriverRouteAssignment.day_label) == day_lbl.lower(),
+        DriverRouteAssignment.status == 'ASSIGNED'
+    ).first()
+
+    if existing_upcoming and existing_upcoming.snapshot_template_id:
+        snap = db.session.get(SavedTemplate, existing_upcoming.snapshot_template_id)
+        if snap and getattr(snap, 'is_assigned_instance', False):
+            snap.name = route_name
+            snap.metadata_json = json.dumps(meta_dict or {})
+            snap.customers_json = json.dumps(cust_list or [])
+        else:
+            snap = SavedTemplate(
+                name=route_name,
+                metadata_json=json.dumps(meta_dict or {}),
+                customers_json=json.dumps(cust_list or []),
+                is_assigned_instance=True
+            )
+            db.session.add(snap)
+            db.session.flush()
+        existing_upcoming.truck_id = truck_id
+        existing_upcoming.source_template_id = source_template_id
+        existing_upcoming.snapshot_template_id = snap.id
+        existing_upcoming.route_name = route_name
+        da_out = existing_upcoming
+    else:
+        snap = SavedTemplate(
+            name=route_name,
+            metadata_json=json.dumps(meta_dict or {}),
+            customers_json=json.dumps(cust_list or []),
+            is_assigned_instance=True
+        )
+        db.session.add(snap)
+        db.session.flush()
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        da_out = DriverRouteAssignment(
+            driver_id=driver.id,
+            truck_id=truck_id,
+            day_label=day_lbl,
+            source_template_id=source_template_id,
+            snapshot_template_id=snap.id,
+            route_name=route_name,
+            status='ASSIGNED',
+            route_date=now_dt.strftime('%Y-%m-%d'),
+            is_active_session=False
+        )
+        db.session.add(da_out)
+        db.session.flush()
+
+    return {
+        'success': True,
+        'queued_upcoming': True,
+        'active_route_preserved': True,
+        'active_assignment_id': active_da.id if active_da else None,
+        'assignment': da_out.to_dict(),
+        'truck_id': truck_id,
+        'driver_id': driver.id
+    }, 200
+
 
 def _extract_day_label(route_name, explicit_day=None):
     """Extract canonical weekday label from explicit input or template name."""
