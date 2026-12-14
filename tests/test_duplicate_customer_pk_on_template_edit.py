@@ -464,3 +464,186 @@ def test_hema_sharma_279_and_multiple_templates_same_master_and_legacy_bigint_mi
     assert hema_auto[0] > 1 and hema_auto[1] == 279
     conn.close()
     eng.dispose()
+
+
+def test_deploy_mode_multiple_master_customers_and_concurrent_deploy(pk_edit_client):
+    """
+    Verify POST /api/deploy_template/<id>?mode=deploy succeeds with HTTP 200 when a template
+    contains multiple MasterCustomers (previously triggering mid-loop autoflush on db.session.get),
+    non-string metadata values, concurrent deploy attempts, and an active IN_PROGRESS driver route.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    client, ids = pk_edit_client
+
+    with app.app_context():
+        mc_a = MasterCustomer(
+            name='Deploy Master A',
+            phone='9800000001',
+            address='10 Alpha Rd',
+            lat=23.021,
+            lng=72.571,
+            customer_status='ACTIVE',
+            geocode_quality='HIGH',
+            coord_source='MANUAL',
+        )
+        mc_b = MasterCustomer(
+            name='Deploy Master B',
+            phone='9800000002',
+            address='20 Beta Rd',
+            lat=23.022,
+            lng=72.572,
+            customer_status='ACTIVE',
+            geocode_quality='HIGH',
+            coord_source='MANUAL',
+        )
+        db.session.add_all([mc_a, mc_b])
+        db.session.flush()
+        mc_a_id, mc_b_id = mc_a.id, mc_b.id
+
+        # Active IN_PROGRESS Tuesday route on Truck 1
+        tue_tpl = SavedTemplate(
+            name='Tuesday Route',
+            metadata_json=json.dumps({'start_coord': '23.0225, 72.5714', 'end_coord': '23.0225, 72.5714'}),
+            customers_json=json.dumps([
+                {'id': mc_a_id, 'name': 'Tue Stop 1', 'address': '1 Tue Rd', 'lat': 23.01, 'lng': 72.51, 'truck_id': 1, 'stop_number': 1}
+            ]),
+            is_assigned_instance=False,
+        )
+        # Thursday template containing TWO MasterCustomers + non-string metadata
+        thu_tpl = SavedTemplate(
+            name='Thursday Route',
+            metadata_json=json.dumps({
+                'start_coord': '23.0225, 72.5714',
+                'end_coord': '23.0225, 72.5714',
+                'extra_flag': 1,
+            }),
+            customers_json=json.dumps([
+                {'id': 1, 'name': 'Thu Old Stop', 'address': '1 Old St', 'lat': 23.011, 'lng': 72.511, 'truck_id': 1, 'stop_number': 1},
+                {'id': mc_a_id, 'master_customer_id': mc_a_id, 'name': 'Deploy Master A', 'address': '10 Alpha Rd', 'lat': 23.021, 'lng': 72.571, 'truck_id': 1, 'stop_number': 2},
+                {'id': mc_b_id, 'master_customer_id': mc_b_id, 'name': 'Deploy Master B', 'address': '20 Beta Rd', 'lat': 23.022, 'lng': 72.572, 'truck_id': 1, 'stop_number': 3},
+            ]),
+            is_assigned_instance=False,
+        )
+        db.session.add_all([tue_tpl, thu_tpl])
+        db.session.commit()
+        tue_id, thu_id = tue_tpl.id, thu_tpl.id
+
+    r_assign = client.post('/api/admin/driver_assignments', json={
+        'driver_id': ids['drv1_id'],
+        'template_id': tue_id,
+        'day_label': 'Tuesday',
+    })
+    assert r_assign.status_code in (200, 201)
+    tue_aid = r_assign.get_json()['assignment']['id']
+    with app.app_context():
+        drv_tok = generate_auth_token(db.session.get(User, ids['drv1_id']))
+    assert client.post(
+        f'/api/driver/routes/{tue_aid}/start',
+        headers={'Authorization': f'Bearer {drv_tok}'},
+    ).status_code == 200
+
+    # Normal deploy mode (single + concurrent)
+    r_dep = client.post(f'/api/deploy_template/{thu_id}?mode=deploy')
+    assert r_dep.status_code == 200
+    assert r_dep.get_json()['success'] is True
+
+    def _conc_deploy():
+        with app.test_client() as c:
+            with c.session_transaction() as sess:
+                sess['user_id'] = ids['admin_id']
+                sess['role'] = 'ADMIN'
+            return c.post(f'/api/deploy_template/{thu_id}?mode=deploy').status_code
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        statuses = list(ex.map(lambda _: _conc_deploy(), range(4)))
+    assert statuses == [200, 200, 200, 200]
+
+    with app.app_context():
+        thu_rows = Customer.query.filter(Customer.deployed_route_key == f'unassigned_{thu_id}_1').all()
+        assert len(thu_rows) == 3
+        assert len({r.id for r in thu_rows}) == 3
+        by_name = {r.name: r for r in thu_rows}
+        assert by_name['Deploy Master A'].master_customer_id == mc_a_id
+        assert by_name['Deploy Master A'].id != mc_a_id
+        assert by_name['Deploy Master B'].master_customer_id == mc_b_id
+        assert by_name['Deploy Master B'].id != mc_b_id
+        # Tuesday active route remains intact
+        assert db.session.get(DriverRouteAssignment, tue_aid).status == 'IN_PROGRESS'
+        MasterCustomer.query.filter(MasterCustomer.id.in_([mc_a_id, mc_b_id])).delete(synchronize_session=False)
+        db.session.commit()
+
+
+def test_multiprocess_deploy_customer_id_allocation_safe(tmp_path):
+    """
+    Verify Customer.id allocation in deploy_template() is safe across separate OS processes
+    (not just threads) against a shared SQLite database file.
+    """
+    import subprocess
+    import sqlite3
+
+    repo_dir = os.path.dirname(os.path.dirname(__file__))
+    mp_db = tmp_path / 'mp_deploy.db'
+    env = dict(os.environ)
+    env['DATABASE_URL'] = f'sqlite:///{mp_db}'
+    env['SECRET_KEY'] = 'mp_test_secret_key'
+
+    seed_code = """
+import json, sys
+sys.path.insert(0, %r)
+import waste_route_optimizer as wro
+from werkzeug.security import generate_password_hash
+wro.app.config['TESTING'] = True
+with wro.app.app_context():
+    wro.db.create_all()
+    adm = wro.User(username='mp_adm', password_hash=generate_password_hash('x'), role='ADMIN', is_superadmin=True, is_active=True, name='MP')
+    mc = wro.MasterCustomer(id=279, name='Hema Sharma', phone='999', address='57 Park', lat=23.04, lng=72.59, customer_status='ACTIVE')
+    tpl = wro.SavedTemplate(
+        name='MP Thu',
+        metadata_json=json.dumps({'start_coord': '23.0225, 72.5714', 'end_coord': '23.0225, 72.5714'}),
+        customers_json=json.dumps([
+            {'id': 1, 'name': 'Stop 1', 'address': '1 Rd', 'lat': 23.01, 'lng': 72.51, 'truck_id': 1, 'stop_number': 1},
+            {'id': 279, 'master_customer_id': 279, 'name': 'Hema Sharma', 'address': '57 Park', 'lat': 23.04, 'lng': 72.59, 'truck_id': 1, 'stop_number': 2},
+        ]),
+        is_assigned_instance=False,
+    )
+    wro.db.session.add_all([adm, mc, tpl])
+    wro.db.session.commit()
+    print(json.dumps({'admin_id': adm.id, 'tpl_id': tpl.id}))
+""" % (repo_dir,)
+    out = subprocess.check_output([sys.executable, '-c', seed_code], env=env, text=True)
+    ids = json.loads(out.strip().splitlines()[-1])
+
+    worker_code = """
+import json, sys
+sys.path.insert(0, %r)
+import waste_route_optimizer as wro
+wro.app.config['TESTING'] = True
+wro.app.config['ENABLE_RTDB_SYNC_IN_TESTS'] = False
+with wro.app.app_context():
+    adm = wro.db.session.get(wro.User, %d)
+    tok = wro.generate_auth_token(adm)
+with wro.app.test_client() as c:
+    res = c.post('/api/deploy_template/%d?mode=deploy', headers={'Authorization': f'Bearer {tok}'})
+    print(json.dumps({'status': res.status_code, 'body': res.get_json()}))
+""" % (repo_dir, ids['admin_id'], ids['tpl_id'])
+
+    procs = [
+        subprocess.Popen([sys.executable, '-c', worker_code], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(3)
+    ]
+    results = []
+    for p in procs:
+        stdout, stderr = p.communicate(timeout=60)
+        assert p.returncode == 0, f"worker failed: rc={p.returncode}, stderr={stderr}"
+        results.append(json.loads(stdout.strip().splitlines()[-1]))
+
+    assert all(r['status'] == 200 and r['body'].get('success') is True for r in results), f"results={results}"
+
+    conn = sqlite3.connect(str(mp_db))
+    rows = conn.execute("SELECT id, name, master_customer_id FROM customers ORDER BY id").fetchall()
+    conn.close()
+    assert len(rows) == 2
+    assert len({r[0] for r in rows}) == 2
+    hema = next(r for r in rows if r[1] == 'Hema Sharma')
+    assert hema[0] != 279 and hema[2] == 279

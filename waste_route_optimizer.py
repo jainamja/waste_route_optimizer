@@ -12008,6 +12008,27 @@ def deploy_template(t_id):
             # existing driver assignments stay intact and NEVER block admin from deploying a new template.
             protected_trucks = get_active_assigned_trucks()
 
+        # Acquire a cross-process write lock on SQLite before mutating/allocating Customer IDs
+        if db.engine.dialect.name == 'sqlite':
+            import time as _time
+            from sqlalchemy import text as _sa_text
+            for _attempt in range(8):
+                try:
+                    db.session.commit()
+                    db.session.execute(_sa_text("BEGIN IMMEDIATE"))
+                    t = db.session.get(SavedTemplate, t_id)
+                    if not t:
+                        db.session.rollback()
+                        return jsonify({'error': 'Template not found'}), 404
+                    break
+                except Exception as _lock_err:
+                    db.session.rollback()
+                    if 'locked' in str(_lock_err).lower() and _attempt < 7:
+                        _time.sleep(0.1 * (_attempt + 1))
+                        continue
+                    raise
+
+        if mode == 'deploy':
             # Deactivate all prior active deployments without deleting historical records
             now_utc = datetime.datetime.now(datetime.timezone.utc)
             prior_active = RouteDeployment.query.filter_by(status='ACTIVE').all()
@@ -12063,11 +12084,12 @@ def deploy_template(t_id):
 
         for k, v in meta_dict.items():
             if k not in ['is_from_template', 'current_template_id', 'current_template_name', 'workspace_truck_ids', 'unassigned_routes'] and k not in PROTECTED_METADATA_KEYS:
+                v_str = json.dumps(v) if isinstance(v, (dict, list)) else (str(v) if v is not None else None)
                 row = Metadata.query.filter_by(key=k).first()
                 if row:
-                    row.value = v
+                    row.value = v_str
                 else:
-                    db.session.add(Metadata(key=k, value=v))
+                    db.session.add(Metadata(key=k, value=v_str))
 
         tmpl_starts = ['23.0225, 72.5714']
         tmpl_ends = ['23.0225, 72.5714']
@@ -12126,6 +12148,7 @@ def deploy_template(t_id):
             db.session.add(Metadata(key='unassigned_routes', value=json.dumps(combined_ua)))
 
         existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
+        existing_master_ids = set(r[0] for r in db.session.query(MasterCustomer.id).all())
         max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
         if max_id < 0:
             max_id = 0
@@ -12143,7 +12166,8 @@ def deploy_template(t_id):
                 raw_id = int(c.get('id') or 0)
             except (ValueError, TypeError):
                 raw_id = 0
-            is_depot = (raw_id <= -1000 or c.get('name') == 'End Location / Depot')
+            c_name = c.get('name') or 'Customer'
+            is_depot = (raw_id <= -1000 or c_name == 'End Location / Depot')
 
             master_cid = c.get('master_customer_id')
             if not is_depot and master_cid is not None:
@@ -12166,7 +12190,7 @@ def deploy_template(t_id):
                 stop_seq = idx + 1
 
             cust_kwargs = dict(
-                name=c['name'], phone=c.get('phone'), address=c.get('address'),
+                name=c_name, phone=c.get('phone'), address=c.get('address'),
                 location_url=c.get('location_url'),
                 google_maps_url=c.get('google_maps_url'),
                 lat=c.get('lat'), lng=c.get('lng'),
@@ -12190,13 +12214,19 @@ def deploy_template(t_id):
                 is_master_id_clone = (
                     master_cid is not None
                     and raw_id == master_cid
-                    and db.session.get(MasterCustomer, master_cid) is not None
+                    and master_cid in existing_master_ids
                 )
                 if raw_id > 0 and raw_id not in existing_ids and not is_master_id_clone:
-                    existing_ids.add(raw_id)
-                    cust_kwargs['id'] = raw_id
-                # Otherwise omit 'id' so SQLite INTEGER PRIMARY KEY / DB sequence allocates
-                # a unique PK atomically across concurrent application workers.
+                    cid = raw_id
+                    if cid > max_id_tracker[0]:
+                        max_id_tracker[0] = cid
+                else:
+                    max_id_tracker[0] += 1
+                    while max_id_tracker[0] in existing_ids:
+                        max_id_tracker[0] += 1
+                    cid = max_id_tracker[0]
+                existing_ids.add(cid)
+                cust_kwargs['id'] = cid
 
             new_cust = Customer(**cust_kwargs)
             db.session.add(new_cust)
