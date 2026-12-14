@@ -6872,22 +6872,33 @@ def driver_view():
 def build_live_drivers_summary():
     """Return active driver roster and route template assignments in 2 indexed queries (zero N+1 lookups)."""
     drivers = User.query.filter_by(role='DRIVER', is_active=True).order_by(User.truck_id.asc(), User.id.asc()).all()
+    active_assignments = DriverRouteAssignment.query.filter_by(
+        status='IN_PROGRESS', is_active_session=True
+    ).all()
+    active_da_by_driver = {da.driver_id: da for da in active_assignments}
     tmpl_ids = {d.assigned_template_id for d in drivers if getattr(d, 'assigned_template_id', None)}
+    tmpl_ids.update({da.snapshot_template_id for da in active_assignments if da.snapshot_template_id})
     tmpl_names = {}
     if tmpl_ids:
         rows = db.session.query(SavedTemplate.id, SavedTemplate.name).filter(SavedTemplate.id.in_(list(tmpl_ids))).all()
         tmpl_names = {tid: tname for tid, tname in rows}
     drivers_data = []
     for d in drivers:
-        atid = getattr(d, 'assigned_template_id', None)
-        assigned_name = tmpl_names.get(atid, "No Route Assigned") if atid else "No Route Assigned"
+        active_da = active_da_by_driver.get(d.id)
+        atid = (active_da.snapshot_template_id if (active_da and active_da.snapshot_template_id) else getattr(d, 'assigned_template_id', None))
+        if active_da and active_da.route_name:
+            assigned_name = active_da.route_name
+        else:
+            assigned_name = tmpl_names.get(atid, "No Route Assigned") if atid else "No Route Assigned"
         drivers_data.append({
             'id': d.id,
             'username': d.username,
             'name': d.name,
             'truck_id': d.truck_id,
             'assigned_template_id': atid,
-            'assigned_template_name': assigned_name
+            'assigned_template_name': assigned_name,
+            'active_assignment_id': active_da.id if active_da else None,
+            'active_route_session_id': active_da.route_session_id if active_da else None
         })
     return drivers_data
 
@@ -12059,10 +12070,7 @@ def deploy_template(t_id):
             db.session.add(Metadata(key='unassigned_routes', value=json.dumps(combined_ua)))
 
         existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
-        max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
-        if max_id < 0:
-            max_id = 0
-        max_id_tracker = [max_id]
+        seen_master_in_slot = set()
 
         for idx, c in enumerate(cust_list):
             orig_slot = c.get('truck_id') if c.get('truck_id') is not None else 1
@@ -12071,29 +12079,37 @@ def deploy_template(t_id):
             except Exception:
                 orig_slot_int = 1
             r_key = f"unassigned_{t.id}_{orig_slot_int}"
-            raw_id = int(c['id'])
+            try:
+                raw_id = int(c.get('id') or 0)
+            except (ValueError, TypeError):
+                raw_id = 0
             is_depot = (raw_id <= -1000 or c.get('name') == 'End Location / Depot')
-            if not is_depot and raw_id > 0 and raw_id not in existing_ids:
-                cid = raw_id
-                existing_ids.add(cid)
+
+            master_cid = c.get('master_customer_id')
+            if not is_depot and master_cid is not None:
+                try:
+                    mc_int = int(master_cid)
+                    mc_key = (orig_slot_int, mc_int)
+                except (ValueError, TypeError):
+                    mc_int = None
+                    mc_key = None
+                if mc_key is not None:
+                    if mc_key in seen_master_in_slot:
+                        continue
+                    seen_master_in_slot.add(mc_key)
+                master_cid = mc_int
             elif is_depot:
-                cand = -(1000 + int(t.id) * 10 + orig_slot_int)
-                while cand in existing_ids:
-                    cand -= 1
-                cid = cand
-                existing_ids.add(cid)
-            else:
-                max_id_tracker[0] += 1
-                cid = max_id_tracker[0]
-                existing_ids.add(cid)
+                master_cid = None
 
             stop_seq = c.get('stop_number')
             if stop_seq is None:
                 stop_seq = idx + 1
 
-            new_cust = Customer(
-                id=cid, name=c['name'], phone=c.get('phone'), address=c.get('address'),
-                location_url=c.get('location_url'), lat=c.get('lat'), lng=c.get('lng'),
+            cust_kwargs = dict(
+                name=c['name'], phone=c.get('phone'), address=c.get('address'),
+                location_url=c.get('location_url'),
+                google_maps_url=c.get('google_maps_url'),
+                lat=c.get('lat'), lng=c.get('lng'),
                 status='PENDING', truck_id=None, deployed_route_key=r_key, stop_number=stop_seq,
                 confirmation=c.get('confirmation', 'NOT_CONFIRMED'),
                 deliver_bag=bool(c.get('deliver_bag', False)),
@@ -12101,8 +12117,20 @@ def deploy_template(t_id):
                 geocode_quality=c.get('geocode_quality', 'UNKNOWN'),
                 coord_source=c.get('coord_source', 'UNKNOWN'),
                 is_manually_corrected=c.get('is_manually_corrected', False),
-                master_customer_id=c.get('master_customer_id') or (raw_id if 0 < raw_id < 1000000 else None)
+                master_customer_id=master_cid
             )
+
+            if is_depot:
+                cand = -(1000 + int(t.id) * 10 + orig_slot_int)
+                while cand in existing_ids:
+                    cand -= 1
+                existing_ids.add(cand)
+                cust_kwargs['id'] = cand
+            elif raw_id > 0 and raw_id not in existing_ids:
+                existing_ids.add(raw_id)
+                cust_kwargs['id'] = raw_id
+
+            new_cust = Customer(**cust_kwargs)
             db.session.add(new_cust)
 
         new_deployment = None
@@ -13024,8 +13052,8 @@ def add_customer_to_template(template_id):
             return jsonify({'success': False, 'error': 'Customer not found'}), 404
 
         for c in cust_list:
-            cid = c.get('master_customer_id') or c.get('id')
-            if cid == master_cust.id:
+            mcid = c.get('master_customer_id')
+            if mcid is not None and mcid == master_cust.id:
                 return jsonify({'success': False, 'message': 'Already added to this template.', 'error': 'Already added to this template.'}), 409
             c_name = (c.get('name') or '').strip().lower()
             c_addr = (c.get('address') or '').strip().lower()
@@ -13072,7 +13100,8 @@ def add_customer_to_template(template_id):
             continue
         is_dup = False
         for c in cust_list:
-            if (c.get('master_customer_id') or c.get('id')) == master_cust.id:
+            mcid = c.get('master_customer_id')
+            if mcid is not None and mcid == master_cust.id:
                 is_dup = True; break
             c_name = (c.get('name') or '').strip().lower()
             c_addr = (c.get('address') or '').strip().lower()

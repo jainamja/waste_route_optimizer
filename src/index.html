@@ -2316,11 +2316,7 @@
                 
                 snapSheet(snapPoints.peek);
 
-                submitStopStatusUpdate(updates, stop.id, status, () => {
-                    if (allRouteDoneAfterThis) {
-                        triggerImmediateAutoOffline();
-                    }
-                });
+                submitStopStatusUpdate(updates, stop.id, status, null);
             }
         };
         

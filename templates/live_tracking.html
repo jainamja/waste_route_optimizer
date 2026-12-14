@@ -1461,6 +1461,41 @@
         }
 
         let routeListeners = {};
+        function _mergeRouteStopsMonotonic(targetStops, incomingStops, allowDeleteMissing = false) {
+            const out = Object.assign({}, targetStops || {});
+            const inc = (incomingStops && typeof incomingStops === 'object') ? incomingStops : {};
+            const incKeys = Object.keys(inc).filter(k => k !== '_stopsRev');
+            if (incKeys.length === 0) {
+                return { stops: out, changed: false };
+            }
+            let changed = false;
+            if (allowDeleteMissing) {
+                for (let exSid in out) {
+                    if (exSid === '_stopsRev') continue;
+                    if (!inc[exSid]) {
+                        delete out[exSid];
+                        changed = true;
+                    }
+                }
+            }
+            for (let sId of incKeys) {
+                const existing = out[sId];
+                const fresh = inc[sId];
+                if (!fresh || typeof fresh !== 'object') continue;
+                const exNorm = existing ? normalizeStopStatus(existing) : null;
+                const frNorm = normalizeStopStatus(fresh);
+                if (existing && (exNorm === 'COMPLETED' || exNorm === 'SKIPPED') && frNorm === 'PENDING') {
+                    // Never allow stale PENDING payload to revert an already completed/skipped stop
+                    continue;
+                }
+                if (!existing || exNorm !== frNorm || existing.status !== fresh.status || existing.confirmation !== fresh.confirmation || Boolean(existing.deliver_bag) !== Boolean(fresh.deliver_bag)) {
+                    out[sId] = Object.assign({}, existing || {}, fresh);
+                    changed = true;
+                }
+            }
+            return { stops: out, changed };
+        }
+
         function ensureTruckRouteListener(tId) {
             if (!isFirebaseAuthConfirmed()) return;
             if (!tId || isNaN(parseInt(tId))) return;
@@ -1472,11 +1507,27 @@
             // Direct listener to the truck's stops node for instant zero-delay updates
             registerFirebaseListener(pathKey, db.ref('routes/route_' + strId + '/stops'), 'value', snap => {
                 let val = snap.val();
+                if (val === null) {
+                    if (routesData['route_' + strId]) {
+                        routesData['route_' + strId].stops = {};
+                        window._routesNeedRender = true;
+                        scheduleRender();
+                    }
+                    return;
+                }
+                if (typeof val !== 'object' || Object.keys(val).length === 0) {
+                    // Ignore transient empty/partial Firebase snapshots while route is active
+                    return;
+                }
                 if (!routesData['route_' + strId]) routesData['route_' + strId] = {};
-                routesData['route_' + strId].stops = val || {};
+                const merged = _mergeRouteStopsMonotonic(routesData['route_' + strId].stops || {}, val, false);
+                routesData['route_' + strId].stops = merged.stops;
                 window._fbRouteStopUpdateAt = window._fbRouteStopUpdateAt || {};
                 window._fbRouteStopUpdateAt['route_' + strId] = Date.now();
-                window._routesNeedRender = true;
+                if (merged.changed) {
+                    _bumpStopsVersion(routesData['route_' + strId].stops);
+                    window._routesNeedRender = true;
+                }
                 scheduleRender();
             }, err => {
                 console.warn("[FIREBASE] Direct stops listener warning for truck", strId, err && err.code ? err.code : err);
@@ -1554,9 +1605,10 @@
                         let changed = false;
                         if (data.routes) {
                             for (let existingRk in routesData) {
-                                if (!data.routes[existingRk]) {
+                                const oldTid = existingRk.replace('route_', '');
+                                const stillAssigned = Boolean(driverAssignedRoutes[oldTid] || driverAssignedRoutes[String(oldTid)]);
+                                if (!data.routes[existingRk] && !stillAssigned) {
                                     delete routesData[existingRk];
-                                    const oldTid = existingRk.replace('route_', '');
                                     if (typeof clearRouteForTruck === 'function') clearRouteForTruck(oldTid);
                                     changed = true;
                                 }
@@ -1568,27 +1620,12 @@
                                 if (!routesData[rk]) routesData[rk] = { stops: {} };
                                 if (!routesData[rk].stops) routesData[rk].stops = {};
                                 let sMap = data.routes[rk].stops || {};
-                                let rkChanged = false;
-                                for (let exSid in routesData[rk].stops) {
-                                    if (exSid === '_stopsRev') continue;
-                                    if (!sMap[exSid]) {
-                                        delete routesData[rk].stops[exSid];
-                                        changed = true;
-                                        rkChanged = true;
-                                    }
+                                const merged = _mergeRouteStopsMonotonic(routesData[rk].stops, sMap, Object.keys(sMap).length > 0);
+                                routesData[rk].stops = merged.stops;
+                                if (merged.changed) {
+                                    changed = true;
+                                    _bumpStopsVersion(routesData[rk].stops);
                                 }
-                                for (let sId in sMap) {
-                                    let existing = routesData[rk].stops[sId];
-                                    let fresh = sMap[sId];
-                                    const exNorm = existing ? normalizeStopStatus(existing) : null;
-                                    const frNorm = normalizeStopStatus(fresh);
-                                    if (!existing || exNorm !== frNorm || existing.status !== fresh.status || existing.confirmation !== fresh.confirmation || Boolean(existing.deliver_bag) !== Boolean(fresh.deliver_bag)) {
-                                        routesData[rk].stops[sId] = Object.assign(existing || {}, fresh);
-                                        changed = true;
-                                        rkChanged = true;
-                                    }
-                                }
-                                if (rkChanged) _bumpStopsVersion(routesData[rk].stops);
                             }
                             if (changed) {
                                 window._routesNeedRender = true;
@@ -1683,13 +1720,15 @@
             registerFirebaseListener('routes_root', db.ref('routes'), 'value', snap => {
                 let val = snap.val() || {};
                 for (let rk in val) {
-                    if (val[rk] && val[rk].stops) {
-                    _bumpStopsVersion(val[rk].stops);
-                    window._fbRouteStopUpdateAt = window._fbRouteStopUpdateAt || {};
-                    window._fbRouteStopUpdateAt[rk] = Date.now();
+                    if (val[rk] && val[rk].stops && Object.keys(val[rk].stops).length > 0) {
+                        if (!routesData[rk]) routesData[rk] = { stops: {} };
+                        const merged = _mergeRouteStopsMonotonic(routesData[rk].stops || {}, val[rk].stops, false);
+                        routesData[rk] = Object.assign({}, routesData[rk], val[rk], { stops: merged.stops });
+                        _bumpStopsVersion(routesData[rk].stops);
+                        window._fbRouteStopUpdateAt = window._fbRouteStopUpdateAt || {};
+                        window._fbRouteStopUpdateAt[rk] = Date.now();
+                    }
                 }
-                }
-                routesData = Object.assign(routesData || {}, val);
                 window._routesNeedRender = true;
                 scheduleRender();
             }, err => {
