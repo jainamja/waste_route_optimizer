@@ -142,12 +142,8 @@ def test_master_customer_map_188_records_individual_accessibility(map_188_client
                 const popup1 = markersById[1].getPopup().getContent();
                 markersById[4].openPopup();
                 const popup4 = markersById[4].getPopup().getContent();
-
-                // Record user zoom/center, then run a background refresh with shouldFitBounds=false
+                _masterCustomerMap.closePopup();
                 _masterCustomerMap.setView([23.025, 72.575], 14, { animate: false });
-                const zBefore = _masterCustomerMap.getZoom();
-                const cBefore = _masterCustomerMap.getCenter();
-                loadMasterCustomerMapData(false);
 
                 return {
                     markerCount: markerIds.length,
@@ -162,10 +158,14 @@ def test_master_customer_map_188_records_individual_accessibility(map_188_client
                     wedColor: (_masterCustomerMapPayload.templates.find(t => t.name.includes('Wednesday')) || {}).color,
                     tueColor: (_masterCustomerMapPayload.templates.find(t => t.name.includes('Tuesday')) || {}).color,
                     unassignedColor: _masterCustomerMapPayload.unassigned_color,
-                    zBefore,
-                    cBeforeLat: cBefore.lat,
-                    cBeforeLng: cBefore.lng,
                 };
+            }""")
+            page.wait_for_timeout(350)
+            before_refresh = page.evaluate("""() => {
+                const zBefore = _masterCustomerMap.getZoom();
+                const cBefore = _masterCustomerMap.getCenter();
+                loadMasterCustomerMapData(false);
+                return { zBefore, cBeforeLat: cBefore.lat, cBeforeLng: cBefore.lng };
             }""")
             page.wait_for_timeout(350)
             after_refresh = page.evaluate("""() => ({
@@ -184,9 +184,9 @@ def test_master_customer_map_188_records_individual_accessibility(map_188_client
             assert 'Customer 188' in check['missingListText']
             assert 'Map: 186 | No coords: 2 | Total: 188' in check['badgeText']
             assert after_refresh['markerCount'] == 186
-            assert after_refresh['zAfter'] == check['zBefore']
-            assert abs(after_refresh['cAfterLat'] - check['cBeforeLat']) < 1e-6
-            assert abs(after_refresh['cAfterLng'] - check['cBeforeLng']) < 1e-6
+            assert after_refresh['zAfter'] == before_refresh['zBefore']
+            assert abs(after_refresh['cAfterLat'] - before_refresh['cBeforeLat']) < 1e-6
+            assert abs(after_refresh['cAfterLng'] - before_refresh['cBeforeLng']) < 1e-6
             assert js_errors == []
 
             browser.close()

@@ -2831,8 +2831,10 @@ Do you want to proceed and apply these changes permanently?`;
             let html = '';
             masterCustomers.forEach(c => {
                 let geocodeBadge = '';
-                if (c.lat && c.lng) {
-                    geocodeBadge = `<span style="display:inline-flex; align-items:center; gap:4px; font-size:11px; background:#eff6ff; color:#2563eb; padding:2px 8px; border-radius:12px; font-weight:600;"><i class="fa-solid fa-location-dot"></i> ${c.lat.toFixed(4)}, ${c.lng.toFixed(4)}</span>`;
+                const latNum = c.lat !== null && c.lat !== undefined && c.lat !== '' ? Number(c.lat) : NaN;
+                const lngNum = c.lng !== null && c.lng !== undefined && c.lng !== '' ? Number(c.lng) : NaN;
+                if (Number.isFinite(latNum) && Number.isFinite(lngNum)) {
+                    geocodeBadge = `<span style="display:inline-flex; align-items:center; gap:4px; font-size:11px; background:#eff6ff; color:#2563eb; padding:2px 8px; border-radius:12px; font-weight:600;"><i class="fa-solid fa-location-dot"></i> ${latNum.toFixed(4)}, ${lngNum.toFixed(4)}</span>`;
                 } else {
                     geocodeBadge = `<span style="font-size:11px; background:#f1f5f9; color:var(--text-muted); padding:2px 8px; border-radius:12px;"><i class="fa-solid fa-location-crosshairs"></i> No coords</span>`;
                 }
@@ -2866,7 +2868,7 @@ Do you want to proceed and apply these changes permanently?`;
                 }
 
                 html += `
-                    <div class="driver-item cust-item">
+                    <div class="driver-item cust-item" data-master-customer-id="${c.id}">
                         <div style="display:flex; align-items:flex-start; gap:14px; flex:1; min-width:0;">
                             <div class="driver-avatar" style="background:#eff6ff; color:var(--primary); flex-shrink:0;">
                                 <i class="fa-solid fa-user"></i>
@@ -3296,16 +3298,20 @@ Do you want to proceed and apply these changes permanently?`;
             legendEl.innerHTML = html;
         }
 
-        function buildCustomerPopupHtml(c) {
+        function buildCustomerPopupHtml(c, groupSize = 1) {
             const routeNamesText = c.template_names && c.template_names.length > 0
                 ? c.template_names.map(n => escapeHtml(n)).join(', ')
                 : 'Unassigned';
             const statusText = c.is_multi_template
                 ? `Assigned (${c.template_names.length} routes)`
                 : (c.is_assigned ? 'Assigned' : 'Unassigned');
+            const sharedBadge = groupSize > 1
+                ? `<div style="font-size:11px; color:#0369a1; background:#e0f2fe; padding:2px 6px; border-radius:6px; margin-bottom:6px; font-weight:600;">Shared location (${groupSize} customers)</div>`
+                : '';
             return `
                 <div style="min-width:190px; max-width:260px; font-family:Inter, sans-serif;">
                     <div style="font-weight:700; font-size:14px; color:#0f172a; margin-bottom:4px;">${escapeHtml(c.name)}</div>
+                    ${sharedBadge}
                     <div style="font-size:12px; color:#475569; margin-bottom:4px;">${escapeHtml(c.address || 'No address')}</div>
                     ${c.phone ? `<div style="font-size:12px; color:#475569; margin-bottom:4px;">Phone: ${escapeHtml(c.phone)}</div>` : ''}
                     <div style="font-size:12px; margin-bottom:4px;"><b>Routes:</b> ${routeNamesText}</div>
@@ -3316,7 +3322,7 @@ Do you want to proceed and apply these changes permanently?`;
 
         function renderMasterCustomerMapPins(shouldFitBounds) {
             if (!_masterCustomerMap || !_masterCustomerMapLayer || !_masterCustomerMapPayload) return;
-            _masterCustomerMap.invalidateSize();
+            _masterCustomerMap.invalidateSize({ animate: false, pan: false });
             _masterCustomerMapLayer.clearLayers();
             if (typeof _masterCustomerSpiderLegLayer !== 'undefined' && _masterCustomerSpiderLegLayer) {
                 _masterCustomerSpiderLegLayer.clearLayers();
@@ -3411,24 +3417,24 @@ Do you want to proceed and apply these changes permanently?`;
                         color: borderColor,
                         weight: c.is_multi_template ? 3 : 2,
                         opacity: 1,
-                        fillOpacity: 0.9
+                        fillOpacity: 0.9,
+                        masterCustomerId: c.id
                     });
-                    marker.bindPopup(buildCustomerPopupHtml(c));
+                    marker.bindPopup(buildCustomerPopupHtml(c, 1));
                     marker.addTo(_masterCustomerMapLayer);
                     window._masterMapMarkersById[c.id] = marker;
                     return;
                 }
 
                 // Co-located or nearby groups: spiderfy individually with pixel-exact rings & spider legs
-                if (cl.items.length <= 25 || currentZoom >= 14) {
+                if (cl.items.length <= 30 || currentZoom >= 14) {
                     const count = cl.items.length;
                     cl.items.forEach((item, idx) => {
                         const { c, latNum, lngNum } = item;
-                        const ring = Math.floor(idx / 10);
-                        const perRing = Math.min(10, count - ring * 10);
-                        const idxInRing = idx % 10;
-                        const angle = (2 * Math.PI * idxInRing) / Math.max(perRing, 1);
-                        const pxRadius = 26 + ring * 22;
+                        const ring = Math.floor(idx / 8);
+                        const idxInRing = idx % 8;
+                        const angle = (2 * Math.PI * idxInRing) / Math.max(Math.min(8, count - ring * 8), 1) + (ring * 0.35);
+                        const pxRadius = 28 + ring * 24;
                         const spiderPt = L.point(cl.cx + pxRadius * Math.cos(angle), cl.cy + pxRadius * Math.sin(angle));
                         const spiderLatLng = _masterCustomerMap.layerPointToLatLng(spiderPt);
 
@@ -3448,9 +3454,10 @@ Do you want to proceed and apply these changes permanently?`;
                             color: borderColor,
                             weight: c.is_multi_template ? 3 : 2,
                             opacity: 1,
-                            fillOpacity: 0.95
+                            fillOpacity: 0.95,
+                            masterCustomerId: c.id
                         });
-                        marker.bindPopup(buildCustomerPopupHtml(c));
+                        marker.bindPopup(buildCustomerPopupHtml(c, count));
                         marker.addTo(_masterCustomerMapLayer);
                         window._masterMapMarkersById[c.id] = marker;
                     });

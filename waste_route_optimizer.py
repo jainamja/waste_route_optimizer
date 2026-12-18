@@ -12563,13 +12563,13 @@ def get_master_customers():
     if status_filter == 'ACTIVE':
         query = query.filter(
             db.or_(
-                MasterCustomer.customer_status == 'ACTIVE',
+                db.func.upper(db.func.trim(MasterCustomer.customer_status)) == 'ACTIVE',
                 MasterCustomer.customer_status.is_(None),
-                MasterCustomer.customer_status == ''
+                db.func.trim(MasterCustomer.customer_status) == ''
             )
         )
     elif status_filter == 'ARCHIVED':
-        query = query.filter(MasterCustomer.customer_status == 'ARCHIVED')
+        query = query.filter(db.func.upper(db.func.trim(MasterCustomer.customer_status)) == 'ARCHIVED')
 
     if q:
         search_term = f"%{q}%"
@@ -12651,13 +12651,13 @@ def export_master_customers():
     if status_filter == 'ACTIVE':
         query = query.filter(
             db.or_(
-                MasterCustomer.customer_status == 'ACTIVE',
+                db.func.upper(db.func.trim(MasterCustomer.customer_status)) == 'ACTIVE',
                 MasterCustomer.customer_status.is_(None),
-                MasterCustomer.customer_status == ''
+                db.func.trim(MasterCustomer.customer_status) == ''
             )
         )
     elif status_filter == 'ARCHIVED':
-        query = query.filter(MasterCustomer.customer_status == 'ARCHIVED')
+        query = query.filter(db.func.upper(db.func.trim(MasterCustomer.customer_status)) == 'ARCHIVED')
 
     if q:
         search_term = f"%{q}%"
@@ -13066,9 +13066,9 @@ def get_master_customers_map_data():
 
     customers = MasterCustomer.query.filter(
         db.or_(
-            MasterCustomer.customer_status == 'ACTIVE',
+            db.func.upper(db.func.trim(MasterCustomer.customer_status)) == 'ACTIVE',
             MasterCustomer.customer_status.is_(None),
-            MasterCustomer.customer_status == ''
+            db.func.trim(MasterCustomer.customer_status) == ''
         )
     ).order_by(MasterCustomer.name.asc()).all()
 
