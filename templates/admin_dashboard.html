@@ -965,12 +965,19 @@
                             <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
                                 <button id="map-filter-all" onclick="setCustomerMapFilter('ALL')" class="btn btn-primary" style="padding:5px 12px; font-size:12px; border-radius:20px;">Show All</button>
                                 <button id="map-filter-unassigned" onclick="setCustomerMapFilter('UNASSIGNED')" class="btn btn-outline" style="padding:5px 12px; font-size:12px; border-radius:20px; background:white;">Unassigned Only</button>
-                                <span id="map-missing-coords-badge" style="font-size:12px; background:#f8fafc; border:1px solid var(--border); padding:4px 10px; border-radius:20px; color:var(--text-muted);">No coordinates: 0</span>
+                                <button type="button" id="map-missing-coords-badge" onclick="toggleMissingCoordsPanel()" style="font-size:12px; background:#f8fafc; border:1px solid var(--border); padding:4px 10px; border-radius:20px; color:var(--text-muted); cursor:pointer;">No coordinates: 0</button>
                             </div>
                         </div>
                         <div id="master-customer-map-legend" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;"></div>
                     </div>
                     <div id="master-customer-map" style="height:520px; width:100%; border-radius:12px; border:1px solid var(--border); overflow:hidden; background:#f8fafc;"></div>
+                    <div id="map-missing-coords-panel" style="display:none; margin-top:10px; background:white; border:1px solid #fde68a; border-radius:12px; padding:12px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                            <strong style="font-size:13px; color:#92400e;">Customers Without Valid GPS Coordinates (<span id="map-missing-coords-panel-count">0</span>)</strong>
+                            <button type="button" onclick="document.getElementById('map-missing-coords-panel').style.display='none'" style="background:none; border:none; cursor:pointer; color:#64748b; font-size:14px;"><i class="fa-solid fa-xmark"></i></button>
+                        </div>
+                        <div id="map-missing-coords-list" style="max-height:180px; overflow-y:auto; display:flex; flex-direction:column; gap:6px;"></div>
+                    </div>
                 </div>
 
                 <div class="driver-list" id="master-customer-list">
@@ -1568,6 +1575,7 @@
                         <div style="font-size:20px; font-weight:800; color:#be185d; margin-top:2px;" id="sync-stat-review">0</div>
                     </div>
                 </div>
+                <div id="sync-excluded-note" style="display:none; font-size:12px; color:var(--text-muted); background:#f8fafc; border:1px solid var(--border); border-radius:8px; padding:8px 12px; margin-bottom:14px;"></div>
 
                 <div id="sync-review-list-container" style="display:none; margin-bottom:18px;">
                     <div style="font-size:13px; font-weight:700; color:var(--text-main); margin-bottom:8px;"><i class="fa-solid fa-triangle-exclamation" style="color:#f59e0b; margin-right:6px;"></i>Records Requiring Manual Review (Missing or Fallback Data)</div>
@@ -2720,7 +2728,9 @@ Do you want to proceed and apply these changes permanently?`;
         let masterCustTotal = 0;
         let searchDebounceTimer = null;
 
+        let _masterCustFetchSeq = 0;
         function loadMasterCustomers() {
+            const reqSeq = ++_masterCustFetchSeq;
             let q = document.getElementById('master-cust-search') ? document.getElementById('master-cust-search').value.trim() : '';
             let url = `/api/master_customers?page=${masterCustPage}&limit=${masterCustLimit}`;
             if (q) url += `&q=${encodeURIComponent(q)}`;
@@ -2731,13 +2741,21 @@ Do you want to proceed and apply these changes permanently?`;
                     return res.json();
                 })
                 .then(data => {
+                    if (reqSeq !== _masterCustFetchSeq) return;
                     if (data.success) {
                         masterCustomers = data.customers || [];
-                        masterCustTotal = data.total || 0;
+                        masterCustTotal = Number(data.total || 0);
+                        const totalPages = Math.max(1, Math.ceil(masterCustTotal / masterCustLimit));
+                        if (masterCustTotal > 0 && masterCustomers.length === 0 && masterCustPage > totalPages) {
+                            masterCustPage = totalPages;
+                            loadMasterCustomers();
+                            return;
+                        }
                         renderMasterCustomersTable();
                     }
                 })
                 .catch(err => {
+                    if (reqSeq !== _masterCustFetchSeq) return;
                     console.error('Error loading master customers:', err);
                     const listEl = document.getElementById('master-customer-list');
                     if (listEl) {
@@ -2773,17 +2791,18 @@ Do you want to proceed and apply these changes permanently?`;
                         ${canCreateCust ? `<button onclick="openAddCustomerModal()" class="btn btn-primary" style="font-size: 13px; padding: 8px 16px;"><i class="fa-solid fa-plus"></i> Add First Customer</button>` : ''}
                     </div>
                 `;
-                if (pageInfo) pageInfo.innerText = 'Showing 0 customers';
+                if (pageInfo) pageInfo.innerText = 'Showing 0 of 0 customers';
                 if (btnPrev) btnPrev.disabled = true;
                 if (btnNext) btnNext.disabled = true;
                 return;
             }
 
             let start = (masterCustPage - 1) * masterCustLimit + 1;
-            let end = Math.min(masterCustPage * masterCustLimit, masterCustTotal);
-            if (pageInfo) pageInfo.innerText = `Showing ${start}-${end} of ${masterCustTotal} customers`;
+            let end = Math.min(start + masterCustomers.length - 1, masterCustTotal);
+            let totalPages = Math.max(1, Math.ceil(masterCustTotal / masterCustLimit));
+            if (pageInfo) pageInfo.innerText = `Showing ${start}-${end} of ${masterCustTotal} customers (Page ${masterCustPage} of ${totalPages})`;
             if (btnPrev) btnPrev.disabled = (masterCustPage <= 1);
-            if (btnNext) btnNext.disabled = (end >= masterCustTotal);
+            if (btnNext) btnNext.disabled = (masterCustPage >= totalPages);
 
             let html = '';
             masterCustomers.forEach(c => {
@@ -2891,9 +2910,26 @@ Do you want to proceed and apply these changes permanently?`;
         function isValidGoogleMapsUrl(url) {
             if (!url || typeof url !== 'string') return false;
             let trimmed = url.trim();
-            if (!trimmed.startsWith('https://')) return false;
-            let lower = trimmed.toLowerCase();
-            return lower.includes('google.') && (lower.includes('/maps') || lower.includes('maps.app.goo.gl') || lower.includes('goo.gl/maps') || lower.includes('maps.google.'));
+            if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed) || /^\[.*\]\(.*\)$/.test(trimmed)) return false;
+            if (!trimmed.toLowerCase().startsWith('https://')) return false;
+            let parsed;
+            try {
+                parsed = new URL(trimmed);
+            } catch (_) {
+                return false;
+            }
+            if (parsed.protocol !== 'https:') return false;
+            if (parsed.username || parsed.password) return false;
+            if (parsed.port && parsed.port !== '443') return false;
+            const host = (parsed.hostname || '').toLowerCase().replace(/\.$/, '');
+            const path = parsed.pathname || '';
+            if (host === 'maps.app.goo.gl') return path.length > 1;
+            if (host === 'goo.gl') return path.startsWith('/maps') && path.length > 5;
+            if (/^([a-z0-9-]+\.)*maps\.google\.(com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2,3})$/.test(host)) return true;
+            if (/^(www\.)?google\.(com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2,3})$/.test(host)) {
+                return path.startsWith('/maps') || (path.startsWith('/search') && parsed.searchParams.has('q'));
+            }
+            return false;
         }
 
         function isValidPhoneNumber(phone) {
@@ -3146,6 +3182,14 @@ Do you want to proceed and apply these changes permanently?`;
                 attribution: '&copy; OpenStreetMap contributors'
             }).addTo(_masterCustomerMap);
             _masterCustomerMapLayer = L.layerGroup().addTo(_masterCustomerMap);
+            _masterCustomerSpiderLegLayer = L.layerGroup().addTo(_masterCustomerMap);
+            _masterCustomerMap.on('zoomend', () => renderMasterCustomerMapPins(false));
+        }
+
+        function toggleMissingCoordsPanel() {
+            const panel = document.getElementById('map-missing-coords-panel');
+            if (!panel) return;
+            panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
         }
 
         function loadMasterCustomerMapData() {
@@ -3222,54 +3266,186 @@ Do you want to proceed and apply these changes permanently?`;
             legendEl.innerHTML = html;
         }
 
+        function buildCustomerPopupHtml(c) {
+            const routeNamesText = c.template_names && c.template_names.length > 0
+                ? c.template_names.map(n => escapeHtml(n)).join(', ')
+                : 'Unassigned';
+            const statusText = c.is_multi_template
+                ? `Assigned (${c.template_names.length} routes)`
+                : (c.is_assigned ? 'Assigned' : 'Unassigned');
+            return `
+                <div style="min-width:190px; max-width:260px; font-family:Inter, sans-serif;">
+                    <div style="font-weight:700; font-size:14px; color:#0f172a; margin-bottom:4px;">${escapeHtml(c.name)}</div>
+                    <div style="font-size:12px; color:#475569; margin-bottom:4px;">${escapeHtml(c.address || 'No address')}</div>
+                    ${c.phone ? `<div style="font-size:12px; color:#475569; margin-bottom:4px;">Phone: ${escapeHtml(c.phone)}</div>` : ''}
+                    <div style="font-size:12px; margin-bottom:4px;"><b>Routes:</b> ${routeNamesText}</div>
+                    <div style="font-size:11px; color:#64748b; margin-bottom:8px;"><b>Status:</b> ${statusText}</div>
+                    <button onclick="editMasterCustomer(${c.id})" class="btn btn-primary" style="width:100%; padding:5px 10px; font-size:12px;">Edit Customer</button>
+                </div>`;
+        }
+
         function renderMasterCustomerMapPins(shouldFitBounds) {
             if (!_masterCustomerMap || !_masterCustomerMapLayer || !_masterCustomerMapPayload) return;
             _masterCustomerMap.invalidateSize();
             _masterCustomerMapLayer.clearLayers();
+            if (typeof _masterCustomerSpiderLegLayer !== 'undefined' && _masterCustomerSpiderLegLayer) {
+                _masterCustomerSpiderLegLayer.clearLayers();
+            }
             const bounds = [];
 
+            const filteredWithCoords = [];
+            const filteredMissingCoords = [];
+
             (_masterCustomerMapPayload.customers || []).forEach(c => {
-                if (!c.has_coords || c.lat == null || c.lng == null) return;
                 if (_masterCustomerMapFilter === 'UNASSIGNED' && c.is_assigned) return;
                 if (_masterCustomerMapFilter === 'CUSTOM') {
                     const hasMatch = (c.template_ids || []).some(tid => _visibleMapTemplateIds.has(tid));
                     if (!hasMatch) return;
                 }
-
-                const borderColor = c.is_multi_template ? '#0f172a' : '#ffffff';
-                const marker = L.circleMarker([c.lat, c.lng], {
-                    radius: c.is_multi_template ? 8 : 7,
-                    fillColor: c.primary_color,
-                    color: borderColor,
-                    weight: c.is_multi_template ? 3 : 2,
-                    opacity: 1,
-                    fillOpacity: 0.9
-                });
-
-                const routeNamesText = c.template_names && c.template_names.length > 0
-                    ? c.template_names.map(n => escapeHtml(n)).join(', ')
-                    : 'Unassigned';
-                const statusText = c.is_multi_template
-                    ? `Assigned (${c.template_names.length} routes)`
-                    : (c.is_assigned ? 'Assigned' : 'Unassigned');
-
-                const popupHtml = `
-                    <div style="min-width:190px; font-family:Inter, sans-serif;">
-                        <div style="font-weight:700; font-size:14px; color:#0f172a; margin-bottom:4px;">${escapeHtml(c.name)}</div>
-                        <div style="font-size:12px; color:#475569; margin-bottom:4px;">${escapeHtml(c.address || 'No address')}</div>
-                        ${c.phone ? `<div style="font-size:12px; color:#475569; margin-bottom:4px;">Phone: ${escapeHtml(c.phone)}</div>` : ''}
-                        <div style="font-size:12px; margin-bottom:4px;"><b>Routes:</b> ${routeNamesText}</div>
-                        <div style="font-size:11px; color:#64748b; margin-bottom:8px;"><b>Status:</b> ${statusText}</div>
-                        <button onclick="editMasterCustomer(${c.id})" class="btn btn-primary" style="width:100%; padding:5px 10px; font-size:12px;">Edit Customer</button>
-                    </div>`;
-                marker.bindPopup(popupHtml);
-                marker.addTo(_masterCustomerMapLayer);
-                bounds.push([c.lat, c.lng]);
+                const latNum = c.lat != null ? Number(c.lat) : NaN;
+                const lngNum = c.lng != null ? Number(c.lng) : NaN;
+                const validCoords = Boolean(c.has_coords) && !isNaN(latNum) && !isNaN(lngNum) && latNum >= -90 && latNum <= 90 && lngNum >= -180 && lngNum <= 180;
+                if (!validCoords) {
+                    filteredMissingCoords.push(c);
+                    return;
+                }
+                filteredWithCoords.push({ c, latNum, lngNum });
+                bounds.push([latNum, lngNum]);
             });
+
+            // Keep map counts, missing-coords badge, and missing-coords list synchronized with active filter
+            const missEl = document.getElementById('map-missing-coords-badge');
+            if (missEl) {
+                const totalFiltered = filteredWithCoords.length + filteredMissingCoords.length;
+                missEl.innerText = `Map: ${filteredWithCoords.length} | No coords: ${filteredMissingCoords.length} | Total: ${totalFiltered}`;
+            }
+            const missPanelCount = document.getElementById('map-missing-coords-panel-count');
+            const missListEl = document.getElementById('map-missing-coords-list');
+            if (missPanelCount) missPanelCount.innerText = String(filteredMissingCoords.length);
+            if (missListEl) {
+                if (filteredMissingCoords.length === 0) {
+                    missListEl.innerHTML = '<div style="font-size:12px; color:#64748b;">All matching customers have valid GPS coordinates.</div>';
+                } else {
+                    missListEl.innerHTML = filteredMissingCoords.map(c => `
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 8px; background:#fffbeb; border-radius:8px; border:1px solid #fde68a; font-size:12px;">
+                            <div style="min-width:0; flex:1;">
+                                <div style="font-weight:600; color:#0f172a; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(c.name)}</div>
+                                <div style="color:#64748b; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(c.address || 'No address')}</div>
+                            </div>
+                            <button type="button" onclick="editMasterCustomer(${c.id})" class="btn btn-outline" style="padding:4px 8px; font-size:11px; flex-shrink:0;">Edit</button>
+                        </div>`).join('');
+                }
+            }
 
             if (shouldFitBounds && bounds.length > 0) {
                 try { _masterCustomerMap.fitBounds(bounds, { padding: [32, 32], maxZoom: 15 }); } catch (e) {}
             }
+
+            const currentZoom = _masterCustomerMap.getZoom ? _masterCustomerMap.getZoom() : 12;
+            const CLUSTER_PX_RADIUS = 24;
+            const clusters = [];
+
+            filteredWithCoords.forEach(item => {
+                const pt = _masterCustomerMap.latLngToLayerPoint([item.latNum, item.lngNum]);
+                let targetCluster = null;
+                for (let i = 0; i < clusters.length; i++) {
+                    const cl = clusters[i];
+                    const dx = pt.x - cl.cx;
+                    const dy = pt.y - cl.cy;
+                    if ((dx * dx + dy * dy) <= (CLUSTER_PX_RADIUS * CLUSTER_PX_RADIUS)) {
+                        targetCluster = cl;
+                        break;
+                    }
+                }
+                if (!targetCluster) {
+                    clusters.push({ cx: pt.x, cy: pt.y, items: [{ ...item, pt }] });
+                } else {
+                    const n = targetCluster.items.length;
+                    targetCluster.cx = (targetCluster.cx * n + pt.x) / (n + 1);
+                    targetCluster.cy = (targetCluster.cy * n + pt.y) / (n + 1);
+                    targetCluster.items.push({ ...item, pt });
+                }
+            });
+
+            clusters.forEach(cl => {
+                if (cl.items.length === 1) {
+                    const { c, latNum, lngNum } = cl.items[0];
+                    const borderColor = c.is_multi_template ? '#0f172a' : '#ffffff';
+                    const marker = L.circleMarker([latNum, lngNum], {
+                        radius: c.is_multi_template ? 8 : 7,
+                        fillColor: c.primary_color,
+                        color: borderColor,
+                        weight: c.is_multi_template ? 3 : 2,
+                        opacity: 1,
+                        fillOpacity: 0.9
+                    });
+                    marker.bindPopup(buildCustomerPopupHtml(c));
+                    marker.addTo(_masterCustomerMapLayer);
+                    return;
+                }
+
+                // Co-located or nearby groups: spiderfy individually with pixel-exact rings & spider legs
+                if (cl.items.length <= 25 || currentZoom >= 14) {
+                    const count = cl.items.length;
+                    cl.items.forEach((item, idx) => {
+                        const { c, latNum, lngNum } = item;
+                        const ring = Math.floor(idx / 10);
+                        const perRing = Math.min(10, count - ring * 10);
+                        const idxInRing = idx % 10;
+                        const angle = (2 * Math.PI * idxInRing) / Math.max(perRing, 1);
+                        const pxRadius = 26 + ring * 22;
+                        const spiderPt = L.point(cl.cx + pxRadius * Math.cos(angle), cl.cy + pxRadius * Math.sin(angle));
+                        const spiderLatLng = _masterCustomerMap.layerPointToLatLng(spiderPt);
+
+                        if (typeof _masterCustomerSpiderLegLayer !== 'undefined' && _masterCustomerSpiderLegLayer) {
+                            L.polyline([[latNum, lngNum], [spiderLatLng.lat, spiderLatLng.lng]], {
+                                color: '#64748b',
+                                weight: 1.5,
+                                opacity: 0.65,
+                                dashArray: '3,3'
+                            }).addTo(_masterCustomerSpiderLegLayer);
+                        }
+
+                        const borderColor = c.is_multi_template ? '#0f172a' : '#ffffff';
+                        const marker = L.circleMarker([spiderLatLng.lat, spiderLatLng.lng], {
+                            radius: c.is_multi_template ? 8 : 7,
+                            fillColor: c.primary_color,
+                            color: borderColor,
+                            weight: c.is_multi_template ? 3 : 2,
+                            opacity: 1,
+                            fillOpacity: 0.95
+                        });
+                        marker.bindPopup(buildCustomerPopupHtml(c));
+                        marker.addTo(_masterCustomerMapLayer);
+                    });
+                    return;
+                }
+
+                // Large cluster at low zoom: show numbered cluster marker with zoom-in or individual selector popup
+                const centerLatLng = _masterCustomerMap.layerPointToLatLng(L.point(cl.cx, cl.cy));
+                const clusterIcon = L.divIcon({
+                    className: 'mc-cluster-icon',
+                    html: `<div style="background:#1e293b; color:#ffffff; width:34px; height:34px; border-radius:50%; border:3px solid #ffffff; box-shadow:0 2px 8px rgba(15,23,42,0.35); display:flex; align-items:center; justify-content:center; font-size:12px; font-weight:800;">${cl.items.length}</div>`,
+                    iconSize: [34, 34],
+                    iconAnchor: [17, 17]
+                });
+                const clusterMarker = L.marker([centerLatLng.lat, centerLatLng.lng], { icon: clusterIcon });
+                const listItemsHtml = cl.items.map(({ c }) => `
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:6px 0; border-bottom:1px solid #f1f5f9;">
+                        <div style="min-width:0; flex:1;">
+                            <div style="font-weight:700; font-size:12px; color:#0f172a;">${escapeHtml(c.name)}</div>
+                            <div style="font-size:11px; color:#64748b; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(c.address || 'No address')}</div>
+                        </div>
+                        <button type="button" onclick="editMasterCustomer(${c.id})" class="btn btn-primary" style="padding:3px 8px; font-size:11px; flex-shrink:0;">Edit</button>
+                    </div>`).join('');
+                clusterMarker.bindPopup(`
+                    <div style="min-width:220px; max-width:270px; font-family:Inter, sans-serif;">
+                        <div style="font-weight:700; font-size:13px; color:#0f172a; margin-bottom:6px;">${cl.items.length} Customers Here</div>
+                        <div style="max-height:190px; overflow-y:auto; margin-bottom:8px;">${listItemsHtml}</div>
+                        <button type="button" onclick="_masterCustomerMap.setView([${centerLatLng.lat}, ${centerLatLng.lng}], Math.min(18, (_masterCustomerMap.getZoom() || 12) + 2))" class="btn btn-outline" style="width:100%; padding:5px 10px; font-size:12px;">Zoom In to Spread Pins</button>
+                    </div>`);
+                clusterMarker.addTo(_masterCustomerMapLayer);
+            });
         }
 
         async function assignTemplateToDriverPrompt(templateId, templateName) {
@@ -3491,14 +3667,14 @@ Do you want to proceed and apply these changes permanently?`;
             const select = document.getElementById('destination-template-select');
             select.innerHTML = '<option value="">-- Choose a Saved Template --</option>';
 
-            if (!currentTemplates || currentTemplates.length === 0) {
-                try {
-                    const res = await fetch('/api/templates');
-                    const data = await res.json();
-                    currentTemplates = data.templates || [];
-                } catch (e) {
-                    console.error('Error fetching templates:', e);
+            try {
+                const res = await fetch('/api/templates');
+                const data = await res.json();
+                if (data && Array.isArray(data.templates)) {
+                    currentTemplates = data.templates;
                 }
+            } catch (e) {
+                console.error('Error fetching templates:', e);
             }
 
             if (currentTemplates && currentTemplates.length > 0) {
@@ -3546,7 +3722,7 @@ Do you want to proceed and apply these changes permanently?`;
                     alertDiv.style.background = '#fffbeb';
                     alertDiv.style.border = '1px solid #fde68a';
                     alertDiv.style.color = '#b45309';
-                    alertDiv.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> ${data.message || 'Already added to this template.'}`;
+                    alertDiv.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> ${escapeHtml(data.message || 'Already added to this template.')}`;
                 } else if (res.ok && data.success) {
                     alertDiv.style.display = 'block';
                     alertDiv.style.background = '#f0fdf4';
@@ -3816,6 +3992,17 @@ Do you want to proceed and apply these changes permanently?`;
                     document.getElementById('sync-stat-existing').textContent = data.already_existing || 0;
                     document.getElementById('sync-stat-dups').textContent = data.duplicates_skipped || 0;
                     document.getElementById('sync-stat-review').textContent = data.requires_manual_review || 0;
+                    const exclNote = document.getElementById('sync-excluded-note');
+                    if (exclNote) {
+                        const exStops = data.excluded_stops || 0;
+                        const exSnaps = data.excluded_snapshots || 0;
+                        if (exStops > 0 || exSnaps > 0) {
+                            exclNote.textContent = `Excluded under eligibility rules: ${exStops} depot/invalid stop(s), ${exSnaps} internal assigned-route snapshot(s).`;
+                            exclNote.style.display = 'block';
+                        } else {
+                            exclNote.style.display = 'none';
+                        }
+                    }
 
                     const reviewContainer = document.getElementById('sync-review-list-container');
                     if (data.manual_review_items && data.manual_review_items.length > 0) {
@@ -3825,11 +4012,11 @@ Do you want to proceed and apply these changes permanently?`;
                         data.manual_review_items.forEach(item => {
                             const tr = document.createElement('tr');
                             tr.innerHTML = `
-                                <td style="padding:8px; border-bottom:1px solid #f1f5f9; font-weight:600;">${item.name || ''}</td>
-                                <td style="padding:8px; border-bottom:1px solid #f1f5f9;">${item.template_name || ''}</td>
-                                <td style="padding:8px; border-bottom:1px solid #f1f5f9; font-size:12px; color:var(--text-muted);">${item.address || '—'}</td>
-                                <td style="padding:8px; border-bottom:1px solid #f1f5f9; font-size:12px;">${item.phone || '—'}</td>
-                                <td style="padding:8px; border-bottom:1px solid #f1f5f9; font-size:12px; color:#b45309;">${(item.reasons || []).join('; ')}</td>
+                                <td style="padding:8px; border-bottom:1px solid #f1f5f9; font-weight:600;">${escapeHtml(item.name || '')}</td>
+                                <td style="padding:8px; border-bottom:1px solid #f1f5f9;">${escapeHtml(item.template_name || '')}</td>
+                                <td style="padding:8px; border-bottom:1px solid #f1f5f9; font-size:12px; color:var(--text-muted);">${escapeHtml(item.address || '—')}</td>
+                                <td style="padding:8px; border-bottom:1px solid #f1f5f9; font-size:12px;">${escapeHtml(item.phone || '—')}</td>
+                                <td style="padding:8px; border-bottom:1px solid #f1f5f9; font-size:12px; color:#b45309;">${escapeHtml((item.reasons || []).join('; '))}</td>
                             `;
                             tbody.appendChild(tr);
                         });

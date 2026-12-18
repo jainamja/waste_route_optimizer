@@ -1926,13 +1926,16 @@ def validate_google_maps_url(url):
     """
     Mandatory. Validate that URL uses HTTPS and a recognized Google Maps domain
     or supported Google Maps short-link domain (maps.google.*, google.*/maps,
-    maps.app.goo.gl, goo.gl/maps). Reject unrelated websites and malformed URLs.
+    maps.app.goo.gl, goo.gl/maps). Reject unrelated websites, deceptive hosts,
+    whitespace/control-char injection, userinfo, non-443 ports, and malformed URLs.
     """
     if url is None:
         return False, "Google Maps Location URL is required."
     url_str = str(url).strip()
     if not url_str:
         return False, "Google Maps Location URL is required."
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url_str):
+        return False, "Malformed Google Maps URL: whitespace or control characters are not allowed."
     if not url_str.lower().startswith('https://'):
         return False, "Google Maps URL must use HTTPS (e.g. https://maps.google.com/...)."
     try:
@@ -1941,9 +1944,14 @@ def validate_google_maps_url(url):
         return False, "Malformed Google Maps URL."
     if parsed.scheme.lower() != 'https':
         return False, "Google Maps URL must use HTTPS."
-    netloc = (parsed.netloc or '').lower()
-    if ':' in netloc:
-        netloc = netloc.split(':')[0]
+    if parsed.username or parsed.password or '@' in (parsed.netloc or ''):
+        return False, "Malformed Google Maps URL."
+    try:
+        if parsed.port not in (None, 443):
+            return False, "Google Maps URL must use standard HTTPS port."
+    except ValueError:
+        return False, "Malformed Google Maps URL."
+    netloc = (parsed.hostname or '').strip().lower().rstrip('.')
     if not netloc:
         return False, "Google Maps URL must contain a valid host domain."
 
@@ -1953,14 +1961,14 @@ def validate_google_maps_url(url):
             return True, url_str
         return False, "Google Maps share link is missing location path."
     if netloc == 'goo.gl':
-        if parsed.path.startswith('/maps') or len(parsed.path) > 1:
+        if parsed.path.startswith('/maps') and len(parsed.path) > 5:
             return True, url_str
         return False, "Invalid goo.gl Maps link."
 
     # Google Maps subdomains: maps.google.* (e.g. maps.google.com, maps.google.co.in)
-    is_maps_google = bool(re.match(r'^(?:[a-z0-9\-]+\.)*maps\.google\.[a-z\.]+$', netloc) or netloc == 'maps.google.com')
+    is_maps_google = bool(re.match(r'^(?:[a-z0-9\-]+\.)*maps\.google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2,3})$', netloc))
     # Main Google domains: (www.)google.*/maps or /search?*
-    is_google_domain = bool(re.match(r'^(?:www\.)?google\.[a-z\.]+$', netloc))
+    is_google_domain = bool(re.match(r'^(?:www\.)?google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2,3})$', netloc))
 
     if is_maps_google:
         return True, url_str
@@ -2103,12 +2111,113 @@ def resolve_gmaps_url(url):
     except Exception:
         pass
 
-    # 3. Network resolution with retry and backoff (timeout=6s, 3 attempts)
+    # 3. Network resolution with SSRF / DNS-rebinding protection & retry/backoff
+    import urllib.parse as _urlparse
+    import ipaddress as _ipaddress
+    import socket as _socket
+
+    _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+    _REQUEST_TIMEOUT = (4.0, 6.0)
+
+    def _is_forbidden_ip(ip_str):
+        try:
+            ip_obj = _ipaddress.ip_address(str(ip_str).split('%')[0])
+            return (
+                ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local
+                or ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified
+            )
+        except ValueError:
+            return True
+
+    def _is_safe_maps_fetch_url(candidate_url):
+        ok, _ = validate_google_maps_url(candidate_url)
+        if not ok:
+            return False
+        try:
+            parsed_u = _urlparse.urlparse(candidate_url)
+            host = (parsed_u.hostname or '').strip().lower().rstrip('.')
+            if not host or host in ('localhost', '127.0.0.1', '::1', '0.0.0.0'):
+                return False
+            try:
+                _ipaddress.ip_address(host)
+                # Direct IP hosts are never legitimate Google Maps domains
+                return False
+            except ValueError:
+                pass
+            infos = _socket.getaddrinfo(host, 443, type=_socket.SOCK_STREAM)
+            if not infos:
+                return False
+            for info in infos:
+                if _is_forbidden_ip(info[4][0]):
+                    return False
+            return True
+        except Exception:
+            return False
+
+    def _safe_fetch_single_hop(target_fetch_url):
+        if not _is_safe_maps_fetch_url(target_fetch_url):
+            return None, None
+        resp = requests.get(
+            target_fetch_url,
+            allow_redirects=False,
+            headers=headers,
+            timeout=_REQUEST_TIMEOUT,
+            stream=True
+        )
+        # Post-connect DNS rebinding check on actual socket peer when available
+        try:
+            sock = getattr(getattr(resp, 'raw', None), '_connection', None)
+            sock_obj = getattr(sock, 'sock', None)
+            if sock_obj is not None:
+                peer = sock_obj.getpeername()
+                if peer and _is_forbidden_ip(peer[0]):
+                    resp.close()
+                    return None, None
+        except Exception:
+            pass
+        chunks = []
+        total_read = 0
+        try:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total_read += len(chunk)
+                if total_read > _MAX_RESPONSE_BYTES:
+                    break
+                chunks.append(chunk)
+            body_text = b''.join(chunks).decode(resp.encoding or 'utf-8', errors='replace')
+        except Exception:
+            body_text = getattr(resp, 'text', '') or ''
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        return resp, body_text
+
+    if not _is_safe_maps_fetch_url(url):
+        return None, None
+
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
     for attempt in range(3):
         try:
-            res = requests.get(url, allow_redirects=True, headers=headers, timeout=6.0)
-            target_url = res.url or ''
+            curr_url = url
+            res = None
+            res_text = ''
+            for _hop in range(5):
+                res, res_text = _safe_fetch_single_hop(curr_url)
+                if res is None:
+                    return None, None
+                if res.status_code in (301, 302, 303, 307, 308) and res.headers.get('Location'):
+                    next_url = _urlparse.urljoin(curr_url, res.headers['Location'])
+                    if not _is_safe_maps_fetch_url(next_url):
+                        return None, None
+                    curr_url = next_url
+                    continue
+                break
+            if res is None:
+                continue
+            target_url = getattr(res, 'url', None) or curr_url or ''
             
             lat, lng = None, None
             pin_match = re.search(r'!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)', target_url)
@@ -2123,19 +2232,20 @@ def resolve_gmaps_url(url):
                 if vp_match: lat, lng = float(vp_match.group(1)), float(vp_match.group(2))
 
             # Preview link parsing if direct coords not present in redirect URL
-            if (not lat or not lng) and res.text:
-                preview_match = re.search(r'href="(/maps/preview/place[^"]+)"', res.text)
+            if (not lat or not lng) and res_text:
+                preview_match = re.search(r'href="(/maps/preview/place[^"]+)"', res_text)
                 if preview_match:
                     import html
                     preview_url = "https://www.google.com" + html.unescape(preview_match.group(1))
-                    p_res = requests.get(preview_url, headers=headers, timeout=6.0)
-                    coord_match = re.search(r'\[null,\s*null,\s*(-?\d+\.\d+),\s*(-?\d+\.\d+)\]', p_res.text)
-                    if coord_match:
-                        lat, lng = float(coord_match.group(1)), float(coord_match.group(2))
+                    p_res, p_text = _safe_fetch_single_hop(preview_url)
+                    if p_res is not None and p_text:
+                        coord_match = re.search(r'\[null,\s*null,\s*(-?\d+\.\d+),\s*(-?\d+\.\d+)\]', p_text)
+                        if coord_match:
+                            lat, lng = float(coord_match.group(1)), float(coord_match.group(2))
 
             # Coordinates extracted from response text (e.g. meta tags)
-            if (not lat or not lng) and res.text:
-                meta_match = re.search(r'itemprop="image"\s+content="[^"]*\?center=(-?\d+\.\d+)%2C(-?\d+\.\d+)', res.text)
+            if (not lat or not lng) and res_text:
+                meta_match = re.search(r'itemprop="image"\s+content="[^"]*\?center=(-?\d+\.\d+)%2C(-?\d+\.\d+)', res_text)
                 if meta_match:
                     lat, lng = float(meta_match.group(1)), float(meta_match.group(2))
 
@@ -3103,7 +3213,7 @@ def allocate_next_assignment_revision():
             try:
                 max_observed = _get_max_existing_rev(db.session)
                 next_rev = max_observed + 1
-                db.session.execute(text(f"UPDATE assignment_global_sequence SET current_revision = {next_rev} WHERE id = 1"))
+                db.session.execute(text("UPDATE assignment_global_sequence SET current_revision = :rev WHERE id = 1"), {"rev": int(next_rev)})
                 return next_rev
             except Exception as e:
                 last_alloc_err = e
@@ -3113,7 +3223,7 @@ def allocate_next_assignment_revision():
             with db.engine.connect() as conn:
                 max_observed = _get_max_existing_rev(conn)
                 next_rev = max_observed + 1
-                conn.execute(text(f"UPDATE assignment_global_sequence SET current_revision = {next_rev} WHERE id = 1"))
+                conn.execute(text("UPDATE assignment_global_sequence SET current_revision = :rev WHERE id = 1"), {"rev": int(next_rev)})
                 conn.commit()
                 return next_rev
         except Exception as e:
@@ -5429,13 +5539,20 @@ def admin_reset_password():
     secret_key = data.get('secret')
     new_password = data.get('new_password')
     username = (data.get('username') or 'admin').strip()
-    
+
+    ip = request.headers.get('X-Forwarded-For', request.remote_addr or '127.0.0.1').split(',')[0].strip()
+    allowed, rate_err = check_login_rate_limit(ip, identity=f"reset:{username}")
+    if not allowed:
+        return jsonify({'error': rate_err}), 429
+
     configured_secret = os.environ.get('ADMIN_RESET_SECRET')
-    if not configured_secret or not secret_key or secret_key != configured_secret:
+    if not configured_secret or not secret_key or not _hmac.compare_digest(str(secret_key), str(configured_secret)):
+        record_login_attempt(ip, f"reset:{username}", is_failed=True)
         return jsonify({'error': 'Unauthorized'}), 403
     if not new_password:
         return jsonify({'error': 'New password required'}), 400
-        
+    clear_login_attempts(ip, identity=f"reset:{username}")
+
     from werkzeug.security import generate_password_hash
     user = User.query.filter(db.func.lower(User.username) == username.lower()).first()
     if not user:
@@ -5444,6 +5561,7 @@ def admin_reset_password():
     else:
         user.password_hash = generate_password_hash(new_password)
         user.role = 'ADMIN'
+        user.auth_version = (user.auth_version or 1) + 1
     db.session.commit()
     return jsonify({'success': True, 'username': user.username, 'message': 'Admin password updated successfully'})
 
@@ -5489,15 +5607,17 @@ def admin_token_auth():
 
 @app.route('/api/app_user_info')
 def app_user_info():
-    user_id = session.get('user_id')
+    user = None
     admin_token = request.args.get('admin_token') or request.headers.get('X-Admin-Token')
     if admin_token:
         admin_user = verify_auth_token(admin_token)
-        if admin_user and admin_user.role == 'ADMIN':
-            user_id = admin_user.id
-    if user_id:
-        user = db.session.get(User, int(user_id))
-        if user:
+        if admin_user and admin_user.role == 'ADMIN' and getattr(admin_user, 'is_active', True):
+            user = admin_user
+    else:
+        ident = get_authenticated_identity()
+        if ident and getattr(ident, 'is_active', True):
+            user = ident
+    if user:
             fb_custom_token = None
             try:
                 fb_custom_token, _ = create_firebase_custom_token(user)
@@ -6420,8 +6540,122 @@ def assign_driver():
     driver_id = data.get('driver_id')
     raw_truck_id = data.get('truck_id')
     route_key = data.get('route_key')
+    assignment_id = data.get('assignment_id')
     confirmations = data.get('confirmations')  # optional dict
     deliver_bags = data.get('deliver_bags')  # optional dict
+
+    # Explicit assignment-scoped Save & Assign: update the EXISTING DriverRouteAssignment
+    # in-place instead of creating a new assignment or duplicate snapshot.
+    if assignment_id is not None and str(assignment_id).strip() not in ('', 'null', 'None'):
+        with assignment_coordination_guard():
+            try:
+                aid = int(assignment_id)
+            except (ValueError, TypeError):
+                return jsonify({'success': False, 'error': 'Invalid assignment_id'}), 400
+            da = db.session.get(DriverRouteAssignment, aid)
+            if not da:
+                return jsonify({'success': False, 'error': 'Route assignment not found'}), 404
+            if da.status == 'COMPLETED':
+                return jsonify({'success': False, 'error': 'Historical completed routes are immutable and cannot be modified.'}), 409
+
+            target_driver = None
+            if driver_id is not None and str(driver_id).strip() not in ('', 'null', 'None'):
+                try:
+                    target_driver = db.session.get(User, int(driver_id))
+                except (ValueError, TypeError):
+                    target_driver = None
+                if not target_driver or target_driver.role != 'DRIVER':
+                    return jsonify({'success': False, 'error': 'Driver not found'}), 404
+
+            refused_cancel_edit = []
+            if da.status == 'IN_PROGRESS' and da.is_active_session:
+                if target_driver and int(target_driver.id) != int(da.driver_id):
+                    return jsonify({
+                        'success': False,
+                        'error': 'Cannot reassign an active in-progress route to a different driver.',
+                        'code': 'ROUTE_ALREADY_IN_PROGRESS'
+                    }), 409
+                active_custs = Customer.query.filter_by(truck_id=da.truck_id).all() if da.truck_id is not None else []
+                fb_patch = {}
+                for c in active_custs:
+                    if c.id < 0 or getattr(c, 'customer_status', 'ACTIVE') == 'INACTIVE':
+                        continue
+                    if confirmations is not None:
+                        c_val = confirmations.get(str(c.id))
+                        if c_val not in ['CONFIRMED', 'NOT_CONFIRMED', 'CANCELLED']:
+                            c_val = 'NOT_CONFIRMED'
+                        if c_val == 'CANCELLED' and c.status == 'COMPLETED':
+                            refused_cancel_edit.append(c.id)
+                        else:
+                            c.confirmation = c_val
+                            fb_patch[f"{c.id}/confirmation"] = c_val
+                    if deliver_bags is not None:
+                        bag_val = bool(deliver_bags.get(str(c.id), False))
+                        c.deliver_bag = bag_val
+                        fb_patch[f"{c.id}/deliver_bag"] = bag_val
+                db.session.commit()
+                if fb_patch and da.truck_id is not None:
+                    sync_sql_to_firebase(truck_id=da.truck_id, specific_fields=fb_patch)
+                return jsonify({
+                    'success': True,
+                    'assignment_id': da.id,
+                    'id': da.snapshot_template_id,
+                    'updated_existing': True,
+                    'firebase_synced': True,
+                    'refused_cancel': refused_cancel_edit
+                })
+
+            # Upcoming / ASSIGNED route: update snapshot and assignment metadata in-place
+            snap = db.session.get(SavedTemplate, da.snapshot_template_id) if da.snapshot_template_id else None
+            if not snap:
+                return jsonify({'success': False, 'error': 'Assigned route snapshot not found'}), 404
+
+            if target_driver and int(target_driver.id) != int(da.driver_id):
+                da.driver_id = target_driver.id
+                if target_driver.truck_id is not None:
+                    da.truck_id = int(target_driver.truck_id)
+
+            try:
+                snap_custs = json.loads(snap.customers_json or '[]')
+            except Exception:
+                snap_custs = []
+            if isinstance(data.get('customers'), list):
+                snap_custs = data.get('customers')
+
+            for s in snap_custs:
+                if not isinstance(s, dict):
+                    continue
+                try:
+                    sid_int = int(s.get('id') or 0)
+                except (ValueError, TypeError):
+                    sid_int = 0
+                if sid_int < 0 or (s.get('customer_status') or 'ACTIVE') == 'INACTIVE':
+                    continue
+                if confirmations is not None:
+                    c_val = confirmations.get(str(sid_int))
+                    if c_val not in ['CONFIRMED', 'NOT_CONFIRMED', 'CANCELLED']:
+                        c_val = 'NOT_CONFIRMED'
+                    if c_val == 'CANCELLED' and (s.get('status') or '').upper() == 'COMPLETED':
+                        refused_cancel_edit.append(sid_int)
+                    else:
+                        s['confirmation'] = c_val
+                if deliver_bags is not None:
+                    s['deliver_bag'] = bool(deliver_bags.get(str(sid_int), False))
+
+            snap.customers_json = json.dumps(snap_custs)
+            if data.get('name'):
+                snap.name = str(data.get('name'))
+                da.route_name = str(data.get('name'))
+            snap.created_at = db.func.now()
+            db.session.commit()
+            return jsonify({
+                'success': True,
+                'assignment_id': da.id,
+                'id': snap.id,
+                'updated_existing': True,
+                'firebase_synced': True,
+                'refused_cancel': refused_cancel_edit
+            })
 
     truck_id = None
     if raw_truck_id is not None and str(raw_truck_id).strip() not in ('', 'None', 'null', 'unassigned'):
@@ -7753,8 +7987,11 @@ def mark_completed(customer_id):
         return jsonify({'error': 'Customer not found'}), 404
         
     if caller.role != 'ADMIN':
-        if not caller.truck_id or int(caller.truck_id) != int(customer.truck_id):
+        if not caller.truck_id or customer.truck_id is None or int(caller.truck_id) != int(customer.truck_id):
             return jsonify({'error': 'Forbidden: Stop does not belong to your assigned truck'}), 403
+        active_da = _get_active_in_progress_assignment(caller)
+        if not active_da:
+            return jsonify({'error': 'Forbidden: No active IN_PROGRESS route assigned'}), 403
     elif not getattr(caller, 'is_superadmin', False):
         if not (user_has_permission(caller, 'routes.edit') or user_has_permission(caller, 'routes.view')):
             return jsonify({'error': 'Forbidden: You do not have permission to mark stops completed'}), 403
@@ -9295,17 +9532,24 @@ def save_template():
             if da_target:
                 if da_target.status == 'COMPLETED':
                     return jsonify({'success': False, 'error': 'Historical completed routes are immutable and cannot be modified.'}), 409
-                if not (da_target.status == 'IN_PROGRESS' and da_target.is_active_session):
-                    if not snap_target:
-                        return jsonify({'error': 'Assigned route snapshot not found'}), 404
-                    incoming_custs = data.get('customers')
-                    if isinstance(incoming_custs, list):
-                        snap_target.customers_json = json.dumps(incoming_custs)
-                    snap_target.name = name
-                    snap_target.created_at = db.func.now()
-                    da_target.route_name = name
-                    db.session.commit()
-                    return jsonify({'success': True, 'id': snap_target.id, 'assignment_id': da_target.id, 'isolated_snapshot': True})
+                if da_target.status == 'IN_PROGRESS' and da_target.is_active_session:
+                    return jsonify({
+                        'success': False,
+                        'error': 'Cannot overwrite an active in-progress driver route snapshot via template save.',
+                        'code': 'ROUTE_ALREADY_IN_PROGRESS'
+                    }), 409
+                if not snap_target:
+                    return jsonify({'error': 'Assigned route snapshot not found'}), 404
+                incoming_custs = data.get('customers')
+                if isinstance(incoming_custs, list):
+                    snap_target.customers_json = json.dumps(incoming_custs)
+                snap_target.name = name
+                snap_target.created_at = db.func.now()
+                da_target.route_name = name
+                db.session.commit()
+                return jsonify({'success': True, 'id': snap_target.id, 'assignment_id': da_target.id, 'isolated_snapshot': True})
+            elif is_edit_assigned and not snap_target:
+                return jsonify({'success': False, 'error': 'Assigned route not found'}), 404
     
     # Dump Metadata
     meta_rows = Metadata.query.all()
@@ -10021,82 +10265,101 @@ def create_admin_driver_assignment():
 
     day_label = _extract_day_label(tpl.name, explicit_day=explicit_day)
 
-    existing = DriverRouteAssignment.query.filter(
-        DriverRouteAssignment.driver_id == driver.id,
-        db.func.lower(DriverRouteAssignment.day_label) == day_label.lower(),
-        DriverRouteAssignment.status.in_(['ASSIGNED', 'IN_PROGRESS'])
-    ).first()
-    if existing:
-        if existing.status == 'IN_PROGRESS':
-            return jsonify({'success': False, 'error': f'{driver.name or driver.username} already has {day_label} IN PROGRESS'}), 409
-        if not replace_existing:
-            return jsonify({'success': False, 'error': f'{day_label} is already assigned to {driver.name or driver.username}', 'duplicate': True}), 409
+    with assignment_coordination_guard():
+        if db.engine.dialect.name == 'sqlite':
+            import time as _time_asg
+            from sqlalchemy import text as _sa_text_asg
+            for _attempt in range(8):
+                try:
+                    db.session.commit()
+                    db.session.execute(_sa_text_asg("BEGIN IMMEDIATE"))
+                    driver = db.session.get(User, int(driver_id))
+                    tpl = db.session.get(SavedTemplate, int(template_id))
+                    break
+                except Exception as _lock_err:
+                    db.session.rollback()
+                    if 'locked' in str(_lock_err).lower() and _attempt < 7:
+                        _time_asg.sleep(0.05 * (_attempt + 1))
+                        continue
+                    raise
 
-    snap_meta = json.loads(tpl.metadata_json or '{}')
-    snap_custs = json.loads(tpl.customers_json or '[]')
-    for idx, sc in enumerate(snap_custs):
-        sc['status'] = 'PENDING'
-        if sc.get('stop_number') is None:
-            sc['stop_number'] = idx + 1
+        existing = DriverRouteAssignment.query.filter(
+            DriverRouteAssignment.driver_id == driver.id,
+            db.func.lower(DriverRouteAssignment.day_label) == day_label.lower(),
+            DriverRouteAssignment.status.in_(['ASSIGNED', 'IN_PROGRESS'])
+        ).first()
+        if existing:
+            if existing.status == 'IN_PROGRESS':
+                return jsonify({'success': False, 'error': f'{driver.name or driver.username} already has {day_label} IN PROGRESS'}), 409
+            if not replace_existing:
+                return jsonify({'success': False, 'error': f'{day_label} is already assigned to {driver.name or driver.username}', 'duplicate': True}), 409
 
-    if existing and replace_existing and existing.snapshot_template_id:
-        snap = db.session.get(SavedTemplate, existing.snapshot_template_id)
-        if snap and getattr(snap, 'is_assigned_instance', False):
-            snap.name = tpl.name
-            snap.metadata_json = json.dumps(snap_meta)
-            snap.customers_json = json.dumps(snap_custs)
-        else:
-            snap = SavedTemplate(
-                name=tpl.name,
-                metadata_json=json.dumps(snap_meta),
-                customers_json=json.dumps(snap_custs),
-                is_assigned_instance=True
-            )
-            db.session.add(snap)
-            db.session.flush()
-        existing.source_template_id = tpl.id
-        existing.snapshot_template_id = snap.id
-        existing.route_name = tpl.name
-        existing.truck_id = driver.truck_id
+        snap_meta = json.loads(tpl.metadata_json or '{}')
+        snap_custs = json.loads(tpl.customers_json or '[]')
+        for idx, sc in enumerate(snap_custs):
+            sc['status'] = 'PENDING'
+            if sc.get('stop_number') is None:
+                sc['stop_number'] = idx + 1
+
+        if existing and replace_existing and existing.snapshot_template_id:
+            snap = db.session.get(SavedTemplate, existing.snapshot_template_id)
+            if snap and getattr(snap, 'is_assigned_instance', False):
+                snap.name = tpl.name
+                snap.metadata_json = json.dumps(snap_meta)
+                snap.customers_json = json.dumps(snap_custs)
+            else:
+                snap = SavedTemplate(
+                    name=tpl.name,
+                    metadata_json=json.dumps(snap_meta),
+                    customers_json=json.dumps(snap_custs),
+                    is_assigned_instance=True
+                )
+                db.session.add(snap)
+                db.session.flush()
+            existing.source_template_id = tpl.id
+            existing.snapshot_template_id = snap.id
+            existing.route_name = tpl.name
+            existing.truck_id = driver.truck_id
+            db.session.commit()
+            return jsonify({'success': True, 'assignment': existing.to_dict()}), 200
+
+        snap = SavedTemplate(
+            name=tpl.name,
+            metadata_json=json.dumps(snap_meta),
+            customers_json=json.dumps(snap_custs),
+            is_assigned_instance=True
+        )
+        db.session.add(snap)
+        db.session.flush()
+
+        da = DriverRouteAssignment(
+            driver_id=driver.id,
+            truck_id=driver.truck_id,
+            day_label=day_label,
+            source_template_id=tpl.id,
+            snapshot_template_id=snap.id,
+            route_name=tpl.name,
+            status='ASSIGNED',
+            route_date=(str(data.get('route_date') or '').strip()[:20] or datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')),
+            is_active_session=False
+        )
+        db.session.add(da)
         db.session.commit()
-        return jsonify({'success': True, 'assignment': existing.to_dict()}), 200
-
-    snap = SavedTemplate(
-        name=tpl.name,
-        metadata_json=json.dumps(snap_meta),
-        customers_json=json.dumps(snap_custs),
-        is_assigned_instance=True
-    )
-    db.session.add(snap)
-    db.session.flush()
-
-    da = DriverRouteAssignment(
-        driver_id=driver.id,
-        truck_id=driver.truck_id,
-        day_label=day_label,
-        source_template_id=tpl.id,
-        snapshot_template_id=snap.id,
-        route_name=tpl.name,
-        status='ASSIGNED',
-        route_date=(str(data.get('route_date') or '').strip()[:20] or datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')),
-        is_active_session=False
-    )
-    db.session.add(da)
-    db.session.commit()
-    return jsonify({'success': True, 'assignment': da.to_dict()}), 201
+        return jsonify({'success': True, 'assignment': da.to_dict()}), 201
 
 
 @app.route('/api/admin/driver_assignments/<int:assign_id>', methods=['DELETE'])
 @permission_required('routes.assign_driver')
 def delete_admin_driver_assignment(assign_id):
-    da = db.session.get(DriverRouteAssignment, assign_id)
-    if not da:
-        return jsonify({'success': False, 'error': 'Assignment not found'}), 404
-    if da.status in ('IN_PROGRESS', 'COMPLETED') or da.is_active_session:
-        return jsonify({'success': False, 'error': f'Cannot delete assignment with status {da.status}'}), 409
-    db.session.delete(da)
-    db.session.commit()
-    return jsonify({'success': True})
+    with assignment_coordination_guard():
+        da = db.session.get(DriverRouteAssignment, assign_id)
+        if not da:
+            return jsonify({'success': False, 'error': 'Assignment not found'}), 404
+        if da.status in ('IN_PROGRESS', 'COMPLETED') or da.is_active_session:
+            return jsonify({'success': False, 'error': f'Cannot delete assignment with status {da.status}'}), 409
+        db.session.delete(da)
+        db.session.commit()
+        return jsonify({'success': True})
 
 
 @app.route('/api/driver/routes', methods=['GET'])
@@ -10814,11 +11077,15 @@ def live_route_sync():
         except (ValueError, TypeError):
             pass
 
+    fleet_snap = build_fleet_telemetry_snapshot()
+    if caller.role == 'DRIVER':
+        fleet_snap = {str(caller.truck_id): fleet_snap[str(caller.truck_id)]} if (caller.truck_id and str(caller.truck_id) in fleet_snap) else {}
+
     return jsonify({
         'success': True,
         'routes': routes,
         'depot_start': depot_start,
-        'fleet_telemetry': build_fleet_telemetry_snapshot()
+        'fleet_telemetry': fleet_snap
     })
 
 
@@ -10828,6 +11095,10 @@ def live_fleet_status():
     caller = get_authenticated_identity()
     if not caller or not getattr(caller, 'is_active', True):
         return jsonify({'error': 'Unauthorized: Valid authentication required'}), 401
+    if caller.role != 'ADMIN':
+        return jsonify({'error': 'Forbidden: Admin privileges required'}), 403
+    if not (user_has_permission(caller, 'tracking.view_map') or user_has_permission(caller, 'tracking.view_driver_progress') or user_has_permission(caller, 'routes.view')):
+        return jsonify({'error': 'Forbidden: Missing tracking view permission'}), 403
 
     if caller.role == 'ADMIN':
         if not (user_has_permission(caller, 'tracking.view_map') or
@@ -11856,23 +12127,12 @@ def get_truck_telemetry(truck_id):
     Returns recent telemetry breadcrumb points for a given truck.
     Used by Admin Live Tracking dashboard for route trails and audit history.
     """
-    auth_header = request.headers.get('Authorization', '')
-    token = None
-    if auth_header.startswith('Bearer '):
-        token = auth_header[7:].strip()
-    token = token or request.headers.get('X-Driver-Token')
-    
-    caller = None
-    if token:
-        caller = verify_auth_token(token)
-    elif session.get('user_id'):
-        caller = db.session.get(User, session.get('user_id'))
-        
+    caller = get_authenticated_identity()
     if not caller or not getattr(caller, 'is_active', True):
         return jsonify({'error': 'Unauthorized: Valid active driver or admin token required'}), 401
 
     if caller.role != 'ADMIN':
-        if caller.truck_id and int(caller.truck_id) != int(truck_id):
+        if not caller.truck_id or int(caller.truck_id) != int(truck_id):
             return jsonify({'error': 'Forbidden: Access limited to assigned truck'}), 403
     elif not getattr(caller, 'is_superadmin', False):
         if not (user_has_permission(caller, 'tracking.view_map') or 
@@ -11965,6 +12225,14 @@ def driver_finish_route():
 def delete_template(t_id):
     t = db.session.get(SavedTemplate, t_id)
     if t:
+        ref_assign = DriverRouteAssignment.query.filter(
+            DriverRouteAssignment.snapshot_template_id == t.id
+        ).first()
+        if ref_assign:
+            return jsonify({
+                'success': False,
+                'error': 'Cannot delete route snapshot referenced by an existing driver assignment or route history.'
+            }), 409
         User.query.filter_by(assigned_template_id=t_id).update({'assigned_template_id': None})
         db.session.delete(t)
         db.session.commit()
@@ -12293,7 +12561,13 @@ def get_master_customers():
 
     query = MasterCustomer.query
     if status_filter == 'ACTIVE':
-        query = query.filter(MasterCustomer.customer_status == 'ACTIVE')
+        query = query.filter(
+            db.or_(
+                MasterCustomer.customer_status == 'ACTIVE',
+                MasterCustomer.customer_status.is_(None),
+                MasterCustomer.customer_status == ''
+            )
+        )
     elif status_filter == 'ARCHIVED':
         query = query.filter(MasterCustomer.customer_status == 'ARCHIVED')
 
@@ -12308,6 +12582,7 @@ def get_master_customers():
         )
 
     total = query.count()
+    total_pages = max(1, (total + limit - 1) // limit)
     customers = query.order_by(MasterCustomer.id.desc()).offset((page - 1) * limit).limit(limit).all()
 
     import collections, json
@@ -12320,9 +12595,19 @@ def get_master_customers():
             try:
                 t_custs = json.loads(tmpl.customers_json or '[]')
                 for c in t_custs:
-                    cid = c.get('master_customer_id') or c.get('id')
-                    if cid and tmpl.name not in cust_templates_map[cid]:
-                        cust_templates_map[cid].append(tmpl.name)
+                    if not isinstance(c, dict):
+                        continue
+                    raw_cid = c.get('master_customer_id')
+                    if raw_cid is None:
+                        raw_cid = c.get('id')
+                    if raw_cid is None:
+                        continue
+                    try:
+                        cid_int = int(raw_cid)
+                    except (ValueError, TypeError):
+                        continue
+                    if cid_int > 0 and tmpl.name not in cust_templates_map[cid_int]:
+                        cust_templates_map[cid_int].append(tmpl.name)
             except Exception:
                 pass
     except Exception:
@@ -12333,6 +12618,7 @@ def get_master_customers():
         'success': True,
         'customers': res,
         'total': total,
+        'total_pages': total_pages,
         'page': page,
         'limit': limit
     })
@@ -13043,8 +13329,28 @@ def _insert_customer_geographically(cust_list, meta_dict, master_cust, new_lat, 
     best_score, target_g_key, insert_pos, _, _ = best_choice
     target_truck_val = None if target_g_key == '__unassigned__' else target_g_key
 
+    # Allocate a unique template-local stop ID distinct from MasterCustomer.id
+    max_local_id = 0
+    for existing_stop in cust_list:
+        if not isinstance(existing_stop, dict):
+            continue
+        try:
+            eid = int(existing_stop.get('id') or 0)
+            if eid > max_local_id:
+                max_local_id = eid
+        except (ValueError, TypeError):
+            pass
+    try:
+        from flask import has_app_context
+        if has_app_context():
+            max_db_cust = db.session.query(db.func.max(Customer.id)).scalar() or 0
+            max_local_id = max(max_local_id, int(max_db_cust))
+    except Exception:
+        pass
+    local_stop_id = max_local_id + 1
+
     new_stop = {
-        'id': master_cust.id,
+        'id': local_stop_id,
         'master_customer_id': master_cust.id,
         'name': master_cust.name,
         'phone': master_cust.phone or '',
@@ -13117,10 +13423,6 @@ def get_template_detail(template_id):
 @app.route('/api/templates/<int:template_id>/add_customer', methods=['POST'])
 @permission_required('templates.add_customer')
 def add_customer_to_template(template_id):
-    template = db.session.get(SavedTemplate, template_id)
-    if not template or getattr(template, 'is_assigned_instance', False):
-        return jsonify({'success': False, 'error': 'Template not found or is an assigned active route'}), 404
-
     data = request.get_json(silent=True) or {}
     customer_id = data.get('customer_id')
     customer_ids = data.get('customer_ids')
@@ -13129,105 +13431,112 @@ def add_customer_to_template(template_id):
         return jsonify({'success': False, 'error': 'customer_id or customer_ids is required'}), 400
 
     import json
-    cust_list = json.loads(template.customers_json or '[]')
-    meta_dict = json.loads(template.metadata_json or '{}')
+    with assignment_coordination_guard():
+        template = db.session.get(SavedTemplate, template_id)
+        if not template or getattr(template, 'is_assigned_instance', False):
+            return jsonify({'success': False, 'error': 'Template not found or is an assigned active route'}), 404
 
-    if customer_id:
-        try:
-            cid_int = int(customer_id)
-        except (ValueError, TypeError):
-            return jsonify({'success': False, 'error': 'Invalid customer_id'}), 400
-        master_cust = db.session.get(MasterCustomer, cid_int)
-        if not master_cust:
-            return jsonify({'success': False, 'error': 'Customer not found'}), 404
+        cust_list = json.loads(template.customers_json or '[]')
+        meta_dict = json.loads(template.metadata_json or '{}')
 
-        for c in cust_list:
-            mcid = c.get('master_customer_id')
-            if mcid is not None and mcid == master_cust.id:
+        def _is_duplicate_in_template(target_mc):
+            for c in cust_list:
+                if not isinstance(c, dict):
+                    continue
+                mcid = c.get('master_customer_id')
+                if mcid is not None:
+                    try:
+                        if int(mcid) == int(target_mc.id):
+                            return True
+                    except (ValueError, TypeError):
+                        pass
+                c_name = (c.get('name') or '').strip().lower()
+                c_addr = (c.get('address') or '').strip().lower()
+                m_name = (target_mc.name or '').strip().lower()
+                m_addr = (target_mc.address or '').strip().lower()
+                if c_name == m_name and c_addr == m_addr and c_name and c_addr:
+                    return True
+            return False
+
+        if customer_id:
+            try:
+                cid_int = int(customer_id)
+            except (ValueError, TypeError):
+                return jsonify({'success': False, 'error': 'Invalid customer_id'}), 400
+            master_cust = db.session.get(MasterCustomer, cid_int)
+            if not master_cust or getattr(master_cust, 'customer_status', 'ACTIVE') == 'ARCHIVED':
+                return jsonify({'success': False, 'error': 'Customer not found'}), 404
+
+            if _is_duplicate_in_template(master_cust):
                 return jsonify({'success': False, 'message': 'Already added to this template.', 'error': 'Already added to this template.'}), 409
-            c_name = (c.get('name') or '').strip().lower()
-            c_addr = (c.get('address') or '').strip().lower()
-            m_name = master_cust.name.strip().lower()
-            m_addr = master_cust.address.strip().lower()
-            if c_name == m_name and c_addr == m_addr and c_name and c_addr:
-                return jsonify({'success': False, 'message': 'Already added to this template.', 'error': 'Already added to this template.'}), 409
 
-        res_lat, res_lng, res_src, res_qual = _resolve_master_customer_location(master_cust)
-        if res_lat is None or res_lng is None:
+            res_lat, res_lng, res_src, res_qual = _resolve_master_customer_location(master_cust)
+            if res_lat is None or res_lng is None:
+                return jsonify({
+                    'success': False,
+                    'message': UNRESOLVABLE_LOCATION_MSG,
+                    'error': UNRESOLVABLE_LOCATION_MSG
+                }), 422
+
+            cust_list, new_stop, insert_pos, stop_num, cost_info = _insert_customer_geographically(
+                cust_list, meta_dict, master_cust, res_lat, res_lng, res_src, res_qual
+            )
+            template.customers_json = json.dumps(cust_list)
+            db.session.commit()
+
+            return jsonify({
+                'success': True,
+                'message': f"Customer '{master_cust.name}' added to template '{template.name}' at Stop #{stop_num}.",
+                'inserted_index': insert_pos,
+                'stop_number': stop_num,
+                'truck_id': new_stop.get('truck_id'),
+                'additional_cost': cost_info,
+                'customer': new_stop,
+                'customers': cust_list
+            })
+
+        added_count = 0
+        skipped_count = 0
+        unresolvable = []
+        for cid in (customer_ids or []):
+            try:
+                cid_int = int(cid)
+            except (ValueError, TypeError):
+                continue
+            master_cust = db.session.get(MasterCustomer, cid_int)
+            if not master_cust or getattr(master_cust, 'customer_status', 'ACTIVE') == 'ARCHIVED':
+                continue
+            if _is_duplicate_in_template(master_cust):
+                skipped_count += 1
+                continue
+
+            res_lat, res_lng, res_src, res_qual = _resolve_master_customer_location(master_cust)
+            if res_lat is None or res_lng is None:
+                unresolvable.append(master_cust.name)
+                continue
+
+            cust_list, _, _, _, _ = _insert_customer_geographically(
+                cust_list, meta_dict, master_cust, res_lat, res_lng, res_src, res_qual
+            )
+            added_count += 1
+
+        if added_count == 0 and unresolvable and skipped_count == 0:
             return jsonify({
                 'success': False,
                 'message': UNRESOLVABLE_LOCATION_MSG,
                 'error': UNRESOLVABLE_LOCATION_MSG
             }), 422
 
-        cust_list, new_stop, insert_pos, stop_num, cost_info = _insert_customer_geographically(
-            cust_list, meta_dict, master_cust, res_lat, res_lng, res_src, res_qual
-        )
         template.customers_json = json.dumps(cust_list)
         db.session.commit()
-
         return jsonify({
             'success': True,
-            'message': f"Customer '{master_cust.name}' added to template '{template.name}' at Stop #{stop_num}.",
-            'inserted_index': insert_pos,
-            'stop_number': stop_num,
-            'truck_id': new_stop.get('truck_id'),
-            'additional_cost': cost_info,
-            'customer': new_stop,
-            'customers': cust_list
+            'added': added_count,
+            'skipped': skipped_count,
+            'unresolvable': unresolvable,
+            'customers': cust_list,
+            'message': f"Added {added_count} customer(s) to '{template.name}'."
         })
-
-    added_count = 0
-    skipped_count = 0
-    unresolvable = []
-    for cid in (customer_ids or []):
-        try:
-            cid_int = int(cid)
-        except (ValueError, TypeError):
-            continue
-        master_cust = db.session.get(MasterCustomer, cid_int)
-        if not master_cust:
-            continue
-        is_dup = False
-        for c in cust_list:
-            mcid = c.get('master_customer_id')
-            if mcid is not None and mcid == master_cust.id:
-                is_dup = True; break
-            c_name = (c.get('name') or '').strip().lower()
-            c_addr = (c.get('address') or '').strip().lower()
-            if c_name == master_cust.name.strip().lower() and c_addr == master_cust.address.strip().lower() and c_name and c_addr:
-                is_dup = True; break
-        if is_dup:
-            skipped_count += 1
-            continue
-
-        res_lat, res_lng, res_src, res_qual = _resolve_master_customer_location(master_cust)
-        if res_lat is None or res_lng is None:
-            unresolvable.append(master_cust.name)
-            continue
-
-        cust_list, _, _, _, _ = _insert_customer_geographically(
-            cust_list, meta_dict, master_cust, res_lat, res_lng, res_src, res_qual
-        )
-        added_count += 1
-
-    if added_count == 0 and unresolvable and skipped_count == 0:
-        return jsonify({
-            'success': False,
-            'message': UNRESOLVABLE_LOCATION_MSG,
-            'error': UNRESOLVABLE_LOCATION_MSG
-        }), 422
-
-    template.customers_json = json.dumps(cust_list)
-    db.session.commit()
-    return jsonify({
-        'success': True,
-        'added': added_count,
-        'skipped': skipped_count,
-        'unresolvable': unresolvable,
-        'customers': cust_list,
-        'message': f"Added {added_count} customer(s) to '{template.name}'."
-    })
 
 # ============================================================================
 # TEMPLATE CUSTOMERS TO MASTER CUSTOMER MIGRATION & SYNCHRONIZATION
@@ -13259,9 +13568,15 @@ def migrate_saved_template_customers_to_master(db_session=None):
     import json
     import re
 
-    templates = session.query(SavedTemplate).order_by(SavedTemplate.id.asc()).all()
+    templates = session.query(SavedTemplate).filter(
+        (SavedTemplate.is_assigned_instance == False) | (SavedTemplate.is_assigned_instance.is_(None))
+    ).order_by(SavedTemplate.id.asc()).all()
+    excluded_snapshots_count = session.query(SavedTemplate).filter(
+        SavedTemplate.is_assigned_instance == True
+    ).count()
     existing_mcs = session.query(MasterCustomer).all()
     initial_master_ids = set(mc.id for mc in existing_mcs)
+    seen_existing_mc_ids = set()
 
     max_master = session.query(db.func.max(MasterCustomer.id)).scalar() or 0
     max_cust = session.query(db.func.max(Customer.id)).scalar() or 0
@@ -13306,6 +13621,7 @@ def migrate_saved_template_customers_to_master(db_session=None):
                 pass
 
     processed_count = 0
+    excluded_stops_count = 0
     newly_added_ids = set()
     already_existing_count = 0
     duplicates_skipped_count = 0
@@ -13327,6 +13643,7 @@ def migrate_saved_template_customers_to_master(db_session=None):
 
         for c in cust_list:
             if not isinstance(c, dict):
+                excluded_stops_count += 1
                 continue
 
             raw_id = c.get('id')
@@ -13342,6 +13659,7 @@ def migrate_saved_template_customers_to_master(db_session=None):
             if c_name in ['End Location / Depot', 'Start Location / Depot', 'Depot'] or c.get('is_depot') is True:
                 is_depot = True
             if is_depot:
+                excluded_stops_count += 1
                 continue
 
             processed_count += 1
@@ -13415,8 +13733,9 @@ def migrate_saved_template_customers_to_master(db_session=None):
                     pass
 
             if matched_mc:
-                if matched_mc.id in initial_master_ids:
+                if matched_mc.id in initial_master_ids and matched_mc.id not in seen_existing_mc_ids:
                     already_existing_count += 1
+                    seen_existing_mc_ids.add(matched_mc.id)
                 else:
                     duplicates_skipped_count += 1
 
@@ -13475,7 +13794,6 @@ def migrate_saved_template_customers_to_master(db_session=None):
                 else:
                     if lat_f is not None and lng_f is not None:
                         url_val = f"https://www.google.com/maps?q={lat_f:.6f},{lng_f:.6f}"
-                        review_reasons.append("Missing Google Maps URL; auto-generated from coordinates")
                     else:
                         url_val = ""
                         review_reasons.append("Missing Google Maps URL")
@@ -13520,7 +13838,6 @@ def migrate_saved_template_customers_to_master(db_session=None):
                     is_manually_corrected=man_corr
                 )
                 session.add(new_mc)
-                newly_added_ids.add(new_mc.id)
                 id_to_mc[new_mc.id] = new_mc
 
                 if phone_val:
@@ -13538,6 +13855,7 @@ def migrate_saved_template_customers_to_master(db_session=None):
                 if n_key[0] and n_key[1]:
                     name_addr_to_mc[n_key] = new_mc
 
+                # Partition mutually exclusively: either clean newly_added OR requires_manual_review
                 if review_reasons:
                     review_key = (new_mc.id, tmpl.id)
                     if review_key not in seen_review_keys:
@@ -13555,6 +13873,8 @@ def migrate_saved_template_customers_to_master(db_session=None):
                             'lng': lng_f,
                             'reasons': review_reasons
                         })
+                else:
+                    newly_added_ids.add(new_mc.id)
 
                 c['master_customer_id'] = new_mc.id
                 tmpl_modified = True
@@ -13572,6 +13892,9 @@ def migrate_saved_template_customers_to_master(db_session=None):
         'already_existing': already_existing_count,
         'duplicates_skipped': duplicates_skipped_count,
         'requires_manual_review': len(manual_review_items),
+        'total_created': len(newly_added_ids) + len(manual_review_items),
+        'excluded_stops': excluded_stops_count,
+        'excluded_snapshots': excluded_snapshots_count,
         'manual_review_items': manual_review_items
     }
 
@@ -13593,11 +13916,17 @@ def api_migrate_template_customers():
 @permission_required('customers.view')
 def api_migrate_template_customers_status():
     master_count = MasterCustomer.query.count()
-    tmpl_count = SavedTemplate.query.count()
+    tmpl_count = SavedTemplate.query.filter(
+        (SavedTemplate.is_assigned_instance == False) | (SavedTemplate.is_assigned_instance.is_(None))
+    ).count()
+    snap_count = SavedTemplate.query.filter(
+        SavedTemplate.is_assigned_instance == True
+    ).count()
     return jsonify({
         'success': True,
         'master_customers_count': master_count,
-        'saved_templates_count': tmpl_count
+        'saved_templates_count': tmpl_count,
+        'assigned_snapshots_excluded': snap_count
     })
 
 # ============================================================================

@@ -1561,10 +1561,13 @@
                             let nameDec = isInactive ? 'color: #ef4444;' : '';
 
                             if (window.isEditAssigned) {
-                                let btn = document.querySelector('button[onclick="document.getElementById(\'save-template-modal\').style.display=\'flex\'"]');
-                                if (btn) {
+                                let btn = document.getElementById('save-template-btn');
+                                if (btn && !btn.dataset.assignedHookBound) {
+                                    btn.dataset.assignedHookBound = '1';
                                     btn.innerHTML = '<i class="fa-solid fa-save"></i> Save Assigned Route';
                                     btn.onclick = function() {
+                                        if (btn.disabled) return;
+                                        btn.disabled = true;
                                         fetch('/api/save_template', {
                                             method: 'POST',
                                             headers: {'Content-Type': 'application/json'},
@@ -1578,7 +1581,8 @@
                                         }).then(r => r.json()).then(res => {
                                             if(res.success) window.location.href = '/dashboard';
                                             else alert('Error: ' + res.error);
-                                        });
+                                        }).catch(() => alert('Network error saving assigned route'))
+                                        .finally(() => { btn.disabled = false; });
                                     };
                                 }
                             }
@@ -1961,6 +1965,10 @@
             }
             
             let reqBody = { confirmations: payload, deliver_bags: deliverBagPayload };
+            if (window.isEditAssigned && window.editingAssignmentId) {
+                reqBody.assignment_id = window.editingAssignmentId;
+                reqBody.is_edit_assigned = true;
+            }
             if (currentConfTruck) {
                 reqBody.truck_id = parseInt(currentConfTruck);
             } else if (currentConfRouteKey) {

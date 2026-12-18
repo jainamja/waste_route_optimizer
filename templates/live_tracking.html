@@ -702,25 +702,48 @@
             window._userInteractedWithMap = true;
             window.hasFitBounds = true;
         });
+        let _invalidateMapTimer = null;
+        let _lastMapW = 0;
+        let _lastMapH = 0;
+        function scheduleMapInvalidateSize(delayMs) {
+            if (_invalidateMapTimer) clearTimeout(_invalidateMapTimer);
+            _invalidateMapTimer = setTimeout(() => {
+                _invalidateMapTimer = null;
+                try {
+                    const mapEl = document.getElementById('map');
+                    if (!map || !mapEl) return;
+                    const w = mapEl.clientWidth;
+                    const h = mapEl.clientHeight;
+                    if (w > 0 && h > 0 && (w !== _lastMapW || h !== _lastMapH)) {
+                        _lastMapW = w;
+                        _lastMapH = h;
+                        map.invalidateSize({ animate: false, pan: false });
+                    }
+                } catch(e){}
+            }, delayMs || 150);
+        }
+
         window.toggleProgressPanel = function(panelEl) {
             if (!panelEl) return;
             panelEl.classList.toggle('collapsed');
-            setTimeout(() => { try { if (map) map.invalidateSize(); } catch(e){} }, 120);
-            setTimeout(() => { try { if (map) map.invalidateSize(); } catch(e){} }, 300);
+            scheduleMapInvalidateSize(160);
         };
         window.addEventListener('resize', () => {
-            setTimeout(() => { try { if (map) map.invalidateSize(); } catch(e){} }, 120);
+            scheduleMapInvalidateSize(150);
         });
         window.addEventListener('orientationchange', () => {
-            setTimeout(() => { try { if (map) map.invalidateSize(); } catch(e){} }, 220);
+            scheduleMapInvalidateSize(220);
         });
         if (typeof ResizeObserver !== 'undefined') {
             try {
                 const mapEl = document.getElementById('map');
                 if (mapEl) {
-                    new ResizeObserver(() => {
-                        try { if (map) map.invalidateSize(); } catch(e){}
-                    }).observe(mapEl);
+                    _lastMapW = mapEl.clientWidth || 0;
+                    _lastMapH = mapEl.clientHeight || 0;
+                    window._mapResizeObserver = new ResizeObserver(() => {
+                        scheduleMapInvalidateSize(150);
+                    });
+                    window._mapResizeObserver.observe(mapEl);
                 }
             } catch(e){}
         }
@@ -1051,6 +1074,33 @@
         }
         window.unregisterAllProtectedListeners = unregisterAllProtectedListeners;
 
+        function cleanupLiveTrackingLifecycle() {
+            window._fleetSyncStopped = true;
+            if (window._fleetSyncTimer) { clearTimeout(window._fleetSyncTimer); window._fleetSyncTimer = null; }
+            if (window._routesSyncIntervalId) { clearTimeout(window._routesSyncIntervalId); window._routesSyncIntervalId = null; }
+            if (window._driversPollIntervalId) { clearInterval(window._driversPollIntervalId); window._driversPollIntervalId = null; }
+            if (window._timeCountersIntervalId) { clearInterval(window._timeCountersIntervalId); window._timeCountersIntervalId = null; }
+            if (window._chatPollIntervalId) { clearInterval(window._chatPollIntervalId); window._chatPollIntervalId = null; }
+            if (window._fbReconnectTimer) { clearTimeout(window._fbReconnectTimer); window._fbReconnectTimer = null; }
+            if (window._firebaseAuthRetryTimer) { clearTimeout(window._firebaseAuthRetryTimer); window._firebaseAuthRetryTimer = null; }
+            if (typeof renderTimer !== 'undefined' && renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+            if (_invalidateMapTimer) { clearTimeout(_invalidateMapTimer); _invalidateMapTimer = null; }
+            if (window._mapResizeObserver) { try { window._mapResizeObserver.disconnect(); } catch(e){} window._mapResizeObserver = null; }
+            if (typeof liveTruckMarkers !== 'undefined' && liveTruckMarkers) {
+                Object.keys(liveTruckMarkers).forEach(k => {
+                    if (liveTruckMarkers[k] && liveTruckMarkers[k]._animFrameId) {
+                        cancelAnimationFrame(liveTruckMarkers[k]._animFrameId);
+                        liveTruckMarkers[k]._animFrameId = null;
+                    }
+                });
+            }
+            unregisterAllProtectedListeners();
+            unregisterFirebaseListener('info_connected');
+        }
+        window.cleanupLiveTrackingLifecycle = cleanupLiveTrackingLifecycle;
+        window.addEventListener('pagehide', cleanupLiveTrackingLifecycle);
+        window.addEventListener('beforeunload', cleanupLiveTrackingLifecycle);
+
         window._firebaseAuthReady = false;
         window._firebaseAuthUid = null;
         window._firebaseAuthRole = null;
@@ -1186,7 +1236,34 @@
             fbAuth.onAuthStateChanged(fbUser => {
                 if (window._firebaseAuthReady && !fbUser) {
                     console.warn("[FIREBASE] Auth session cleared or expired; detaching listeners and re-authenticating.");
-                    window._firebaseAuthReady = false;
+                    function cleanupLiveTrackingLifecycle() {
+            window._fleetSyncStopped = true;
+            if (window._fleetSyncTimer) { clearTimeout(window._fleetSyncTimer); window._fleetSyncTimer = null; }
+            if (window._routesSyncIntervalId) { clearTimeout(window._routesSyncIntervalId); window._routesSyncIntervalId = null; }
+            if (window._driversPollIntervalId) { clearInterval(window._driversPollIntervalId); window._driversPollIntervalId = null; }
+            if (window._timeCountersIntervalId) { clearInterval(window._timeCountersIntervalId); window._timeCountersIntervalId = null; }
+            if (window._chatPollIntervalId) { clearInterval(window._chatPollIntervalId); window._chatPollIntervalId = null; }
+            if (window._fbReconnectTimer) { clearTimeout(window._fbReconnectTimer); window._fbReconnectTimer = null; }
+            if (window._firebaseAuthRetryTimer) { clearTimeout(window._firebaseAuthRetryTimer); window._firebaseAuthRetryTimer = null; }
+            if (typeof renderTimer !== 'undefined' && renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+            if (_invalidateMapTimer) { clearTimeout(_invalidateMapTimer); _invalidateMapTimer = null; }
+            if (window._mapResizeObserver) { try { window._mapResizeObserver.disconnect(); } catch(e){} window._mapResizeObserver = null; }
+            if (typeof liveTruckMarkers !== 'undefined' && liveTruckMarkers) {
+                Object.keys(liveTruckMarkers).forEach(k => {
+                    if (liveTruckMarkers[k] && liveTruckMarkers[k]._animFrameId) {
+                        cancelAnimationFrame(liveTruckMarkers[k]._animFrameId);
+                        liveTruckMarkers[k]._animFrameId = null;
+                    }
+                });
+            }
+            unregisterAllProtectedListeners();
+            unregisterFirebaseListener('info_connected');
+        }
+        window.cleanupLiveTrackingLifecycle = cleanupLiveTrackingLifecycle;
+        window.addEventListener('pagehide', cleanupLiveTrackingLifecycle);
+        window.addEventListener('beforeunload', cleanupLiveTrackingLifecycle);
+
+        window._firebaseAuthReady = false;
                     window._firebaseAuthUid = null;
                     window._firebaseAuthRole = null;
                     unregisterAllProtectedListeners();
@@ -1259,7 +1336,34 @@
                     attachAllAuthorizedListenersAfterAuth();
                 })
                 .catch(err => {
-                    window._firebaseAuthReady = false;
+                    function cleanupLiveTrackingLifecycle() {
+            window._fleetSyncStopped = true;
+            if (window._fleetSyncTimer) { clearTimeout(window._fleetSyncTimer); window._fleetSyncTimer = null; }
+            if (window._routesSyncIntervalId) { clearTimeout(window._routesSyncIntervalId); window._routesSyncIntervalId = null; }
+            if (window._driversPollIntervalId) { clearInterval(window._driversPollIntervalId); window._driversPollIntervalId = null; }
+            if (window._timeCountersIntervalId) { clearInterval(window._timeCountersIntervalId); window._timeCountersIntervalId = null; }
+            if (window._chatPollIntervalId) { clearInterval(window._chatPollIntervalId); window._chatPollIntervalId = null; }
+            if (window._fbReconnectTimer) { clearTimeout(window._fbReconnectTimer); window._fbReconnectTimer = null; }
+            if (window._firebaseAuthRetryTimer) { clearTimeout(window._firebaseAuthRetryTimer); window._firebaseAuthRetryTimer = null; }
+            if (typeof renderTimer !== 'undefined' && renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+            if (_invalidateMapTimer) { clearTimeout(_invalidateMapTimer); _invalidateMapTimer = null; }
+            if (window._mapResizeObserver) { try { window._mapResizeObserver.disconnect(); } catch(e){} window._mapResizeObserver = null; }
+            if (typeof liveTruckMarkers !== 'undefined' && liveTruckMarkers) {
+                Object.keys(liveTruckMarkers).forEach(k => {
+                    if (liveTruckMarkers[k] && liveTruckMarkers[k]._animFrameId) {
+                        cancelAnimationFrame(liveTruckMarkers[k]._animFrameId);
+                        liveTruckMarkers[k]._animFrameId = null;
+                    }
+                });
+            }
+            unregisterAllProtectedListeners();
+            unregisterFirebaseListener('info_connected');
+        }
+        window.cleanupLiveTrackingLifecycle = cleanupLiveTrackingLifecycle;
+        window.addEventListener('pagehide', cleanupLiveTrackingLifecycle);
+        window.addEventListener('beforeunload', cleanupLiveTrackingLifecycle);
+
+        window._firebaseAuthReady = false;
                     window._firebaseAuthUid = null;
                     window._firebaseAuthRole = null;
                     window._firebaseAuthClaims = null;
@@ -1363,7 +1467,9 @@
         }
         window.applyDriversPayload = applyDriversPayload;
 
+        var _driversFetchSeq = 0;
         function fetchDrivers() {
+            const reqSeq = ++_driversFetchSeq;
             fetch('/api/live_drivers')
                 .then(r => {
                     if (r.status === 404) {
@@ -1372,10 +1478,12 @@
                     return r.json();
                 })
                 .then(data => {
+                    if (reqSeq !== _driversFetchSeq) return;
                     applyDriversPayload((data && data.drivers) || []);
                     scheduleRender();
                     if (typeof updateAdminBadges === 'function') updateAdminBadges();
                 }).catch(e => {
+                    if (reqSeq !== _driversFetchSeq) return;
                     console.error("fetchDrivers failed:", e);
                     driversLoaded = true;
                     window.driversLoaded = true;
@@ -1546,15 +1654,18 @@
             }
         }
 
+        var _fleetSyncSeq = 0;
         function syncFleetStatusHttp() {
             if (window._fleetSyncInFlight) return;
             window._fleetSyncInFlight = true;
+            const reqSeq = ++_fleetSyncSeq;
             fetch('/api/live_fleet_status')
                 .then(r => {
                     if (!r.ok) throw new Error('HTTP ' + r.status);
                     return r.json();
                 })
                 .then(data => {
+                    if (reqSeq !== _fleetSyncSeq) return;
                     if (data && data.success) {
                         window._lastHttpTelemetryOkAt = Date.now();
                         window._lastHttpTelemetryError = false;
@@ -1568,6 +1679,7 @@
                     }
                 })
                 .catch(e => {
+                    if (reqSeq !== _fleetSyncSeq) return;
                     window._lastHttpTelemetryError = true;
                     console.warn("[HTTP FLEET SYNC] warning:", e);
                 })
@@ -1590,16 +1702,19 @@
         scheduleNextFleetSync();
         setTimeout(syncFleetStatusHttp, 80);
 
+        var _routeSyncSeq = 0;
         function syncRoutesHttp() {
             if (window._routeSyncInFlight) return;
             window._routeSyncInFlight = true;
             const reqStartedAt = Date.now();
+            const reqSeq = ++_routeSyncSeq;
             fetch('/api/live_route_sync')
                 .then(r => {
                     if (!r.ok) throw new Error('HTTP ' + r.status);
                     return r.json();
                 })
                 .then(data => {
+                    if (reqSeq !== _routeSyncSeq) return;
                     if (data && data.success) {
                         window._lastHttpTelemetryOkAt = Date.now();
                         let changed = false;
@@ -2350,8 +2465,11 @@
                 diffHeading = ((targetHeading - startBearing + 540) % 360) - 180;
             }
             
-            // GPS deadband filter: ignore jitter under 1.0 meter and 5 degrees to eliminate idling vibration
+            // GPS deadband filter: ignore jitter under 1.0 meter and 5 degrees (and stationary drift under 3m / 8 deg)
             if (dist < 1.0 && Math.abs(diffHeading) < 5) {
+                return;
+            }
+            if (dist < 3.0 && Math.abs(diffHeading) < 8) {
                 return;
             }
             
@@ -2856,23 +2974,27 @@
             let elPct = document.getElementById('stat-pct');
             let elDenom = document.getElementById('stat-denom');
             if (elComp && elSkip && elCanc && elLeft && elPct) {
-                elComp.textContent = fleetComp;
-                elSkip.textContent = fleetSkip;
-                elCanc.textContent = fleetCanc;
-                elLeft.textContent = fleetLeft;
-                elPct.textContent = fleetPct + '%';
+                const sComp = String(fleetComp), sSkip = String(fleetSkip), sCanc = String(fleetCanc), sLeft = String(fleetLeft), sPct = fleetPct + '%';
+                if (elComp.textContent !== sComp) elComp.textContent = sComp;
+                if (elSkip.textContent !== sSkip) elSkip.textContent = sSkip;
+                if (elCanc.textContent !== sCanc) elCanc.textContent = sCanc;
+                if (elLeft.textContent !== sLeft) elLeft.textContent = sLeft;
+                if (elPct.textContent !== sPct) elPct.textContent = sPct;
             }
             if (elDenom) {
-                elDenom.textContent = `${fleetProcessed}/${fleetActionable} active`;
+                const denomStr = `${fleetProcessed}/${fleetActionable} active`;
+                if (elDenom.textContent !== denomStr) elDenom.textContent = denomStr;
             }
             
             let pComp = document.getElementById('prog-bar-comp');
             let pSkip = document.getElementById('prog-bar-skip');
             let pCanc = document.getElementById('prog-bar-canc');
             if (pComp && pSkip && pCanc) {
-                pComp.style.width = (fleetActionable > 0 ? (fleetComp/fleetActionable)*100 : 0) + '%';
-                pSkip.style.width = (fleetActionable > 0 ? (fleetSkip/fleetActionable)*100 : 0) + '%';
-                pCanc.style.width = '0%';
+                const wComp = (fleetActionable > 0 ? (fleetComp/fleetActionable)*100 : 0) + '%';
+                const wSkip = (fleetActionable > 0 ? (fleetSkip/fleetActionable)*100 : 0) + '%';
+                if (pComp.style.width !== wComp) pComp.style.width = wComp;
+                if (pSkip.style.width !== wSkip) pSkip.style.width = wSkip;
+                if (pCanc.style.width !== '0%') pCanc.style.width = '0%';
             }
 
             updateLiveTruckMarkers();
@@ -2949,8 +3071,10 @@
                         heading = snap.heading;
                     } else if (liveTruckMarkers[tId]) {
                         let prev = liveTruckMarkers[tId].getLatLng();
-                        if (haversineMeters([prev.lat, prev.lng], [finalLat, finalLng]) > 2) {
+                        if (haversineMeters([prev.lat, prev.lng], [finalLat, finalLng]) > 3) {
                             heading = calculateBearing(prev.lat, prev.lng, finalLat, finalLng);
+                        } else if (liveTruckMarkers[tId]._currentBearing !== undefined) {
+                            heading = liveTruckMarkers[tId]._currentBearing;
                         }
                     }
                 }
