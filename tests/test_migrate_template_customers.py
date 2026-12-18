@@ -139,7 +139,7 @@ def test_deduplication_cross_templates_by_phone():
             customers_json=json.dumps([
                 {
                     "id": 2002,
-                    "name": "City Cafe - Central",
+                    "name": "City Cafe",
                     "phone": "09898012345",
                     "address": "12 Market St.",
                     "location_url": "https://maps.google.com/?q=23.0300,72.5300",

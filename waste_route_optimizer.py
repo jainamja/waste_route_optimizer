@@ -12624,6 +12624,168 @@ def get_master_customers():
     })
 
 
+@app.route('/api/master_customers/export', methods=['GET'])
+@permission_required('customers.view')
+def export_master_customers():
+    """Export complete matching Master Customer dataset across all pages as Excel (.xlsx) or CSV (.csv)."""
+    import collections
+    import csv
+    import io
+    import json
+
+    fmt = (request.args.get('format') or 'excel').strip().lower()
+    if fmt in ('xlsx', 'excel'):
+        fmt = 'excel'
+    elif fmt == 'csv':
+        fmt = 'csv'
+    else:
+        return jsonify({'success': False, 'error': 'Invalid export format. Use excel or csv.'}), 400
+
+    status_filter = (request.args.get('status') or 'ACTIVE').strip().upper()
+    if status_filter not in ('ACTIVE', 'ARCHIVED', 'ALL'):
+        return jsonify({'success': False, 'error': 'Invalid status filter. Use ACTIVE, ARCHIVED, or ALL.'}), 400
+
+    q = (request.args.get('q') or '').strip()
+
+    query = MasterCustomer.query
+    if status_filter == 'ACTIVE':
+        query = query.filter(
+            db.or_(
+                MasterCustomer.customer_status == 'ACTIVE',
+                MasterCustomer.customer_status.is_(None),
+                MasterCustomer.customer_status == ''
+            )
+        )
+    elif status_filter == 'ARCHIVED':
+        query = query.filter(MasterCustomer.customer_status == 'ARCHIVED')
+
+    if q:
+        search_term = f"%{q}%"
+        query = query.filter(
+            db.or_(
+                MasterCustomer.name.ilike(search_term),
+                MasterCustomer.address.ilike(search_term),
+                MasterCustomer.phone.ilike(search_term)
+            )
+        )
+
+    customers = query.order_by(MasterCustomer.id.asc()).all()
+
+    cust_templates_map = collections.defaultdict(list)
+    try:
+        master_templates = SavedTemplate.query.filter(
+            (SavedTemplate.is_assigned_instance == False) | (SavedTemplate.is_assigned_instance == None)
+        ).order_by(SavedTemplate.id.asc()).all()
+        for tmpl in master_templates:
+            try:
+                t_custs = json.loads(tmpl.customers_json or '[]')
+                for c in t_custs:
+                    if not isinstance(c, dict):
+                        continue
+                    raw_cid = c.get('master_customer_id')
+                    if raw_cid is None:
+                        raw_cid = c.get('id')
+                    if raw_cid is None:
+                        continue
+                    try:
+                        cid_int = int(raw_cid)
+                    except (ValueError, TypeError):
+                        continue
+                    if cid_int > 0 and tmpl.name not in cust_templates_map[cid_int]:
+                        cust_templates_map[cid_int].append(tmpl.name)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    headers = [
+        'ID', 'Name', 'Phone', 'Address', 'Google Maps URL',
+        'Latitude', 'Longitude', 'Deliver Bag', 'Status',
+        'Saved Routes', 'Geocode Quality', 'Coord Source', 'Created At'
+    ]
+    date_tag = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
+
+    if fmt == 'csv':
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(headers)
+        for mc in customers:
+            t_names = ', '.join(cust_templates_map.get(mc.id, []))
+            writer.writerow([
+                mc.id,
+                mc.name or '',
+                mc.phone or '',
+                mc.address or '',
+                mc.google_maps_url or mc.location_url or '',
+                mc.lat if mc.lat is not None else '',
+                mc.lng if mc.lng is not None else '',
+                'Yes' if mc.deliver_bag else 'No',
+                mc.customer_status or 'ACTIVE',
+                t_names,
+                mc.geocode_quality or '',
+                mc.coord_source or '',
+                mc.created_at.strftime('%Y-%m-%d %H:%M:%S') if mc.created_at else ''
+            ])
+        csv_bytes = ('\ufeff' + output.getvalue()).encode('utf-8')
+        resp = make_response(csv_bytes)
+        resp.headers['Content-Type'] = 'text/csv; charset=utf-8'
+        resp.headers['Content-Disposition'] = f'attachment; filename="TrashTrekyx_Master_Customers_{date_tag}.csv"'
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+
+    import openpyxl
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'Master Customers'
+    ws.append(headers)
+    header_fill = PatternFill(start_color='1E293B', end_color='1E293B', fill_type='solid')
+    header_font = Font(color='FFFFFF', bold=True)
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal='center', vertical='center')
+    ws.freeze_panes = 'A2'
+
+    for mc in customers:
+        t_names = ', '.join(cust_templates_map.get(mc.id, []))
+        ws.append([
+            mc.id,
+            mc.name or '',
+            mc.phone or '',
+            mc.address or '',
+            mc.google_maps_url or mc.location_url or '',
+            mc.lat if mc.lat is not None else '',
+            mc.lng if mc.lng is not None else '',
+            'Yes' if mc.deliver_bag else 'No',
+            mc.customer_status or 'ACTIVE',
+            t_names,
+            mc.geocode_quality or '',
+            mc.coord_source or '',
+            mc.created_at.strftime('%Y-%m-%d %H:%M:%S') if mc.created_at else ''
+        ])
+
+    for col_cells in ws.columns:
+        max_len = 0
+        col_letter = col_cells[0].column_letter
+        for c in col_cells[:200]:
+            v = str(c.value or '')
+            if len(v) > max_len:
+                max_len = len(v)
+        ws.column_dimensions[col_letter].width = min(max(max_len + 4, 12), 50)
+
+    bio = io.BytesIO()
+    wb.save(bio)
+    bio.seek(0)
+    resp = make_response(bio.getvalue())
+    resp.headers['Content-Type'] = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    resp.headers['Content-Disposition'] = f'attachment; filename="TrashTrekyx_Master_Customers_{date_tag}.xlsx"'
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
 @app.route('/api/master_customers', methods=['POST'])
 @permission_required('customers.create')
 def add_master_customer():
@@ -12903,7 +13065,11 @@ def get_master_customers_map_data():
     q_str = (request.args.get('q') or '').strip().lower()
 
     customers = MasterCustomer.query.filter(
-        MasterCustomer.customer_status == 'ACTIVE'
+        db.or_(
+            MasterCustomer.customer_status == 'ACTIVE',
+            MasterCustomer.customer_status.is_(None),
+            MasterCustomer.customer_status == ''
+        )
     ).order_by(MasterCustomer.name.asc()).all()
 
     templates = SavedTemplate.query.filter(
@@ -13582,43 +13748,49 @@ def migrate_saved_template_customers_to_master(db_session=None):
     max_cust = session.query(db.func.max(Customer.id)).scalar() or 0
     next_available_id = max(max_master, max_cust, 0) + 1
 
+    def _norm_mc_name(raw_name):
+        s = re.sub(r'\s+', ' ', (raw_name or '').strip().lower())
+        return s.strip(' ,;:-')
+
     id_to_mc = {mc.id: mc for mc in existing_mcs}
-    phone_to_mc = {}
-    for mc in existing_mcs:
+    phone_to_mcs = {}
+    url_only_to_mcs = {}
+    coords_only_to_mcs = {}
+    url_name_to_mc = {}
+    name_addr_to_mc = {}
+    coords_name_to_mc = {}
+
+    def _index_mc(mc):
+        n_norm = _norm_mc_name(mc.name)
         if mc.phone:
             p = normalize_phone_for_dedup(mc.phone)
             if p:
-                phone_to_mc[p] = mc
-
-    url_to_mc = {}
-    url_coords_to_mc = {}
-    for mc in existing_mcs:
-        u = (mc.google_maps_url or mc.location_url or '').strip().lower()
+                phone_to_mcs.setdefault(p, []).append(mc)
+        u = (mc.google_maps_url or mc.location_url or '').strip().lower().rstrip('/')
         if u:
-            url_to_mc[u.rstrip('/')] = mc
+            url_only_to_mcs.setdefault(u, []).append(mc)
+            if n_norm:
+                url_name_to_mc[(u, n_norm)] = mc
             lat_c, lng_c = extract_coords_from_gmaps_url_fast(u)
             if lat_c is not None and lng_c is not None:
-                url_coords_to_mc[(round(lat_c, 4), round(lng_c, 4))] = mc
+                ck = (round(lat_c, 4), round(lng_c, 4))
+                coords_only_to_mcs.setdefault(ck, []).append(mc)
+                if n_norm:
+                    coords_name_to_mc[(ck[0], ck[1], n_norm)] = mc
         if mc.lat is not None and mc.lng is not None:
             try:
-                url_coords_to_mc[(round(float(mc.lat), 4), round(float(mc.lng), 4))] = mc
+                ck = (round(float(mc.lat), 4), round(float(mc.lng), 4))
+                coords_only_to_mcs.setdefault(ck, []).append(mc)
+                if n_norm:
+                    coords_name_to_mc[(ck[0], ck[1], n_norm)] = mc
             except Exception:
                 pass
+        a_norm = normalize_address_for_dedup(mc.address)
+        if n_norm and a_norm:
+            name_addr_to_mc[(n_norm, a_norm)] = mc
 
-    name_addr_to_mc = {}
     for mc in existing_mcs:
-        n = re.sub(r'\s+', ' ', (mc.name or '').strip().lower())
-        a = normalize_address_for_dedup(mc.address)
-        if n and a:
-            name_addr_to_mc[(n, a)] = mc
-
-    coords_name_to_mc = {}
-    for mc in existing_mcs:
-        if mc.lat is not None and mc.lng is not None and mc.name:
-            try:
-                coords_name_to_mc[(round(float(mc.lat), 4), round(float(mc.lng), 4), re.sub(r'\s+', ' ', mc.name.strip().lower()))] = mc
-            except Exception:
-                pass
+        _index_mc(mc)
 
     processed_count = 0
     excluded_stops_count = 0
@@ -13664,10 +13836,11 @@ def migrate_saved_template_customers_to_master(db_session=None):
 
             processed_count += 1
             matched_mc = None
+            n_norm = _norm_mc_name(c_name)
 
-            # 1. Direct ID / master_customer_id check
+            # 1. Valid existing master_customer_id check
             raw_mid = c.get('master_customer_id')
-            if raw_mid:
+            if raw_mid is not None and str(raw_mid).strip() != '':
                 try:
                     raw_mid_int = int(raw_mid)
                     if raw_mid_int in id_to_mc:
@@ -13675,42 +13848,18 @@ def migrate_saved_template_customers_to_master(db_session=None):
                 except Exception:
                     pass
 
-            # 2. Normalized phone check
+            # 2. Same normalized customer name + same normalized address
             if not matched_mc:
-                phone = c.get('phone')
-                if phone:
-                    p_norm = normalize_phone_for_dedup(phone)
-                    if p_norm and p_norm in phone_to_mc:
-                        matched_mc = phone_to_mc[p_norm]
-
-            # 3. Google Maps URL / location_url check
-            if not matched_mc:
-                url = (c.get('google_maps_url') or c.get('location_url') or '').strip()
-                if url:
-                    u_clean = url.lower().rstrip('/')
-                    if u_clean in url_to_mc:
-                        matched_mc = url_to_mc[u_clean]
-                    else:
-                        ulat, ulng = extract_coords_from_gmaps_url_fast(url)
-                        if ulat is not None and ulng is not None:
-                            ukey = (round(ulat, 4), round(ulng, 4))
-                            if ukey in url_coords_to_mc:
-                                matched_mc = url_coords_to_mc[ukey]
-
-            # 4. Name + Address check (Requires BOTH name and address to match)
-            if not matched_mc:
-                n_norm = re.sub(r'\s+', ' ', c_name.lower())
                 a_norm = normalize_address_for_dedup(c.get('address') or '')
                 if n_norm and a_norm:
                     na_key = (n_norm, a_norm)
                     if na_key in name_addr_to_mc:
                         matched_mc = name_addr_to_mc[na_key]
 
-            # 5. Coordinates + Name check
+            # 3. Same normalized customer name + matching GPS coordinates
             if not matched_mc:
                 lat = c.get('lat')
                 lng = c.get('lng')
-                n_norm = re.sub(r'\s+', ' ', c_name.lower())
                 if lat is not None and lng is not None and n_norm:
                     try:
                         cn_key = (round(float(lat), 4), round(float(lng), 4), n_norm)
@@ -13719,15 +13868,27 @@ def migrate_saved_template_customers_to_master(db_session=None):
                     except Exception:
                         pass
 
-            # 6. Legacy stop ID check (only if stop name matches candidate MasterCustomer name)
+            # 4. Same normalized customer name + same Google Maps URL (or extracted URL coords)
+            if not matched_mc:
+                url = (c.get('google_maps_url') or c.get('location_url') or '').strip()
+                if url and n_norm:
+                    u_clean = url.lower().rstrip('/')
+                    if (u_clean, n_norm) in url_name_to_mc:
+                        matched_mc = url_name_to_mc[(u_clean, n_norm)]
+                    else:
+                        ulat, ulng = extract_coords_from_gmaps_url_fast(url)
+                        if ulat is not None and ulng is not None:
+                            ukey = (round(ulat, 4), round(ulng, 4), n_norm)
+                            if ukey in coords_name_to_mc:
+                                matched_mc = coords_name_to_mc[ukey]
+
+            # 5. Legacy stop ID check (only if stop name matches candidate MasterCustomer name)
             if not matched_mc and raw_id is not None:
                 try:
                     raw_id_int = int(raw_id)
                     if raw_id_int in id_to_mc:
                         cand_mc = id_to_mc[raw_id_int]
-                        cand_n = re.sub(r'\s+', ' ', (cand_mc.name or '').strip().lower())
-                        n_norm = re.sub(r'\s+', ' ', c_name.lower())
-                        if cand_n and cand_n == n_norm:
+                        if _norm_mc_name(cand_mc.name) and _norm_mc_name(cand_mc.name) == n_norm:
                             matched_mc = cand_mc
                 except Exception:
                     pass
@@ -13801,6 +13962,33 @@ def migrate_saved_template_customers_to_master(db_session=None):
                 if lat_f is None or lng_f is None:
                     review_reasons.append("Missing latitude/longitude coordinates")
 
+                # Ambiguous identity signals (NEVER auto-merge on phone-only or location-only!)
+                conflict_mc = None
+                if phone_val:
+                    p_norm_new = normalize_phone_for_dedup(phone_val)
+                    if p_norm_new and p_norm_new in phone_to_mcs:
+                        for cand_mc in phone_to_mcs[p_norm_new]:
+                            if _norm_mc_name(cand_mc.name) != n_norm:
+                                conflict_mc = conflict_mc or cand_mc
+                                review_reasons.append(f"Shared phone number with existing Master Customer '{cand_mc.name}' (ID #{cand_mc.id}); not automatically merged")
+                                break
+                if url_val:
+                    u_clean_new = url_val.lower().rstrip('/')
+                    if u_clean_new in url_only_to_mcs:
+                        for cand_mc in url_only_to_mcs[u_clean_new]:
+                            if _norm_mc_name(cand_mc.name) != n_norm:
+                                conflict_mc = conflict_mc or cand_mc
+                                review_reasons.append(f"Shared Google Maps URL with existing Master Customer '{cand_mc.name}' (ID #{cand_mc.id}); not automatically merged")
+                                break
+                if lat_f is not None and lng_f is not None:
+                    ck_new = (round(lat_f, 4), round(lng_f, 4))
+                    if ck_new in coords_only_to_mcs:
+                        for cand_mc in coords_only_to_mcs[ck_new]:
+                            if _norm_mc_name(cand_mc.name) != n_norm:
+                                conflict_mc = conflict_mc or cand_mc
+                                review_reasons.append(f"Shared GPS coordinates with existing Master Customer '{cand_mc.name}' (ID #{cand_mc.id}); not automatically merged")
+                                break
+
                 # ID allocation
                 candidate_id = None
                 if c.get('master_customer_id'):
@@ -13839,21 +14027,7 @@ def migrate_saved_template_customers_to_master(db_session=None):
                 )
                 session.add(new_mc)
                 id_to_mc[new_mc.id] = new_mc
-
-                if phone_val:
-                    np = normalize_phone_for_dedup(phone_val)
-                    if np:
-                        phone_to_mc[np] = new_mc
-                if url_val:
-                    url_to_mc[url_val.lower().rstrip('/')] = new_mc
-                    if lat_f is not None and lng_f is not None:
-                        url_coords_to_mc[(round(lat_f, 4), round(lng_f, 4))] = new_mc
-                if lat_f is not None and lng_f is not None:
-                    url_coords_to_mc[(round(lat_f, 4), round(lng_f, 4))] = new_mc
-                    coords_name_to_mc[(round(lat_f, 4), round(lng_f, 4), re.sub(r'\s+', ' ', name_val.lower()))] = new_mc
-                n_key = (re.sub(r'\s+', ' ', name_val.lower()), normalize_address_for_dedup(addr_val))
-                if n_key[0] and n_key[1]:
-                    name_addr_to_mc[n_key] = new_mc
+                _index_mc(new_mc)
 
                 # Partition mutually exclusively: either clean newly_added OR requires_manual_review
                 if review_reasons:
@@ -13865,6 +14039,8 @@ def migrate_saved_template_customers_to_master(db_session=None):
                             'template_name': tmpl.name,
                             'customer_id': c.get('id'),
                             'master_customer_id': new_mc.id,
+                            'existing_master_customer_id': conflict_mc.id if conflict_mc else None,
+                            'existing_master_customer_name': conflict_mc.name if conflict_mc else None,
                             'name': name_val,
                             'phone': phone_val,
                             'address': addr_val,

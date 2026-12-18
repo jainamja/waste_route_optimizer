@@ -935,6 +935,12 @@
         });
 
         window.showDriverRouteSelection = async function() {
+            if (window.activeInProgressAssignment && !window.isAdminViewActive) {
+                pushActiveRouteLockState();
+                showDriverMapRouteContainers();
+                showRouteAlreadyInProgressNotice(window.activeInProgressAssignment);
+                return;
+            }
             hideDriverMapAndSheetForSelection();
             const container = document.getElementById('driver-route-selection-screen');
             if (!container) return;

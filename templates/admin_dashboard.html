@@ -938,6 +938,30 @@
                                 </a>
                             </div>
                         </div>
+                        <div class="template-dropdown-wrapper" id="export-master-dropdown-wrapper">
+                            <button id="btn-export-master-customers" type="button" onclick="toggleExportMasterDropdown(event)" class="btn btn-outline" style="background:white;" aria-haspopup="true" aria-expanded="false" title="Export complete matching Master Customer List">
+                                <i class="fa-solid fa-file-export" style="color:var(--primary);"></i> Export Master List <i class="fa-solid fa-chevron-down" style="font-size:11px; margin-left:5px; transition:transform 0.2s;" id="export-master-dropdown-chevron"></i>
+                            </button>
+                            <div id="export-master-dropdown-menu" class="template-dropdown-menu" role="menu">
+                                <div style="padding:8px 16px; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; color:var(--text-muted); border-bottom:1px solid #f1f5f9;">
+                                    Export Matching Customers
+                                </div>
+                                <a href="#" class="template-dropdown-item" onclick="exportMasterCustomers('excel'); return false;" role="menuitem">
+                                    <i class="fa-solid fa-file-excel" style="color:#107c41; font-size:18px; width:22px; text-align:center;"></i>
+                                    <div>
+                                        <div style="font-weight:600; color:var(--text-main); font-size:13px;">Download Excel (.xlsx)</div>
+                                        <div style="font-size:11px; color:var(--text-muted);">All matching pages formatted for Excel</div>
+                                    </div>
+                                </a>
+                                <a href="#" class="template-dropdown-item" onclick="exportMasterCustomers('csv'); return false;" role="menuitem">
+                                    <i class="fa-solid fa-file-csv" style="color:#0284c7; font-size:18px; width:22px; text-align:center;"></i>
+                                    <div>
+                                        <div style="font-weight:600; color:var(--text-main); font-size:13px;">Download CSV (.csv)</div>
+                                        <div style="font-size:11px; color:var(--text-muted);">Complete UTF-8 spreadsheet export</div>
+                                    </div>
+                                </a>
+                            </div>
+                        </div>
                         <button id="btn-sync-template-customers" onclick="openSyncTemplateCustomersModal()" class="btn btn-outline" style="background:white;" title="Sync and import all customers from saved route templates into Master Customer List"><i class="fa-solid fa-arrows-rotate" style="color:var(--primary);"></i> Sync From Templates</button>
                         <button id="btn-import-customers" onclick="openImportModal()" class="btn btn-outline" style="background:white;"><i class="fa-solid fa-file-import"></i> Import Customers</button>
                         <button id="btn-add-customer" onclick="openAddCustomerModal()" class="btn btn-primary"><i class="fa-solid fa-user-plus"></i> Add Customer</button>
@@ -2879,6 +2903,7 @@ Do you want to proceed and apply these changes permanently?`;
             searchDebounceTimer = setTimeout(() => {
                 masterCustPage = 1;
                 loadMasterCustomers();
+                if (window._masterMapViewActive) loadMasterCustomerMapData(true);
             }, 250);
         }
 
@@ -2889,6 +2914,7 @@ Do you want to proceed and apply these changes permanently?`;
             if (clearBtn) clearBtn.style.display = 'none';
             masterCustPage = 1;
             loadMasterCustomers();
+            if (window._masterMapViewActive) loadMasterCustomerMapData(true);
         }
 
         function changeCustomerPage(delta) {
@@ -3166,9 +3192,10 @@ Do you want to proceed and apply these changes permanently?`;
                 btnMap.style.border = isMap ? '' : 'none';
                 btnMap.style.background = isMap ? '' : 'transparent';
             }
+            window._masterMapViewActive = isMap;
             if (isMap) {
                 initMasterCustomerMapIfNeeded();
-                loadMasterCustomerMapData();
+                loadMasterCustomerMapData(!window._masterMapHasFitBounds);
             }
         }
 
@@ -3192,18 +3219,21 @@ Do you want to proceed and apply these changes permanently?`;
             panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
         }
 
-        function loadMasterCustomerMapData() {
+        let _masterCustomerMapFetchSeq = 0;
+        function loadMasterCustomerMapData(shouldFitBounds = true) {
+            const reqSeq = ++_masterCustomerMapFetchSeq;
             const q = document.getElementById('master-cust-search') ? document.getElementById('master-cust-search').value.trim() : '';
             let url = '/api/master_customers/map_data';
             if (q) url += `?q=${encodeURIComponent(q)}`;
             fetch(url)
                 .then(r => r.json())
                 .then(data => {
+                    if (reqSeq !== _masterCustomerMapFetchSeq) return;
                     if (!data || !data.success) return;
                     _masterCustomerMapPayload = data;
                     _visibleMapTemplateIds = new Set((data.templates || []).map(t => t.id));
                     renderMasterCustomerMapLegend();
-                    renderMasterCustomerMapPins(true);
+                    renderMasterCustomerMapPins(Boolean(shouldFitBounds));
                 })
                 .catch(e => console.error('Failed to load customer map data:', e));
         }
@@ -3291,6 +3321,7 @@ Do you want to proceed and apply these changes permanently?`;
             if (typeof _masterCustomerSpiderLegLayer !== 'undefined' && _masterCustomerSpiderLegLayer) {
                 _masterCustomerSpiderLegLayer.clearLayers();
             }
+            window._masterMapMarkersById = {};
             const bounds = [];
 
             const filteredWithCoords = [];
@@ -3338,7 +3369,10 @@ Do you want to proceed and apply these changes permanently?`;
             }
 
             if (shouldFitBounds && bounds.length > 0) {
-                try { _masterCustomerMap.fitBounds(bounds, { padding: [32, 32], maxZoom: 15 }); } catch (e) {}
+                try {
+                    _masterCustomerMap.fitBounds(bounds, { padding: [32, 32], maxZoom: 15 });
+                    window._masterMapHasFitBounds = true;
+                } catch (e) {}
             }
 
             const currentZoom = _masterCustomerMap.getZoom ? _masterCustomerMap.getZoom() : 12;
@@ -3381,6 +3415,7 @@ Do you want to proceed and apply these changes permanently?`;
                     });
                     marker.bindPopup(buildCustomerPopupHtml(c));
                     marker.addTo(_masterCustomerMapLayer);
+                    window._masterMapMarkersById[c.id] = marker;
                     return;
                 }
 
@@ -3417,6 +3452,7 @@ Do you want to proceed and apply these changes permanently?`;
                         });
                         marker.bindPopup(buildCustomerPopupHtml(c));
                         marker.addTo(_masterCustomerMapLayer);
+                        window._masterMapMarkersById[c.id] = marker;
                     });
                     return;
                 }
@@ -3945,10 +3981,56 @@ Do you want to proceed and apply these changes permanently?`;
             if (btn) btn.setAttribute('aria-expanded', 'false');
         }
 
+        function toggleExportMasterDropdown(e) {
+            if (e) {
+                e.stopPropagation();
+                e.preventDefault();
+            }
+            closeTemplateDropdown();
+            const menu = document.getElementById('export-master-dropdown-menu');
+            const chevron = document.getElementById('export-master-dropdown-chevron');
+            const btn = document.getElementById('btn-export-master-customers');
+            if (!menu) return;
+            const isVisible = menu.style.display === 'block';
+            if (isVisible) {
+                menu.style.display = 'none';
+                if (chevron) chevron.style.transform = 'rotate(0deg)';
+                if (btn) btn.setAttribute('aria-expanded', 'false');
+            } else {
+                menu.style.display = 'block';
+                if (chevron) chevron.style.transform = 'rotate(180deg)';
+                if (btn) btn.setAttribute('aria-expanded', 'true');
+            }
+        }
+
+        function closeExportMasterDropdown() {
+            const menu = document.getElementById('export-master-dropdown-menu');
+            const chevron = document.getElementById('export-master-dropdown-chevron');
+            const btn = document.getElementById('btn-export-master-customers');
+            if (menu) menu.style.display = 'none';
+            if (chevron) chevron.style.transform = 'rotate(0deg)';
+            if (btn) btn.setAttribute('aria-expanded', 'false');
+        }
+
+        function exportMasterCustomers(fmt) {
+            closeExportMasterDropdown();
+            const q = document.getElementById('master-cust-search') ? document.getElementById('master-cust-search').value.trim() : '';
+            const statusFilter = (typeof window._masterCustStatusFilter === 'string' && window._masterCustStatusFilter) ? window._masterCustStatusFilter : 'ACTIVE';
+            const params = new URLSearchParams();
+            params.set('format', fmt === 'csv' ? 'csv' : 'excel');
+            params.set('status', statusFilter);
+            if (q) params.set('q', q);
+            window.location.href = `/api/master_customers/export?${params.toString()}`;
+        }
+
         document.addEventListener('click', function(e) {
             const wrapper = document.querySelector('.template-dropdown-wrapper');
             if (wrapper && !wrapper.contains(e.target)) {
                 closeTemplateDropdown();
+            }
+            const exportWrapper = document.getElementById('export-master-dropdown-wrapper');
+            if (exportWrapper && !exportWrapper.contains(e.target)) {
+                closeExportMasterDropdown();
             }
         });
 
