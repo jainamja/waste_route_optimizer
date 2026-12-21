@@ -3875,7 +3875,7 @@ Do you want to proceed and apply these changes permanently?`;
             try {
                 const [tplRes, custRes] = await Promise.all([
                     fetch(`/api/templates/${id}`, { cache: 'no-store' }),
-                    fetch('/api/master_customers?limit=200', { cache: 'no-store' })
+                    fetch('/api/master_customers?limit=1000', { cache: 'no-store' })
                 ]);
                 const tplData = await tplRes.json();
                 if (!tplRes.ok || !tplData.success) {

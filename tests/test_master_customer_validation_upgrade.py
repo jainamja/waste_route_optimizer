@@ -370,7 +370,7 @@ def test_api_create_customer_duplicate_phone_prevention(client):
     res1 = client.post('/api/master_customers', json=p1)
     assert res1.status_code == 201
 
-    # Attempt to create another store with same phone
+    # Different store with same phone is preserved separately (201)
     p2 = {
         "name": "Store Beta",
         "address": "200 Beta St",
@@ -378,8 +378,12 @@ def test_api_create_customer_duplicate_phone_prevention(client):
         "google_maps_url": "https://maps.google.com/?q=23.02,72.52"
     }
     res2 = client.post('/api/master_customers', json=p2)
-    assert res2.status_code == 409
-    assert "already registered" in res2.get_json()["error"].lower()
+    assert res2.status_code == 201
+
+    # Exact duplicate (same name and address) is still rejected (409)
+    res3 = client.post('/api/master_customers', json=p1)
+    assert res3.status_code == 409
+    assert "already exists" in res3.get_json()["error"].lower()
 
 # ============================================================================
 # 3. CUSTOMER EDIT API TESTS (PUT /api/master_customers/<id>)
@@ -523,7 +527,7 @@ def test_excel_bulk_import_full_workflow(client):
         ["Bulk Cafe A", "101 High St", "9825111111", "https://maps.google.com/?q=23.01,72.51", 23.01, 72.51],
         ["Bulk Cafe B", "102 High St", "9825222222", "https://maps.app.goo.gl/shareB", "", ""], # coords optional
         ["Invalid URL Store", "103 High St", "9825333333", "https://badsite.com", "", ""], # invalid URL
-        ["Duplicate Phone Store", "104 High St", "9825111111", "https://maps.google.com/?q=23.04,72.54", "", ""] # dup phone with row 1
+        ["Bulk Cafe A", "101 High St", "9825111111", "https://maps.google.com/?q=23.01,72.51", "", ""] # dup name+address with row 1
     ]
     file_bytes = create_excel_bytes(rows)
 

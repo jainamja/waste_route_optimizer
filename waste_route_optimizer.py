@@ -9541,6 +9541,7 @@ def assign_route():
     cust_list = json.loads(t.customers_json or '[]')
     
     existing_ids = set(r[0] for r in db.session.query(Customer.id).all())
+    valid_master_ids = set(r[0] for r in db.session.query(MasterCustomer.id).all())
     max_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
     if max_id < 0:
         max_id = 0
@@ -9550,17 +9551,26 @@ def assign_route():
         raw_id = int(c['id'])
         is_depot = (raw_id <= -1000 or c.get('name') == 'End Location / Depot')
         cid = allocate_customer_id(raw_id, is_depot, driver.truck_id, existing_ids, max_id_tracker)
+        raw_mid = c.get('master_customer_id')
+        resolved_mid = None
+        if not is_depot and raw_mid is not None and not isinstance(raw_mid, bool):
+            try:
+                mid_int = int(raw_mid)
+                if mid_int > 0 and mid_int in valid_master_ids:
+                    resolved_mid = mid_int
+            except (ValueError, TypeError):
+                resolved_mid = None
         new_cust = Customer(
             id=cid, name=c['name'], phone=c.get('phone'), address=c.get('address'),
             location_url=c.get('location_url'), lat=c.get('lat'), lng=c.get('lng'),
             status='PENDING', truck_id=driver.truck_id, stop_number=c.get('stop_number'),
             confirmation=c.get('confirmation', 'NOT_CONFIRMED'),
-            deliver_bag=bool(c.get('deliver_bag', False)),
+            deliver_bag=bool(getattr(c, 'deliver_bag', False) if 'deliver_bag' not in c else c.get('deliver_bag', False)),
             customer_status=c.get('customer_status', 'ACTIVE'),
             geocode_quality=c.get('geocode_quality', 'UNKNOWN'),
             coord_source=c.get('coord_source', 'UNKNOWN'),
             is_manually_corrected=c.get('is_manually_corrected', False),
-            master_customer_id=c.get('master_customer_id') or (raw_id if raw_id > 0 and raw_id < 1000000 else None)
+            master_customer_id=resolved_mid
         )
         db.session.add(new_cust)
         
@@ -12653,7 +12663,7 @@ def get_master_customers():
     status_filter = request.args.get('status', 'ACTIVE').strip().upper()
     try:
         page = max(int(request.args.get('page', 1)), 1)
-        limit = min(max(int(request.args.get('limit', 50)), 1), 200)
+        limit = min(max(int(request.args.get('limit', 50)), 1), 1000)
     except (ValueError, TypeError):
         page = 1
         limit = 50
@@ -12922,16 +12932,6 @@ def add_master_customer():
     if existing:
         return jsonify({'success': False, 'error': 'Customer with this name and address already exists.'}), 409
 
-    norm_phone = normalize_phone_for_dedup(phone_res)
-    if norm_phone:
-        existing_phone_dup = MasterCustomer.query.filter(
-            MasterCustomer.customer_status != 'ARCHIVED',
-            MasterCustomer.phone.isnot(None)
-        ).all()
-        for ep in existing_phone_dup:
-            if normalize_phone_for_dedup(ep.phone) == norm_phone:
-                return jsonify({'success': False, 'error': f'Phone number already registered to customer {ep.name} (ID: {ep.id}).'}), 409
-
     max_master_id = db.session.query(db.func.max(MasterCustomer.id)).scalar() or 0
     max_cust_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
     new_id = max(max_master_id, max_cust_id, 0) + 1
@@ -13035,18 +13035,7 @@ def update_master_customer(cust_id):
     if existing:
         return jsonify({'success': False, 'error': 'Another customer with this name and address already exists.'}), 409
 
-    if new_phone:
-        norm_phone = normalize_phone_for_dedup(new_phone)
-        if norm_phone:
-            existing_phone_dup = MasterCustomer.query.filter(
-                MasterCustomer.id != cust_id,
-                MasterCustomer.customer_status != 'ARCHIVED',
-                MasterCustomer.phone.isnot(None)
-            ).all()
-            for ep in existing_phone_dup:
-                if normalize_phone_for_dedup(ep.phone) == norm_phone:
-                    return jsonify({'success': False, 'error': f'Phone number already registered to another customer: {ep.name} (ID: {ep.id}).'}), 409
-
+    old_name = cust.name or ''
     old_address = cust.address or ''
     cust.name = new_name
     cust.address = new_address
@@ -13071,7 +13060,9 @@ def update_master_customer(cust_id):
         cust.customer_status = data.get('customer_status')
 
     try:
-        synced_templates = _sync_master_customer_to_saved_templates(cust)
+        synced_templates = _sync_master_customer_to_saved_templates(
+            cust, expected_name=old_name, expected_address=old_address
+        )
         db.session.commit()
     except Exception as sync_err:
         db.session.rollback()
@@ -13080,12 +13071,21 @@ def update_master_customer(cust_id):
     return jsonify({'success': True, 'customer': cust.to_dict(), 'synced_templates': synced_templates})
 
 
-def _sync_master_customer_to_saved_templates(cust):
+def _sync_master_customer_to_saved_templates(cust, expected_name=None, expected_address=None):
     """
     Propagate updated MasterCustomer profile fields to all linked non-assigned SavedTemplates
-    matching strictly on master_customer_id, preserving sequence, truck assignments, and snapshots.
+    matching strictly on master_customer_id and pre-edit stop identity, preserving sequence,
+    truck assignments, and snapshots without overwriting collided stops.
     """
     import json as _json
+    import re as _re
+
+    def _norm_sync_name(val):
+        return _re.sub(r'\s+', ' ', (val or '').strip().lower()).strip(' ,;:-')
+
+    exp_n = _norm_sync_name(expected_name) if expected_name is not None else None
+    exp_a = normalize_address_for_dedup(expected_address) if expected_address is not None else None
+
     templates = SavedTemplate.query.filter(
         (SavedTemplate.is_assigned_instance == False) | (SavedTemplate.is_assigned_instance.is_(None))
     ).all()
@@ -13103,6 +13103,14 @@ def _sync_master_customer_to_saved_templates(cust):
                 continue
             mcid = stop.get('master_customer_id')
             if mcid is not None and str(mcid) == str(cust.id):
+                if exp_n is not None:
+                    stop_n = _norm_sync_name(stop.get('name'))
+                    if exp_n and stop_n and stop_n != exp_n:
+                        continue
+                if exp_a is not None:
+                    stop_a = normalize_address_for_dedup(stop.get('address') or '')
+                    if exp_a and stop_a and stop_a != exp_a:
+                        continue
                 stop['name'] = cust.name
                 stop['address'] = cust.address or ''
                 stop['phone'] = cust.phone or ''
@@ -13887,6 +13895,38 @@ def migrate_saved_template_customers_to_master(db_session=None):
     manual_review_items = []
     seen_review_keys = set()
 
+    # Pre-count explicit master_customer_id references across source templates so 1-to-1
+    # explicit links remain intact while shared/collided IDs are validated by stop identity.
+    mid_ref_counts = {}
+    for tmpl in templates:
+        try:
+            _clist = json.loads(tmpl.customers_json or '[]')
+        except Exception:
+            continue
+        if not isinstance(_clist, list):
+            continue
+        for _c in _clist:
+            if not isinstance(_c, dict):
+                continue
+            _rid = _c.get('id')
+            _cname = (_c.get('name') or '').strip()
+            _is_dep = (_cname in ['End Location / Depot', 'Start Location / Depot', 'Depot'] or _c.get('is_depot') is True)
+            if not _is_dep and _rid is not None:
+                try:
+                    if int(_rid) <= -1000:
+                        _is_dep = True
+                except Exception:
+                    pass
+            if _is_dep:
+                continue
+            _rmid = _c.get('master_customer_id')
+            if _rmid is not None and str(_rmid).strip() != '':
+                try:
+                    _rmid_int = int(_rmid)
+                    mid_ref_counts[_rmid_int] = mid_ref_counts.get(_rmid_int, 0) + 1
+                except Exception:
+                    pass
+
     for tmpl in templates:
         raw_json = tmpl.customers_json
         if not raw_json:
@@ -13925,19 +13965,31 @@ def migrate_saved_template_customers_to_master(db_session=None):
             matched_mc = None
             n_norm = _norm_mc_name(c_name)
 
-            # 1. Valid existing master_customer_id check
+            # 1. Valid existing master_customer_id check (verify stop identity when shared across multiple stops)
             raw_mid = c.get('master_customer_id')
+            a_norm = normalize_address_for_dedup(c.get('address') or '')
             if raw_mid is not None and str(raw_mid).strip() != '':
                 try:
                     raw_mid_int = int(raw_mid)
                     if raw_mid_int in id_to_mc:
-                        matched_mc = id_to_mc[raw_mid_int]
+                        cand_mc = id_to_mc[raw_mid_int]
+                        if mid_ref_counts.get(raw_mid_int, 0) <= 1:
+                            matched_mc = cand_mc
+                        else:
+                            mc_n = _norm_mc_name(cand_mc.name)
+                            mc_a = normalize_address_for_dedup(cand_mc.address or '')
+                            name_matches = bool(n_norm and mc_n and n_norm == mc_n)
+                            addr_matches = (
+                                bool(a_norm and mc_a and a_norm == mc_a)
+                                or (not a_norm and (mc_a == 'address pending verification' or mc_a.startswith('coordinates:')))
+                            )
+                            if name_matches and addr_matches:
+                                matched_mc = cand_mc
                 except Exception:
                     pass
 
             # 2. Same normalized customer name + same normalized address
             if not matched_mc:
-                a_norm = normalize_address_for_dedup(c.get('address') or '')
                 if n_norm and a_norm:
                     na_key = (n_norm, a_norm)
                     if na_key in name_addr_to_mc:
@@ -13968,17 +14020,6 @@ def migrate_saved_template_customers_to_master(db_session=None):
                             ukey = (round(ulat, 4), round(ulng, 4), n_norm)
                             if ukey in coords_name_to_mc:
                                 matched_mc = coords_name_to_mc[ukey]
-
-            # 5. Legacy stop ID check (only if stop name matches candidate MasterCustomer name)
-            if not matched_mc and raw_id is not None:
-                try:
-                    raw_id_int = int(raw_id)
-                    if raw_id_int in id_to_mc:
-                        cand_mc = id_to_mc[raw_id_int]
-                        if _norm_mc_name(cand_mc.name) and _norm_mc_name(cand_mc.name) == n_norm:
-                            matched_mc = cand_mc
-                except Exception:
-                    pass
 
             if matched_mc:
                 if matched_mc.id in initial_master_ids and matched_mc.id not in seen_existing_mc_ids:
@@ -14460,15 +14501,8 @@ def validate_and_check_duplicates(data_rows):
         (re.sub(r'\s+', ' ', c.name.strip().lower()), normalize_address_for_dedup(c.address)): c.id
         for c in existing_customers
     }
-    existing_phones = {}
-    for c in existing_customers:
-        if c.phone:
-            p = normalize_phone_for_dedup(c.phone)
-            if p:
-                existing_phones[p] = c.id
 
     seen_in_batch = {}
-    seen_phones_in_batch = {}
 
     processed_rows = []
     valid_count = 0
@@ -14522,25 +14556,16 @@ def validate_and_check_duplicates(data_rows):
         else:
             norm_name = re.sub(r'\s+', ' ', clean_name.lower())
             norm_addr = normalize_address_for_dedup(clean_addr)
-            norm_phone = normalize_phone_for_dedup(raw_phone)
             key_name_addr = (norm_name, norm_addr)
 
             if key_name_addr in seen_in_batch:
                 status = 'DUPLICATE'
                 message = f"Duplicate name & address in file (matches row {seen_in_batch[key_name_addr]})"
-            elif norm_phone and norm_phone in seen_phones_in_batch:
-                status = 'DUPLICATE'
-                message = f"Duplicate phone in file (matches row {seen_phones_in_batch[norm_phone]})"
             elif key_name_addr in existing_name_addr:
                 status = 'DUPLICATE'
                 message = f"Already exists in Master List (ID: {existing_name_addr[key_name_addr]})"
-            elif norm_phone and norm_phone in existing_phones:
-                status = 'DUPLICATE'
-                message = f"Phone already registered in Master List (ID: {existing_phones[norm_phone]})"
             else:
                 seen_in_batch[key_name_addr] = row_num
-                if norm_phone:
-                    seen_phones_in_batch[norm_phone] = row_num
 
         if status == 'VALID':
             valid_count += 1
@@ -14663,15 +14688,9 @@ def master_customers_import_confirm():
 
     existing_customers = MasterCustomer.query.filter(MasterCustomer.customer_status != 'ARCHIVED').all()
     existing_name_addr = {
-        (re.sub(r'\s+', ' ', c.name.strip().lower()), re.sub(r'\s+', ' ', c.address.strip().lower())): c.id
+        (re.sub(r'\s+', ' ', c.name.strip().lower()), normalize_address_for_dedup(c.address)): c.id
         for c in existing_customers
     }
-    existing_phones = {}
-    for c in existing_customers:
-        if c.phone:
-            p = re.sub(r'[\s\-\(\)\+]', '', c.phone.strip())
-            if len(p) >= 7:
-                existing_phones[p] = c.id
 
     max_master_id = db.session.query(db.func.max(MasterCustomer.id)).scalar() or 0
     max_cust_id = db.session.query(db.func.max(Customer.id)).scalar() or 0
@@ -14715,9 +14734,8 @@ def master_customers_import_confirm():
 
                 norm_name = re.sub(r'\s+', ' ', clean_name.lower())
                 norm_address = normalize_address_for_dedup(clean_addr)
-                norm_phone = normalize_phone_for_dedup(phone)
 
-                if (norm_name, norm_address) in existing_name_addr or (norm_phone and norm_phone in existing_phones):
+                if (norm_name, norm_address) in existing_name_addr:
                     skipped_duplicates += 1
                     continue
 
@@ -14738,8 +14756,6 @@ def master_customers_import_confirm():
                 )
                 db.session.add(new_cust)
                 existing_name_addr[(norm_name, norm_address)] = next_id
-                if norm_phone:
-                    existing_phones[norm_phone] = next_id
                 next_id += 1
                 imported_count += 1
 
