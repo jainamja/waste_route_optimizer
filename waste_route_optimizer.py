@@ -224,7 +224,77 @@ def handle_exception(e):
 
 
 
-CORS(app)
+DEFAULT_TRUSTED_CORS_ORIGINS = (
+    'https://waste-route-optimizer-190z.onrender.com',
+    'capacitor://localhost',
+    'https://localhost',
+    'http://localhost',
+)
+_LOCALHOST_DEV_CORS_REGEX = r'^https?://(localhost|127\.0\.0\.1)(:\d+)?$'
+
+
+def _normalize_cors_origin(raw_origin):
+    """Validate and normalize an explicit CORS origin; reject '*', paths, queries, and malformed origins."""
+    if not isinstance(raw_origin, str):
+        return None
+    s = raw_origin.strip()
+    if not s or s == '*' or '*' in s:
+        return None
+    try:
+        from urllib.parse import urlsplit
+        parts = urlsplit(s)
+        scheme = (parts.scheme or '').lower()
+        hostname = (parts.hostname or '').lower()
+        port = parts.port
+        if scheme not in ('http', 'https', 'capacitor') or not parts.netloc or not hostname:
+            return None
+        if parts.path not in ('', '/') or parts.query or parts.fragment or parts.username is not None or parts.password is not None:
+            return None
+        if parts.path == '/' and not s.endswith(parts.netloc):
+            return None
+        host = f'[{hostname}]' if ':' in hostname and not hostname.startswith('[') else hostname
+        netloc = f'{host}:{port}' if port is not None else host
+        return f'{scheme}://{netloc}'
+    except Exception:
+        return None
+
+
+def resolve_cors_allowed_origins(env=None):
+    """Build explicit Flask-Cors origin allowlist from trusted defaults and optional env configuration."""
+    env = os.environ if env is None else env
+    origins = list(DEFAULT_TRUSTED_CORS_ORIGINS)
+    seen = set(origins)
+
+    raw_extra = (env.get('CORS_ALLOWED_ORIGINS') or '').strip()
+    if raw_extra:
+        for item in raw_extra.split(','):
+            norm = _normalize_cors_origin(item)
+            if norm and norm not in seen:
+                origins.append(norm)
+                seen.add(norm)
+
+    dev_flag = (env.get('CORS_ALLOW_LOCALHOST_DEV') or '').strip().lower()
+    if dev_flag in ('1', 'true', 'yes', 'on'):
+        origins.append(re.compile(_LOCALHOST_DEV_CORS_REGEX))
+
+    return origins
+
+
+CORS(
+    app,
+    origins=resolve_cors_allowed_origins(),
+    supports_credentials=False,
+    allow_headers=[
+        'Authorization',
+        'Content-Type',
+        'X-CSRF-Token',
+        'X-CSRFToken',
+        'X-XSRF-TOKEN',
+        'X-Admin-Token',
+        'X-Driver-Token',
+    ],
+    methods=['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+)
 app.config['UPLOAD_FOLDER'] = 'uploads'
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16 MB upload limit
 
