@@ -19,6 +19,7 @@ def client():
                 username='admin_gps_test',
                 password_hash=generate_password_hash('adminpass123'),
                 role='ADMIN',
+                is_superadmin=True,
                 name='Admin GPS Tester'
             )
             db.session.add(admin)

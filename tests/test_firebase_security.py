@@ -118,8 +118,21 @@ class RuleContext:
             'false': False
         }
 
-        # Convert JS-style operators to Python
-        py_expr = expr_str.replace('&&', ' and ').replace('||', ' or ').replace('===', '==').replace('!==', '!=')
+        # Convert JS-style operators to Python outside quoted string literals
+        import re as _re
+        _token_re = _re.compile(r"'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"|!==|===|!=|&&|\|\||!")
+        _op_map = {
+            '!==': '!=',
+            '===': '==',
+            '!=': '!=',
+            '&&': ' and ',
+            '||': ' or ',
+            '!': ' not ',
+        }
+        py_expr = _token_re.sub(
+            lambda m: _op_map[m.group(0)] if m.group(0) in _op_map else m.group(0),
+            expr_str,
+        )
         for k, v in self.path_vars.items():
             var_name = 'var_' + k
             eval_globals[var_name] = LooseValue(v)
@@ -587,6 +600,32 @@ class TestFirebaseSecurity(unittest.TestCase):
         ctx_admin_single = RuleContext(auth=admin_auth, path_vars={'driverId': str(self.driver1.id)})
         self.assertTrue(ctx_admin.evaluate_rule_expr(da_rules['.read']))
         self.assertTrue(ctx_admin_single.evaluate_rule_expr(da_rules['$driverId']['.write']))
+
+    def test_mock_rule_evaluator_unary_not_and_strings(self):
+        ctx_empty = RuleContext(current_data=None)
+        ctx_pending = RuleContext(current_data='PENDING')
+        ctx_completed = RuleContext(current_data='COMPLETED')
+        ctx_bang_str = RuleContext(current_data='!hello !== world')
+
+        # 1 & 2. !data.exists()
+        self.assertTrue(ctx_empty.evaluate_rule_expr('!data.exists()'))
+        self.assertFalse(ctx_pending.evaluate_rule_expr('!data.exists()'))
+
+        # 3 & 4. !== and !=
+        self.assertTrue(ctx_pending.evaluate_rule_expr("data.val() !== 'COMPLETED'"))
+        self.assertFalse(ctx_completed.evaluate_rule_expr("data.val() !== 'COMPLETED'"))
+        self.assertTrue(ctx_pending.evaluate_rule_expr("data.val() != 'COMPLETED'"))
+        self.assertFalse(ctx_completed.evaluate_rule_expr("data.val() != 'COMPLETED'"))
+
+        # 5. Combined &&, ||, unary !, and parentheses
+        expr = "(!data.exists() || data.val() !== 'COMPLETED') && !(data.val() === 'LOCKED')"
+        self.assertTrue(ctx_empty.evaluate_rule_expr(expr))
+        self.assertTrue(ctx_pending.evaluate_rule_expr(expr))
+        self.assertFalse(ctx_completed.evaluate_rule_expr(expr))
+
+        # 6. '!' inside quoted strings preserved literally
+        self.assertTrue(ctx_bang_str.evaluate_rule_expr("data.val() === '!hello !== world' && !(!data.exists())"))
+        self.assertFalse(ctx_pending.evaluate_rule_expr("data.val() === '!hello !== world'"))
 
 if __name__ == '__main__':
     unittest.main()

@@ -4,11 +4,13 @@ geopy
 openpyxl
 python-docx
 xlrd
-ortools
+ortools==9.15.6755
 gunicorn
 requests
 Flask-SQLAlchemy
 psycopg2-binary
-flask-cors
+flask-cors>=6.0.5
 firebase-admin
+Werkzeug>=3.1.9
+urllib3>=2.8.1
 

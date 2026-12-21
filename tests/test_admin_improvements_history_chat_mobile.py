@@ -181,64 +181,67 @@ def test_mobile_nav_and_chat_quick_dispatch_responsive_playwright(admin_impr_cli
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            ctx = browser.new_context(viewport={'width': 375, 'height': 812})
-            ctx.route('**/*', lambda route: route.abort() if 'firebaseio.com' in route.request.url else route.continue_())
-            page = ctx.new_page()
+            browser = None
+            try:
+                browser = p.chromium.launch(headless=True)
+                ctx = browser.new_context(viewport={'width': 375, 'height': 812})
+                ctx.route('**/*', lambda route: route.abort() if 'firebaseio.com' in route.request.url else route.continue_())
+                page = ctx.new_page()
 
-            page.goto(f'{base_url}/login', wait_until='domcontentloaded')
-            page.fill('input[name="username"]', 'impr_admin')
-            page.fill('input[name="password"]', 'ImprAdmin@2026!')
-            page.click('button[type="submit"]')
-            page.wait_for_url('**/admin', timeout=10000)
+                page.goto(f'{base_url}/login', wait_until='domcontentloaded')
+                page.fill('input[name="username"]', 'impr_admin')
+                page.fill('input[name="password"]', 'ImprAdmin@2026!')
+                page.click('button[type="submit"]')
+                page.wait_for_url('**/admin', wait_until='domcontentloaded', timeout=10000)
 
-            # 1. Mobile nav dropdown replaces 6 stacked buttons on 375px
-            page.wait_for_selector('#admin-mobile-nav-trigger', state='visible')
-            assert page.locator('.admin-nav-tabs').is_hidden()
-            assert 'Overview' in page.locator('#admin-mobile-nav-current').inner_text()
-            page.click('#admin-mobile-nav-trigger')
-            page.wait_for_selector('#admin-mobile-nav-menu', state='visible')
-            assert page.locator('.admin-mobile-nav-item').count() == 6
-            page.click('#mobile-nav-item-history')
-            assert page.locator('#pane-history').is_visible()
-            assert page.locator('#admin-mobile-nav-menu').is_hidden()
-            assert 'Route History' in page.locator('#admin-mobile-nav-current').inner_text()
+                # 1. Mobile nav dropdown replaces 6 stacked buttons on 375px
+                page.wait_for_selector('#admin-mobile-nav-trigger', state='visible')
+                assert page.locator('.admin-nav-tabs').is_hidden()
+                assert 'Overview' in page.locator('#admin-mobile-nav-current').inner_text()
+                page.click('#admin-mobile-nav-trigger')
+                page.wait_for_selector('#admin-mobile-nav-menu', state='visible')
+                assert page.locator('.admin-mobile-nav-item').count() == 6
+                page.click('#mobile-nav-item-history')
+                assert page.locator('#pane-history').is_visible()
+                assert page.locator('#admin-mobile-nav-menu').is_hidden()
+                assert 'Route History' in page.locator('#admin-mobile-nav-current').inner_text()
 
-            # Desktop restores horizontal 6-tab layout
-            page.set_viewport_size({'width': 1366, 'height': 860})
-            assert page.locator('.admin-nav-tabs').is_visible()
-            assert page.locator('#admin-mobile-nav').is_hidden()
+                # Desktop restores horizontal 6-tab layout
+                page.set_viewport_size({'width': 1366, 'height': 860})
+                assert page.locator('.admin-nav-tabs').is_visible()
+                assert page.locator('#admin-mobile-nav').is_hidden()
 
-            # 2. Live Tracking Quick Dispatch chips wrap cleanly without clipping on 375px
-            page.set_viewport_size({'width': 375, 'height': 812})
-            page.goto(f'{base_url}/live', wait_until='domcontentloaded')
-            page.wait_for_selector('#admin-chat-widget', state='attached', timeout=10000)
-            page.evaluate("""() => {
-                const w = document.getElementById('admin-chat-widget');
-                if (w) w.style.display = 'flex';
-            }""")
-            clip_check = page.evaluate("""() => {
-                const w = document.getElementById('admin-chat-widget').getBoundingClientRect();
-                const chips = Array.from(document.querySelectorAll('.admin-quick-chip'));
-                const tops = new Set(chips.map(c => Math.round(c.getBoundingClientRect().top)));
-                const clipped = chips.filter(c => {
-                    const r = c.getBoundingClientRect();
-                    return r.right > w.right + 1 || r.left < w.left - 1 || r.width === 0 || r.height === 0;
-                });
-                const inp = document.getElementById('admin-chat-input').getBoundingClientRect();
-                const snd = document.getElementById('admin-chat-send-btn').getBoundingClientRect();
-                return {
-                    chipCount: chips.length,
-                    rowCount: tops.size,
-                    clippedCount: clipped.length,
-                    inputInView: inp.width > 50 && snd.right <= w.right + 1
-                };
-            }""")
-            assert clip_check['chipCount'] == 6
-            assert clip_check['rowCount'] >= 2
-            assert clip_check['clippedCount'] == 0
-            assert clip_check['inputInView'] is True
-
-            browser.close()
+                # 2. Live Tracking Quick Dispatch chips wrap cleanly without clipping on 375px
+                page.set_viewport_size({'width': 375, 'height': 812})
+                page.goto(f'{base_url}/live', wait_until='domcontentloaded')
+                page.wait_for_selector('#admin-chat-widget', state='attached', timeout=10000)
+                page.evaluate("""() => {
+                    const w = document.getElementById('admin-chat-widget');
+                    if (w) w.style.display = 'flex';
+                }""")
+                clip_check = page.evaluate("""() => {
+                    const w = document.getElementById('admin-chat-widget').getBoundingClientRect();
+                    const chips = Array.from(document.querySelectorAll('.admin-quick-chip'));
+                    const tops = new Set(chips.map(c => Math.round(c.getBoundingClientRect().top)));
+                    const clipped = chips.filter(c => {
+                        const r = c.getBoundingClientRect();
+                        return r.right > w.right + 1 || r.left < w.left - 1 || r.width === 0 || r.height === 0;
+                    });
+                    const inp = document.getElementById('admin-chat-input').getBoundingClientRect();
+                    const snd = document.getElementById('admin-chat-send-btn').getBoundingClientRect();
+                    return {
+                        chipCount: chips.length,
+                        rowCount: tops.size,
+                        clippedCount: clipped.length,
+                        inputInView: inp.width > 50 && snd.right <= w.right + 1
+                    };
+                }""")
+                assert clip_check['chipCount'] == 6
+                assert clip_check['rowCount'] >= 2
+                assert clip_check['clippedCount'] == 0
+                assert clip_check['inputInView'] is True
+            finally:
+                if browser is not None:
+                    browser.close()
     finally:
         server.shutdown()

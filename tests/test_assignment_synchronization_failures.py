@@ -47,6 +47,7 @@ class TestAssignmentSynchronizationFailures(unittest.TestCase):
                 username='sync_test_admin',
                 password_hash=generate_password_hash('AdminPass@2026'),
                 role='ADMIN',
+                is_superadmin=True,
                 name='Sync Test Admin'
             )
             db.session.add(cls.admin)

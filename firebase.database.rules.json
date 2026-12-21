@@ -158,7 +158,7 @@
           "$stopId": {
             ".write": "auth != null && (auth.token.role === 'ADMIN' || auth.token.role === 'admin')",
             "status": {
-              ".write": "auth != null && (auth.token.role === 'ADMIN' || auth.token.role === 'admin' || (auth.token.role === 'DRIVER' && auth.token.driver_id != null && root.child('driver_assignments').child(auth.token.driver_id).val() != null && $routeKey === 'route_' + root.child('driver_assignments').child(auth.token.driver_id).val()))",
+              ".write": "auth != null && (auth.token.role === 'ADMIN' || auth.token.role === 'admin' || (auth.token.role === 'DRIVER' && auth.token.driver_id != null && root.child('driver_assignments').child(auth.token.driver_id).val() != null && $routeKey === 'route_' + root.child('driver_assignments').child(auth.token.driver_id).val() && (!data.exists() || data.val() !== 'COMPLETED')))",
               ".validate": "newData.isString() && (newData.val() === 'PENDING' || newData.val() === 'COMPLETED' || newData.val() === 'SKIPPED' || newData.val() === 'CANCELLED')"
             }
           }

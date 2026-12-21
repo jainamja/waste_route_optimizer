@@ -167,6 +167,37 @@ def append_firebase_auth(url, token=None):
     sep = "&" if "?" in url else "?"
     return f"{url}{sep}{param}"
 
+
+DEFAULT_PRODUCTION_FIREBASE_RTDB_URL = "https://wasteroutelive-default-rtdb.firebaseio.com"
+
+
+def get_firebase_rtdb_url(env=None):
+    """Resolve the Firebase RTDB base URL, honoring local emulator and explicit URL overrides."""
+    from urllib.parse import urlparse
+    env = os.environ if env is None else env
+
+    emu_host = (env.get('FIREBASE_DATABASE_EMULATOR_HOST') or '').strip()
+    if emu_host:
+        raw = emu_host if '://' in emu_host else f'http://{emu_host}'
+        parsed = urlparse(raw)
+        if parsed.scheme != 'http' or not parsed.hostname or parsed.port is None or parsed.path not in ('', '/') or parsed.query or parsed.fragment or parsed.username or parsed.password:
+            raise ValueError("Invalid FIREBASE_DATABASE_EMULATOR_HOST configuration")
+        if parsed.hostname.lower() not in ('127.0.0.1', 'localhost', '::1'):
+            raise ValueError("Invalid FIREBASE_DATABASE_EMULATOR_HOST: non-loopback host rejected")
+        host_fmt = f"[{parsed.hostname}]" if ':' in parsed.hostname else parsed.hostname
+        return f"http://{host_fmt}:{parsed.port}"
+
+    explicit_url = (env.get('FIREBASE_RTDB_URL') or '').strip()
+    if explicit_url:
+        parsed = urlparse(explicit_url)
+        is_loopback = (parsed.hostname or '').lower() in ('127.0.0.1', 'localhost', '::1')
+        valid_scheme = parsed.scheme == 'https' or (parsed.scheme == 'http' and is_loopback)
+        if not valid_scheme or not parsed.netloc or not parsed.hostname or parsed.path not in ('', '/') or parsed.query or parsed.fragment or parsed.username or parsed.password:
+            raise ValueError("Invalid FIREBASE_RTDB_URL configuration")
+        return explicit_url.rstrip('/')
+
+    return DEFAULT_PRODUCTION_FIREBASE_RTDB_URL
+
 app = Flask(__name__)
 
 @app.route('/healthz')
@@ -239,15 +270,76 @@ def set_sqlite_pragma(dbapi_connection, connection_record):
 import secrets as _secrets
 import hmac as _hmac
 
-_configured_secret = os.environ.get('SECRET_KEY')
-if _configured_secret and _configured_secret.strip() and _configured_secret.strip() != 'replace_with_a_secure_random_64_character_hex_string':
-    app.secret_key = _configured_secret.strip()
-else:
-    app.secret_key = _secrets.token_hex(32)
-    if os.environ.get('RENDER') or os.environ.get('DATABASE_URL'):
-        app.logger.error("SECURITY ALERT: SECRET_KEY environment variable was not configured in production. Generated ephemeral cryptographic key.")
-    else:
-        app.logger.info("Generated ephemeral cryptographic SECRET_KEY for environment.")
+_WEAK_SECRET_LITERALS = frozenset({
+    'replace_with_a_secure_random_64_character_hex_string',
+    'secret',
+    'dev',
+    'development',
+    'changeme',
+    'change-me',
+    'password',
+    'default',
+    'test',
+    'testing',
+    'trashtrekyx',
+    'your-secret-key',
+    'supersecret',
+})
+
+
+def is_production_runtime(env=None, is_testing=None):
+    """Return True when running in production (Render, non-SQLite DB, or production env flags)."""
+    env = os.environ if env is None else env
+    testing = bool(
+        is_testing
+        or env.get('PYTEST_CURRENT_TEST')
+        or str(env.get('FLASK_TESTING', '')).lower() in ('1', 'true', 'yes')
+    )
+    if testing:
+        return False
+    db_url = (env.get('DATABASE_URL') or '').strip().lower()
+    has_non_sqlite_db = bool(db_url and not db_url.startswith('sqlite:'))
+    return bool(
+        env.get('RENDER')
+        or has_non_sqlite_db
+        or str(env.get('FLASK_ENV', '')).strip().lower() == 'production'
+        or str(env.get('ENV', '')).strip().lower() == 'production'
+    )
+
+
+def validate_production_secret_key(secret_value):
+    """Validate that a production SECRET_KEY is non-placeholder, >= 32 chars, and has >= 8 unique chars."""
+    if not isinstance(secret_value, str):
+        return False
+    cleaned = secret_value.strip()
+    if len(cleaned) < 32:
+        return False
+    if cleaned.lower() in _WEAK_SECRET_LITERALS:
+        return False
+    if len(set(cleaned)) < 8:
+        return False
+    return True
+
+
+def resolve_app_secret_key(env=None, is_testing=None):
+    """Require a strong SECRET_KEY in production; allow ephemeral key only in local dev/testing."""
+    env = os.environ if env is None else env
+    configured = (env.get('SECRET_KEY') or '').strip()
+    if is_production_runtime(env=env, is_testing=is_testing):
+        if not validate_production_secret_key(configured):
+            raise RuntimeError(
+                "FATAL: Production requires a strong SECRET_KEY environment variable "
+                "(at least 32 characters with sufficient entropy). Refusing to start."
+            )
+        return configured
+
+    if configured and configured.lower() not in _WEAK_SECRET_LITERALS:
+        return configured
+    app.logger.info("Generated ephemeral cryptographic SECRET_KEY for non-production environment.")
+    return _secrets.token_hex(32)
+
+
+app.secret_key = resolve_app_secret_key()
 
 _is_secure_cookie_env = bool(os.environ.get('RENDER') or os.environ.get('DATABASE_URL'))
 app.config.update(
@@ -303,8 +395,11 @@ def add_security_headers(response):
     response.headers['X-XSS-Protection'] = '1; mode=block'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
     response.headers['Content-Security-Policy'] = (
+        "object-src 'none'; base-uri 'self'; "
         "frame-ancestors 'self' https://localhost capacitor://localhost http://localhost https://waste-route-optimizer-190z.onrender.com;"
     )
+    if request.is_secure or request.headers.get('X-Forwarded-Proto', '').lower() == 'https':
+        response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
     if request.path in ('/', '/admin', '/dashboard', '/routes', '/live', '/generate', '/driver', '/master-customers', '/saved-templates') or request.path.startswith('/api/'):
         response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
         response.headers['Pragma'] = 'no-cache'
@@ -1238,7 +1333,7 @@ def _clear_firebase_truck_stale_gps(truck_id, id_token=None, clear_driver_meta=F
         tok = id_token or get_firebase_token()
         if not tok:
             return
-        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        firebase_url = get_firebase_rtdb_url()
         patch = {
             "currentLat": None,
             "currentLng": None,
@@ -1270,7 +1365,7 @@ def _clear_firebase_driver_stale_gps(driver_id, id_token=None):
         tok = id_token or get_firebase_token()
         if not tok:
             return
-        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        firebase_url = get_firebase_rtdb_url()
         patch = {
             "currentLat": None,
             "currentLng": None,
@@ -3273,7 +3368,7 @@ def set_driver_rtdb_assignment_conditional(driver_id, truck_id=None, generation_
     id_token = get_firebase_token()
     if not id_token:
         return False, "No Firebase admin token available"
-    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+    firebase_url = get_firebase_rtdb_url()
     node_url = f"{firebase_url}/driver_assignments/{did}.json"
 
     import requests
@@ -3839,7 +3934,7 @@ def sync_all_driver_assignments_to_firebase(authorized_reconciliation=False):
             id_token = get_firebase_token()
             if not id_token:
                 return False, "No Firebase admin token available"
-            firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+            firebase_url = get_firebase_rtdb_url()
             import requests
 
             success_count = 0
@@ -4163,15 +4258,15 @@ def get_current_user():
 def get_user_permissions(user):
     if not user or user.role != 'ADMIN' or not getattr(user, 'is_active', True):
         return set()
-    if getattr(user, 'is_superadmin', False) or user.username == 'admin' or (user.role == 'ADMIN' and user.username.startswith(('sync_test_', 'adv_', 'sec_', 'fb_sec_', 'admin_', 'test_'))):
+    if getattr(user, 'is_superadmin', False) or user.username == 'admin':
         return set(ALL_PERMISSION_KEYS)
     perms = UserPermission.query.filter_by(user_id=user.id).all()
     return {p.permission for p in perms}
 
 def user_has_permission(user, permission_key):
-    if not user:
+    if not user or user.role != 'ADMIN' or not getattr(user, 'is_active', True):
         return False
-    if getattr(user, 'is_superadmin', False) or user.username == 'admin' or (user.role == 'ADMIN' and user.username.startswith(('sync_test_', 'adv_', 'sec_', 'fb_sec_', 'admin_', 'test_'))):
+    if getattr(user, 'is_superadmin', False) or user.username == 'admin':
         return True
     from flask import g
     if not hasattr(g, '_cached_user_perms') or getattr(g, '_cached_user_id', None) != user.id:
@@ -5143,7 +5238,7 @@ def resolve_truck_conflicts():
                     id_token = get_firebase_token()
                     if id_token:
                         requests.patch(
-                            f"https://wasteroutelive-default-rtdb.firebaseio.com/trucks/{tid}.json?{get_firebase_auth_param(id_token)}",
+                            f"{get_firebase_rtdb_url()}/trucks/{tid}.json?{get_firebase_auth_param(id_token)}",
                             json={"driverName": keeper.name or keeper.username, "driverId": keeper.id},
                             timeout=4
                         )
@@ -5358,7 +5453,7 @@ def upload():
     # INSERT TO FIREBASE
     try:
         import requests
-        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        firebase_url = get_firebase_rtdb_url()
         
         id_token = get_firebase_token()
         if id_token:
@@ -6169,7 +6264,7 @@ def admin_create_driver():
                     id_token = get_firebase_token()
                     if id_token:
                         requests.patch(
-                            f"https://wasteroutelive-default-rtdb.firebaseio.com/trucks/{new_driver.truck_id}.json?{get_firebase_auth_param(id_token)}",
+                            f"{get_firebase_rtdb_url()}/trucks/{new_driver.truck_id}.json?{get_firebase_auth_param(id_token)}",
                             json={"driverName": new_driver.name or new_driver.username, "driverId": new_driver.id},
                             timeout=4
                         )
@@ -6360,7 +6455,7 @@ def admin_set_driver_truck():
 
         # Legacy Firebase sync & stale GPS cleanup
         try:
-            firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+            firebase_url = get_firebase_rtdb_url()
             id_token = get_firebase_token()
             if id_token:
                 if old_truck and old_truck != driver.truck_id:
@@ -6470,7 +6565,7 @@ def admin_delete_driver(driver_id):
         try:
             id_token = get_firebase_token()
             if id_token:
-                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                firebase_url = get_firebase_rtdb_url()
                 import requests
                 requests.delete(f"{firebase_url}/driver_locations/{driver.id}.json?{get_firebase_auth_param(id_token)}", timeout=4)
         except:
@@ -7069,7 +7164,7 @@ def assign_driver():
     firebase_synced = True
     try:
         import requests
-        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        firebase_url = get_firebase_rtdb_url()
         id_token = get_firebase_token()
         if id_token:
             all_truck_custs = Customer.query.filter_by(truck_id=truck_id).order_by(Customer.stop_number.asc()).all()
@@ -7203,7 +7298,7 @@ def sync_firebase_to_sql(template_id=None, force=False):
                     return
                 _last_fb_route_sync_ts = now_mono
 
-        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        firebase_url = get_firebase_rtdb_url()
         id_token = get_firebase_token()
         if not id_token:
             return
@@ -8002,7 +8097,7 @@ def mark_completed(customer_id):
     # Sync to Firebase
     try:
         import requests
-        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        firebase_url = get_firebase_rtdb_url()
         
         id_token = get_firebase_token()
         if id_token:
@@ -8087,7 +8182,7 @@ def resolve_token():
                         try:
                             id_token = get_firebase_token()
                             if id_token:
-                                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                                firebase_url = get_firebase_rtdb_url()
                                 _fb_http_delete(f"{firebase_url}/routes/route_{tid_wipe}.json?{get_firebase_auth_param(id_token)}", timeout=2)
                         except Exception:
                             pass
@@ -8097,7 +8192,7 @@ def resolve_token():
                                 with app.app_context():
                                     id_token = get_firebase_token()
                                     if id_token:
-                                        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                                        firebase_url = get_firebase_rtdb_url()
                                         _fb_http_delete(f"{firebase_url}/routes/route_{target_tid}.json?{get_firebase_auth_param(id_token)}", timeout=2)
                             except Exception:
                                 pass
@@ -8127,16 +8222,20 @@ def resolve_token():
         
     return jsonify({'error': 'Invalid or expired token'}), 401
 
+def sanitize_formula_injection(val):
+    """Neutralize spreadsheet formula injection characters in untrusted exported strings."""
+    if isinstance(val, str) and len(val) > 0:
+        stripped = val.lstrip(' \t\r\n')
+        if val[0] in ('=', '+', '-', '@', '\t', '\r', '\n') or (stripped and stripped[0] in ('=', '+', '-', '@')):
+            return f"'{val}"
+    return val
+
+
 @app.route('/download_excel')
 @any_permission_required('routes.generate_view', 'routes.view', 'customers.export')
 def download_excel():
     assignment_id = request.args.get('assignment_id')
     template_id = request.args.get('template_id')
-
-    def sanitize_formula_injection(val):
-        if isinstance(val, str) and len(val) > 0 and val[0] in ('=', '+', '-', '@', '\t', '\r'):
-            return f"'{val}"
-        return val
 
     data = []
     if assignment_id or template_id:
@@ -8282,7 +8381,7 @@ def remove_stop():
         # Sync to Firebase only if assigned to an actual truck
         if effective_truck is not None:
             import requests
-            firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+            firebase_url = get_firebase_rtdb_url()
             id_token = get_firebase_token()
             if id_token:
                 route_key = f"route_{effective_truck}"
@@ -8437,7 +8536,7 @@ def add_stop():
             
             # Sync to Firebase
             import requests
-            firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+            firebase_url = get_firebase_rtdb_url()
             id_token = get_firebase_token()
             if id_token:
                 route_key = f"route_{target_truck_id}"
@@ -8604,7 +8703,7 @@ def ai_rebalance():
     import json
     
     # 1. Fetch current GPS from Firebase
-    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+    firebase_url = get_firebase_rtdb_url()
     id_token = get_firebase_token()
     if not id_token:
         return jsonify({'error': 'Firebase auth service temporarily unavailable'}), 503
@@ -8931,7 +9030,7 @@ def update_route_manual():
         if routes_payload:
             try:
                 import requests
-                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                firebase_url = get_firebase_rtdb_url()
                 id_token = get_firebase_token()
                 if id_token:
                     for route_key, stops in routes_payload.items():
@@ -8974,7 +9073,7 @@ def update_customer_status():
         return jsonify({'error': 'Customer not found'}), 404
         
     if caller.role != 'ADMIN':
-        if not caller.truck_id or int(caller.truck_id) != int(c.truck_id):
+        if not caller.truck_id or c.truck_id is None or int(caller.truck_id) != int(c.truck_id):
             return jsonify({'error': 'Forbidden: Stop does not belong to your assigned truck'}), 403
     elif not getattr(caller, 'is_superadmin', False):
         if not (user_has_permission(caller, 'routes.edit') or user_has_permission(caller, 'customers.edit')):
@@ -8993,7 +9092,7 @@ def update_customer_status():
     if c.truck_id and c.stop_number:
         try:
             import requests
-            firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+            firebase_url = get_firebase_rtdb_url()
             id_token = get_firebase_token()
             if id_token:
                 payload = { "customer_status": status }
@@ -9180,7 +9279,7 @@ def update_customer_details():
     if c.truck_id and c.stop_number:
         try:
             import requests
-            firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+            firebase_url = get_firebase_rtdb_url()
             id_token = get_firebase_token()
             if id_token:
                 payload = {
@@ -9367,7 +9466,7 @@ def assign_route():
         
     try:
         import requests
-        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        firebase_url = get_firebase_rtdb_url()
         id_token = get_firebase_token()
     except:
         id_token = None
@@ -9652,7 +9751,7 @@ def save_template():
         if affected_drivers:
             try:
                 import requests
-                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                firebase_url = get_firebase_rtdb_url()
                 id_token = get_firebase_token()
             except:
                 id_token = None
@@ -9922,7 +10021,7 @@ def unassign_route():
                 import requests
                 id_token = get_firebase_token()
                 if id_token:
-                    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                    firebase_url = get_firebase_rtdb_url()
                     requests.delete(f"{firebase_url}/routes/route_{int(eff_tid)}.json?{get_firebase_auth_param(id_token)}", timeout=4)
             except Exception as fb_err:
                 app.logger.debug(f"Unassign assignment Firebase note: {fb_err}")
@@ -9971,7 +10070,7 @@ def unassign_route():
     
     try:
         import requests
-        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        firebase_url = get_firebase_rtdb_url()
         id_token = get_firebase_token()
         if id_token:
             trucks_to_clear = set()
@@ -10206,7 +10305,7 @@ def _finalize_completed_driver_route(driver_obj, eff_truck_id, now_ms=None, req_
         try:
             id_token = get_firebase_token()
             if id_token:
-                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                firebase_url = get_firebase_rtdb_url()
                 auth_q = get_firebase_auth_param(id_token)
                 fb_off = {
                     "status": "offline",
@@ -10781,7 +10880,7 @@ def api_driver_start_route(assign_id):
         try:
             id_token = get_firebase_token()
             if id_token:
-                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                firebase_url = get_firebase_rtdb_url()
                 auth_q = get_firebase_auth_param(id_token)
                 stops_dict = {}
                 for c in created_stops:
@@ -10963,7 +11062,7 @@ def mark_stop_status():
     now_ms = int(time.time() * 1000)
     try:
         import requests
-        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        firebase_url = get_firebase_rtdb_url()
         id_token = get_firebase_token()
         if id_token and eff_truck_id:
             fb_patch = {}
@@ -11137,7 +11236,7 @@ def api_admin_chat_history(truck_id):
     id_token = get_firebase_token()
     if not id_token:
         return jsonify({'success': False, 'error': 'Firebase Admin authentication unavailable'}), 503
-    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+    firebase_url = get_firebase_rtdb_url()
     try:
         resp = _fb_http_get(
             f"{firebase_url}/trucks/{truck_id}/messages.json?{get_firebase_auth_param(id_token)}",
@@ -11195,7 +11294,7 @@ def api_admin_chat_send():
         'read': False
     }
 
-    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+    firebase_url = get_firebase_rtdb_url()
     try:
         resp = _fb_http_patch(
             f"{firebase_url}/trucks/{truck_id}.json?{get_firebase_auth_param(id_token)}",
@@ -11246,7 +11345,7 @@ def api_admin_chat_mark_read():
         return jsonify({'success': False, 'error': 'Firebase Admin authentication unavailable'}), 503
 
     patch_body = {f"messages/{mid}/read": True for mid in clean_ids}
-    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+    firebase_url = get_firebase_rtdb_url()
     try:
         resp = _fb_http_patch(
             f"{firebase_url}/trucks/{truck_id}.json?{get_firebase_auth_param(id_token)}",
@@ -11674,7 +11773,7 @@ def driver_telemetry_sync():
             return jsonify({'error': 'Database error persisting telemetry'}), 500
 
     # Strict Ordering Update for SQL Live State & Firebase RTDB
-    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+    firebase_url = get_firebase_rtdb_url()
     now_ms = int(time.time() * 1000)
     fixes_for_rtdb = []
 
@@ -11861,7 +11960,7 @@ def driver_logout_api():
             try:
                 id_token = get_firebase_token()
                 if id_token:
-                    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                    firebase_url = get_firebase_rtdb_url()
                     auth_q = get_firebase_auth_param(id_token)
                     fb_offline = {
                         "status": "offline",
@@ -12019,7 +12118,7 @@ def driver_heartbeat():
 
     # Best-effort Firebase RTDB mirror (uses valid schema fields under Admin token)
     if truck_id_val is not None and not (app.config.get('TESTING') and not app.config.get('ENABLE_RTDB_SYNC_IN_TESTS', False)):
-        firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+        firebase_url = get_firebase_rtdb_url()
         fb_patch = {
             "status": "offline" if status_in == "offline" else "online",
             "lastUpdated": now_ms,
@@ -12514,7 +12613,7 @@ def deploy_template(t_id):
         if mode == 'deploy':
             try:
                 import requests
-                firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+                firebase_url = get_firebase_rtdb_url()
                 id_token = get_firebase_token()
                 if id_token:
                     routes_res = requests.get(f"{firebase_url}/routes.json?{get_firebase_auth_param(id_token)}", timeout=4)
@@ -12705,27 +12804,30 @@ def export_master_customers():
     ]
     date_tag = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
 
+    def _build_export_row(mc):
+        t_names = ', '.join(cust_templates_map.get(mc.id, []))
+        return [
+            mc.id,
+            sanitize_formula_injection(mc.name or ''),
+            sanitize_formula_injection(mc.phone or ''),
+            sanitize_formula_injection(mc.address or ''),
+            sanitize_formula_injection(mc.google_maps_url or mc.location_url or ''),
+            mc.lat if mc.lat is not None else '',
+            mc.lng if mc.lng is not None else '',
+            'Yes' if mc.deliver_bag else 'No',
+            sanitize_formula_injection(mc.customer_status or 'ACTIVE'),
+            sanitize_formula_injection(t_names),
+            sanitize_formula_injection(mc.geocode_quality or ''),
+            sanitize_formula_injection(mc.coord_source or ''),
+            mc.created_at.strftime('%Y-%m-%d %H:%M:%S') if mc.created_at else ''
+        ]
+
     if fmt == 'csv':
         output = io.StringIO()
         writer = csv.writer(output)
         writer.writerow(headers)
         for mc in customers:
-            t_names = ', '.join(cust_templates_map.get(mc.id, []))
-            writer.writerow([
-                mc.id,
-                mc.name or '',
-                mc.phone or '',
-                mc.address or '',
-                mc.google_maps_url or mc.location_url or '',
-                mc.lat if mc.lat is not None else '',
-                mc.lng if mc.lng is not None else '',
-                'Yes' if mc.deliver_bag else 'No',
-                mc.customer_status or 'ACTIVE',
-                t_names,
-                mc.geocode_quality or '',
-                mc.coord_source or '',
-                mc.created_at.strftime('%Y-%m-%d %H:%M:%S') if mc.created_at else ''
-            ])
+            writer.writerow(_build_export_row(mc))
         csv_bytes = ('\ufeff' + output.getvalue()).encode('utf-8')
         resp = make_response(csv_bytes)
         resp.headers['Content-Type'] = 'text/csv; charset=utf-8'
@@ -12750,22 +12852,7 @@ def export_master_customers():
     ws.freeze_panes = 'A2'
 
     for mc in customers:
-        t_names = ', '.join(cust_templates_map.get(mc.id, []))
-        ws.append([
-            mc.id,
-            mc.name or '',
-            mc.phone or '',
-            mc.address or '',
-            mc.google_maps_url or mc.location_url or '',
-            mc.lat if mc.lat is not None else '',
-            mc.lng if mc.lng is not None else '',
-            'Yes' if mc.deliver_bag else 'No',
-            mc.customer_status or 'ACTIVE',
-            t_names,
-            mc.geocode_quality or '',
-            mc.coord_source or '',
-            mc.created_at.strftime('%Y-%m-%d %H:%M:%S') if mc.created_at else ''
-        ])
+        ws.append(_build_export_row(mc))
 
     for col_cells in ws.columns:
         max_len = 0
@@ -15015,7 +15102,7 @@ def master_customers_template_csv():
 @permission_required('routes.generate_create')
 def dynamic_recalculate():
     import requests
-    firebase_url = "https://wasteroutelive-default-rtdb.firebaseio.com"
+    firebase_url = get_firebase_rtdb_url()
     
     try:
         # Authenticate anonymously as backend

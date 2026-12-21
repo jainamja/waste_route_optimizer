@@ -24,6 +24,7 @@ class TestAdversarialSecurity(unittest.TestCase):
                 username='adv_admin',
                 password_hash=generate_password_hash('AdvPass@2026'),
                 role='ADMIN',
+                is_superadmin=True,
                 name='Adversary Admin'
             )
             db.session.add(admin)

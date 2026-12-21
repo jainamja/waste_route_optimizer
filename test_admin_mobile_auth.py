@@ -19,6 +19,7 @@ class TestAdminMobileAuth(unittest.TestCase):
                 username='test_admin',
                 password_hash=generate_password_hash('adminpass123'),
                 role='ADMIN',
+                is_superadmin=True,
                 name='Test Admin'
             )
             db.session.add(admin)

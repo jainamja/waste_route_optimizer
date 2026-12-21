@@ -24,6 +24,7 @@ class TestSecurityAudit(unittest.TestCase):
                 username='sec_admin',
                 password_hash=generate_password_hash('AdminPass@2026'),
                 role='ADMIN',
+                is_superadmin=True,
                 name='Security Admin'
             )
             db.session.add(admin)
