@@ -1,4 +1,5 @@
 import os
+import math
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -2171,42 +2172,29 @@ def validate_coordinates(lat, lng):
 def extract_coords_from_gmaps_url_fast(url):
     """
     Fast sub-millisecond regex extraction of coordinates from Google Maps URLs.
+    Prioritizes explicit place/pin coordinates (!3d/!4d, ?q=, ?query=, ?ll=, /search/, /dir/)
+    over viewport/camera (@lat,lng) coordinates.
     """
     if not url or not isinstance(url, str):
         return None, None
     u = url.strip()
-    pin = re.search(r'!3d(-?\d+(?:\.\d+)?)\!4d(-?\d+(?:\.\d+)?)', u)
-    if pin:
-        try:
-            clat, clng = float(pin.group(1)), float(pin.group(2))
-            if (-90.0 <= clat <= 90.0) and (-180.0 <= clng <= 180.0):
-                return clat, clng
-        except (ValueError, TypeError):
-            pass
-    q = re.search(r'[?&]q=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', u)
-    if q:
-        try:
-            clat, clng = float(q.group(1)), float(q.group(2))
-            if (-90.0 <= clat <= 90.0) and (-180.0 <= clng <= 180.0):
-                return clat, clng
-        except (ValueError, TypeError):
-            pass
-    vp = re.search(r'@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', u)
-    if vp:
-        try:
-            clat, clng = float(vp.group(1)), float(vp.group(2))
-            if (-90.0 <= clat <= 90.0) and (-180.0 <= clng <= 180.0):
-                return clat, clng
-        except (ValueError, TypeError):
-            pass
-    ll = re.search(r'[?&]ll=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', u)
-    if ll:
-        try:
-            clat, clng = float(ll.group(1)), float(ll.group(2))
-            if (-90.0 <= clat <= 90.0) and (-180.0 <= clng <= 180.0):
-                return clat, clng
-        except (ValueError, TypeError):
-            pass
+    patterns = (
+        r'!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)',
+        r'[?&](?:q|query)=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)',
+        r'[?&]ll=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)',
+        r'/(?:search|dir)/[^?#]*?(-?\d+\.\d+),(-?\d+\.\d+)',
+        r'@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)',
+    )
+    for pat in patterns:
+        m = re.search(pat, u)
+        if m:
+            try:
+                clat, clng = float(m.group(1)), float(m.group(2))
+                if math.isfinite(clat) and math.isfinite(clng) and (-90.0 <= clat <= 90.0) and (-180.0 <= clng <= 180.0):
+                    if not (abs(clat) < 1e-6 and abs(clng) < 1e-6):
+                        return clat, clng
+            except (ValueError, TypeError):
+                pass
     return None, None
 
 def normalize_phone_for_dedup(phone):
@@ -2244,29 +2232,16 @@ def resolve_gmaps_url(url):
         return None, None
     url = url.strip()
 
-    # 1. Fast local coordinate extraction if URL string itself contains coordinates
-    pin_match = re.search(r'!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)', url)
-    if pin_match:
-        clat, clng = float(pin_match.group(1)), float(pin_match.group(2))
-        if (8 <= clat <= 38) and (68 <= clng <= 98):
-            _save_url_coordinate_cache(url, clat, clng)
-            return clat, clng
-    q_match = re.search(r'[?&]q=(-?\d+\.\d+),(-?\d+\.\d+)', url)
-    if q_match:
-        clat, clng = float(q_match.group(1)), float(q_match.group(2))
-        if (8 <= clat <= 38) and (68 <= clng <= 98):
-            _save_url_coordinate_cache(url, clat, clng)
-            return clat, clng
-    vp_match = re.search(r'@(-?\d+\.\d+),(-?\d+\.\d+)', url)
-    if vp_match:
-        clat, clng = float(vp_match.group(1)), float(vp_match.group(2))
-        if (8 <= clat <= 38) and (68 <= clng <= 98):
-            _save_url_coordinate_cache(url, clat, clng)
-            return clat, clng
+    # 1. Fast local coordinate extraction if URL string itself contains valid coordinates
+    fast_lat, fast_lng = extract_coords_from_gmaps_url_fast(url)
+    if fast_lat is not None and fast_lng is not None:
+        _save_url_coordinate_cache(url, fast_lat, fast_lng)
+        return fast_lat, fast_lng
     c_lat, c_lng = extract_lat_lng(url)
-    if c_lat and c_lng and (8 <= c_lat <= 38) and (68 <= c_lng <= 98):
-        _save_url_coordinate_cache(url, c_lat, c_lng)
-        return c_lat, c_lng
+    if c_lat is not None and c_lng is not None and (-90.0 <= c_lat <= 90.0) and (-180.0 <= c_lng <= 180.0):
+        if not (abs(c_lat) < 1e-6 and abs(c_lng) < 1e-6):
+            _save_url_coordinate_cache(url, c_lat, c_lng)
+            return c_lat, c_lng
 
     # 2. Check Database URL cache (persisted keyed by URL, resolved once)
     try:
@@ -2384,21 +2359,31 @@ def resolve_gmaps_url(url):
             if res is None:
                 continue
             target_url = getattr(res, 'url', None) or curr_url or ''
-            
-            lat, lng = None, None
-            pin_match = re.search(r'!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)', target_url)
-            if pin_match: lat, lng = float(pin_match.group(1)), float(pin_match.group(2))
-            
-            if not lat or not lng:
-                q_match = re.search(r'[?&]q=(-?\d+\.\d+),(-?\d+\.\d+)', target_url)
-                if q_match: lat, lng = float(q_match.group(1)), float(q_match.group(2))
-                
-            if not lat or not lng:
-                vp_match = re.search(r'@(-?\d+\.\d+),(-?\d+\.\d+)', target_url)
-                if vp_match: lat, lng = float(vp_match.group(1)), float(vp_match.group(2))
 
-            # Preview link parsing if direct coords not present in redirect URL
-            if (not lat or not lng) and res_text:
+            lat, lng = None, None
+            # Prefer high-confidence place coordinates in final URL or HTML before viewport @lat,lng
+            for pat in (
+                r'!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)',
+                r'[?&](?:q|query)=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)',
+                r'[?&]ll=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)',
+                r'/(?:search|dir)/[^?#]*?(-?\d+\.\d+),(-?\d+\.\d+)',
+            ):
+                m_u = re.search(pat, target_url)
+                if m_u:
+                    la_c, ln_c = float(m_u.group(1)), float(m_u.group(2))
+                    if (-90.0 <= la_c <= 90.0) and (-180.0 <= ln_c <= 180.0) and not (abs(la_c) < 1e-6 and abs(ln_c) < 1e-6):
+                        lat, lng = la_c, ln_c
+                        break
+
+            # Preview link / embedded place pin coordinates in HTML before viewport @lat,lng
+            if (lat is None or lng is None) and res_text:
+                pin_html = re.search(r'!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)', res_text)
+                if pin_html:
+                    la_c, ln_c = float(pin_html.group(1)), float(pin_html.group(2))
+                    if (-90.0 <= la_c <= 90.0) and (-180.0 <= ln_c <= 180.0) and not (abs(la_c) < 1e-6 and abs(ln_c) < 1e-6):
+                        lat, lng = la_c, ln_c
+
+            if (lat is None or lng is None) and res_text:
                 preview_match = re.search(r'href="(/maps/preview/place[^"]+)"', res_text)
                 if preview_match:
                     import html
@@ -2409,13 +2394,20 @@ def resolve_gmaps_url(url):
                         if coord_match:
                             lat, lng = float(coord_match.group(1)), float(coord_match.group(2))
 
-            # Coordinates extracted from response text (e.g. meta tags)
-            if (not lat or not lng) and res_text:
+            if (lat is None or lng is None) and res_text:
                 meta_match = re.search(r'itemprop="image"\s+content="[^"]*\?center=(-?\d+\.\d+)%2C(-?\d+\.\d+)', res_text)
                 if meta_match:
                     lat, lng = float(meta_match.group(1)), float(meta_match.group(2))
 
-            if lat and lng and (8 <= lat <= 38) and (68 <= lng <= 98):
+            # Viewport @lat,lng fallback only when no higher-confidence place pin was found
+            if lat is None or lng is None:
+                vp_match = re.search(r'@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)', target_url)
+                if vp_match:
+                    la_c, ln_c = float(vp_match.group(1)), float(vp_match.group(2))
+                    if (-90.0 <= la_c <= 90.0) and (-180.0 <= ln_c <= 180.0) and not (abs(la_c) < 1e-6 and abs(ln_c) < 1e-6):
+                        lat, lng = la_c, ln_c
+
+            if lat is not None and lng is not None and (-90.0 <= lat <= 90.0) and (-180.0 <= lng <= 180.0) and not (abs(lat) < 1e-6 and abs(lng) < 1e-6):
                 _save_url_coordinate_cache(url, lat, lng)
                 return lat, lng
 
@@ -2435,6 +2427,45 @@ def resolve_gmaps_url(url):
                 print(f"[GMAPS RESOLVE ERROR] Failed to resolve location link after 3 attempts: {url}. Error: {e}")
 
     # Never cache failed (None, None) so future attempts or manual corrections can succeed
+    return None, None
+
+
+def _extract_or_resolve_gmaps_coords(url):
+    """Extract coordinates directly from a Google Maps URL or resolve short links safely."""
+    if not url or not isinstance(url, str):
+        return None, None
+    url_clean = url.strip()
+    if not url_clean:
+        return None, None
+
+    is_url_ok, url_res = validate_google_maps_url(url_clean)
+    if not is_url_ok or not url_res:
+        return None, None
+
+    c_lat, c_lng = extract_coords_from_gmaps_url_fast(url_res)
+    if (
+        isinstance(c_lat, (int, float))
+        and isinstance(c_lng, (int, float))
+        and math.isfinite(c_lat)
+        and math.isfinite(c_lng)
+        and (-90.0 <= float(c_lat) <= 90.0)
+        and (-180.0 <= float(c_lng) <= 180.0)
+        and not (abs(float(c_lat)) < 1e-6 and abs(float(c_lng)) < 1e-6)
+    ):
+        return float(c_lat), float(c_lng)
+
+    r_lat, r_lng = resolve_gmaps_url(url_res)
+    if (
+        isinstance(r_lat, (int, float))
+        and isinstance(r_lng, (int, float))
+        and math.isfinite(r_lat)
+        and math.isfinite(r_lng)
+        and (-90.0 <= float(r_lat) <= 90.0)
+        and (-180.0 <= float(r_lng) <= 180.0)
+        and not (abs(float(r_lat)) < 1e-6 and abs(float(r_lng)) < 1e-6)
+    ):
+        return float(r_lat), float(r_lng)
+
     return None, None
 
 def clean_address_for_geocoding(addr):
@@ -6698,6 +6729,64 @@ def admin_sync_driver_assignments():
             'outbox': outbox_info
         })
 
+def _sync_active_stops_patch_to_firebase(truck_id, active_custs, fb_patch):
+    """Best-effort RTDB sync for active route stop confirmation/deliver_bag updates."""
+    if not fb_patch or truck_id is None:
+        return True
+    try:
+        if app.config.get('TESTING') and not app.config.get('ENABLE_RTDB_SYNC_IN_TESTS'):
+            return True
+        import requests as _req
+        firebase_url = get_firebase_rtdb_url()
+        id_token = get_firebase_token()
+        if not id_token:
+            return False
+        existing_fb = _req.get(
+            f"{firebase_url}/routes/route_{truck_id}/stops.json?{get_firebase_auth_param(id_token)}",
+            timeout=6,
+        )
+        existing_val = existing_fb.json() if existing_fb.status_code == 200 else None
+        has_valid_stops = (
+            isinstance(existing_val, dict) and any(isinstance(v, dict) and v.get('name') for v in existing_val.values())
+        ) or (
+            isinstance(existing_val, list) and any(isinstance(v, dict) and v.get('name') for v in existing_val)
+        )
+        if has_valid_stops:
+            res = _req.patch(
+                f"{firebase_url}/routes/route_{truck_id}/stops.json?{get_firebase_auth_param(id_token)}",
+                json=fb_patch,
+                timeout=6,
+            )
+            return res.status_code == 200
+        full_stops_payload = {}
+        for c in (active_custs or []):
+            if c.id is None or c.id < 0 or getattr(c, 'customer_status', 'ACTIVE') == 'INACTIVE':
+                continue
+            full_stops_payload[str(c.id)] = {
+                "name": c.name,
+                "address": c.address or '',
+                "phone": c.phone or '',
+                "lat": c.lat,
+                "lng": c.lng,
+                "sequence": c.stop_number,
+                "status": c.status or "PENDING",
+                "confirmation": c.confirmation or "NOT_CONFIRMED",
+                "deliver_bag": bool(getattr(c, 'deliver_bag', False)),
+                "customer_status": getattr(c, 'customer_status', 'ACTIVE') or "ACTIVE",
+            }
+        if not full_stops_payload:
+            return True
+        res = _req.put(
+            f"{firebase_url}/routes/route_{truck_id}/stops.json?{get_firebase_auth_param(id_token)}",
+            json=full_stops_payload,
+            timeout=6,
+        )
+        return res.status_code == 200
+    except Exception as fb_err:
+        app.logger.warning(f"Active route Firebase sync error for truck {truck_id}: {fb_err}")
+        return False
+
+
 @app.route('/api/assign_driver', methods=['POST'])
 @permission_required('routes.assign_driver')
 def assign_driver():
@@ -6759,15 +6848,21 @@ def assign_driver():
                         bag_val = bool(deliver_bags.get(str(c.id), False))
                         c.deliver_bag = bag_val
                         fb_patch[f"{c.id}/deliver_bag"] = bag_val
-                db.session.commit()
+                try:
+                    db.session.commit()
+                except Exception as e:
+                    db.session.rollback()
+                    app.logger.error(f"Active route update commit failed in assign_driver: {e}")
+                    return jsonify({'success': False, 'error': 'Database commit failed while updating active route'}), 500
+                fb_ok = True
                 if fb_patch and da.truck_id is not None:
-                    sync_sql_to_firebase(truck_id=da.truck_id, specific_fields=fb_patch)
+                    fb_ok = _sync_active_stops_patch_to_firebase(da.truck_id, active_custs, fb_patch)
                 return jsonify({
                     'success': True,
                     'assignment_id': da.id,
                     'id': da.snapshot_template_id,
                     'updated_existing': True,
-                    'firebase_synced': True,
+                    'firebase_synced': fb_ok,
                     'refused_cancel': refused_cancel_edit
                 })
 
@@ -12989,7 +13084,7 @@ def add_master_customer():
     coord_source = 'MANUAL' if (lat_f is not None and lng_f is not None) else 'UNKNOWN'
     geocode_quality = 'EXACT' if (lat_f is not None and lng_f is not None) else 'UNKNOWN'
     if lat_f is None or lng_f is None:
-        c_lat, c_lng = extract_coords_from_gmaps_url_fast(url_res)
+        c_lat, c_lng = _extract_or_resolve_gmaps_coords(url_res)
         if c_lat is not None and c_lng is not None:
             lat_f, lng_f = c_lat, c_lng
             coord_source = 'MAPS_URL'
@@ -13089,8 +13184,8 @@ def update_master_customer(cust_id):
             cust.is_manually_corrected = True
             cust.geocode_quality = 'EXACT'
             cust.coord_source = 'MANUAL'
-    elif new_maps_url and (cust.lat is None or cust.lng is None):
-        c_lat, c_lng = extract_coords_from_gmaps_url_fast(new_maps_url)
+    if new_maps_url and (cust.lat is None or cust.lng is None):
+        c_lat, c_lng = _extract_or_resolve_gmaps_coords(new_maps_url)
         if c_lat is not None and c_lng is not None:
             cust.lat = c_lat
             cust.lng = c_lng
@@ -13394,7 +13489,7 @@ def _resolve_master_customer_location(master_cust):
 
     for url_cand in (master_cust.google_maps_url, master_cust.location_url):
         if url_cand and isinstance(url_cand, str) and url_cand.strip():
-            f_lat, f_lng = extract_coords_from_gmaps_url_fast(url_cand)
+            f_lat, f_lng = _extract_or_resolve_gmaps_coords(url_cand)
             ok_u, f_lat, f_lng = _is_valid_coord_pair(f_lat, f_lng)
             if ok_u:
                 return f_lat, f_lng, 'MAPS_URL', 'EXACT'
